@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Builds a release binary and wraps it in dist/RevDelta.app.
+#
+#   script/bundle-macos.sh            # build and bundle
+#   script/bundle-macos.sh --install  # also copy to /Applications
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+app="dist/RevDelta.app"
+
+cargo build --release --locked
+
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp target/release/revdelta "$app/Contents/MacOS/RevDelta"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>RevDelta</string>
+    <key>CFBundleDisplayName</key>
+    <string>RevDelta</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.revdelta.RevDelta</string>
+    <key>CFBundleExecutable</key>
+    <string>RevDelta</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${version}</string>
+    <key>CFBundleVersion</key>
+    <string>${version}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signature: enough to run on this Mac. Distributing to others needs
+# a Developer ID signature and notarization.
+codesign --force --sign - "$app"
+
+echo "Built $app ($(du -sh "$app" | cut -f1))"
+
+if [[ "${1:-}" == "--install" ]]; then
+    rm -rf /Applications/RevDelta.app
+    cp -R "$app" /Applications/RevDelta.app
+    echo "Installed to /Applications/RevDelta.app"
+fi

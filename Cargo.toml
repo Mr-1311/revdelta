@@ -2,11 +2,35 @@
 name = "revdelta"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, lightweight git diff viewer and client"
 
 [dependencies]
-anyhow = "1.0.104"
 dirs = "7.0.0"
-gpui-kit = { version = "=0.7.3", features = ["tree-sitter-languages"] }
+# Syntax highlighting grammars are chosen one by one: the kit's
+# `tree-sitter-languages` bundle adds every grammar and about 8 MB.
+gpui-kit = { version = "=0.7.3", features = [
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-csharp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-kotlin",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-php",
+    "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
 notify = "8.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -14,3 +38,10 @@ serde_json = "1.0.154"
 [dev-dependencies]
 gpui-kit = { version = "=0.7.3", features = ["test-support"] }
 tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

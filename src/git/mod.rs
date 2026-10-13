@@ -47,7 +47,11 @@ fn command(repo: &Path, args: &[&str]) -> Command {
 }
 
 fn finish(out: std::process::Output, ok_codes: &[i32]) -> Result<String> {
-    if out.status.code().is_some_and(|code| ok_codes.contains(&code)) {
+    if out
+        .status
+        .code()
+        .is_some_and(|code| ok_codes.contains(&code))
+    {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);

@@ -88,7 +88,10 @@ mod tests {
     use crate::git::testing::{commit_all, repo, write};
 
     fn head(repo: &Path) -> String {
-        run(repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string()
+        run(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     #[test]
@@ -143,13 +146,19 @@ mod tests {
 
         reset(root, ResetMode::Soft, &first).unwrap();
         assert_eq!(head(root), first);
-        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "two\n"
+        );
         assert!(status(root).unwrap().entries[0].staged.is_some());
 
         reset(root, ResetMode::Hard, &second).unwrap();
         write(root, "a.txt", "scratch\n");
         reset(root, ResetMode::Hard, &first).unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\n"
+        );
         assert!(status(root).unwrap().entries.is_empty());
     }
 }

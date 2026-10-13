@@ -10,12 +10,13 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::actions;
 use super::hint;
-use crate::app::{Repo, Shown, display_name, load_repos};
+use crate::app::{Repo, Selection, Shown, display_name, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::Commit;
@@ -30,12 +31,22 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 /// Commits fetched per page of history.
 const HISTORY_PAGE: usize = 200;
 
-/// A branch about to be created, waiting for its name.
+/// A branch operation waiting for the user to type a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct NewBranch {
+pub(super) struct BranchPrompt {
     pub(super) repo: PathBuf,
-    /// The commit to start from; HEAD when `None`.
-    pub(super) start: Option<String>,
+    pub(super) kind: BranchPromptKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BranchPromptKind {
+    /// Create a branch at this commit; at HEAD when `None`.
+    Create {
+        start: Option<String>,
+    },
+    Rename {
+        old: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +95,13 @@ pub struct Workspace {
     /// Whether older commits remain to be loaded.
     pub(super) history_more: bool,
     history_generation: u64,
-    pub(super) new_branch: Option<NewBranch>,
+    pub(super) branch_prompt: Option<BranchPrompt>,
     pub(super) branch_input: Entity<InputState>,
     /// The remote operation in flight, if any.
     pub(super) syncing: Option<SyncKind>,
     /// Polls the project's file watcher; replaced when the project changes.
     watch_task: Option<Task<()>>,
+    focus_handle: FocusHandle,
 }
 
 impl Workspace {
@@ -119,21 +131,28 @@ impl Workspace {
             diff_error: None,
             error: None,
             active_repo: None,
-            commit_input: cx
-                .new(|cx| TextareaState::new(window, cx).placeholder("Commit message")),
+            commit_input: cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message")),
             amend: false,
             tree: FileTree::default(),
             history: Vec::new(),
             history_more: false,
             history_generation: 0,
-            new_branch: None,
+            branch_prompt: None,
             branch_input: cx.new(|cx| InputState::new(window, cx).placeholder("Branch name")),
             syncing: None,
             watch_task: None,
+            focus_handle: cx.focus_handle(),
         };
+        // Shortcuts are handled on the focused path, so start with focus.
+        this.focus_handle.focus(window, cx);
+        Theme::sync_system_appearance(Some(window), cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+        })
+        .detach();
         cx.subscribe(&this.branch_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.create_branch(cx);
+                this.submit_branch_prompt(cx);
             }
         })
         .detach();
@@ -158,7 +177,7 @@ impl Workspace {
         }
     }
 
-    fn add_project(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn add_project(&mut self, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -188,7 +207,7 @@ impl Workspace {
         self.history.clear();
         self.history_more = false;
         self.history_generation += 1;
-        self.new_branch = None;
+        self.branch_prompt = None;
         self.repos_generation += 1;
         self.diff_generation += 1;
         self.diff.update(cx, |diff, cx| diff.set_files([], cx));
@@ -232,9 +251,7 @@ impl Workspace {
         self.watch_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH_INTERVAL).await;
-                if watcher.take_dirty()
-                    && this.update(cx, |this, cx| this.refresh(cx)).is_err()
-                {
+                if watcher.take_dirty() && this.update(cx, |this, cx| this.refresh(cx)).is_err() {
                     break;
                 }
             }
@@ -324,13 +341,13 @@ impl Workspace {
             return;
         };
         let untracked = matches!(&shown, Shown::Change(selection) if self
-            .repos
-            .iter()
-            .filter(|repo| repo.path == selection.repo)
-            .flat_map(|repo| &repo.status.entries)
-            .any(|entry| {
-                entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
-            }));
+        .repos
+        .iter()
+        .filter(|repo| repo.path == selection.repo)
+        .flat_map(|repo| &repo.status.entries)
+        .any(|entry| {
+            entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
+        }));
         let project = self.project.clone();
         cx.spawn(async move |this, cx| {
             let result: Result<Vec<DiffFile>, String> = cx
@@ -567,36 +584,90 @@ impl Workspace {
         .detach();
     }
 
-    /// Opens the name field for a branch starting at `start` (HEAD if `None`).
-    pub(super) fn begin_new_branch(
+    /// Opens the name field for a branch operation on the active repository.
+    pub(super) fn begin_branch_prompt(
         &mut self,
-        start: Option<String>,
+        kind: BranchPromptKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(repo) = self.active_repo().map(|repo| repo.path.clone()) else {
             return;
         };
-        self.new_branch = Some(NewBranch { repo, start });
+        let initial = match &kind {
+            BranchPromptKind::Create { .. } => String::new(),
+            BranchPromptKind::Rename { old } => old.clone(),
+        };
+        self.branch_prompt = Some(BranchPrompt { repo, kind });
         self.branch_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+            input.set_value(initial, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
     }
 
-    pub(super) fn create_branch(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self.new_branch.clone() else {
+    pub(super) fn submit_branch_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.branch_prompt.clone() else {
             return;
         };
         let name = self.branch_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
         }
-        self.new_branch = None;
-        self.run_git(cx, move || {
-            git::branch::create(&pending.repo, &name, pending.start.as_deref())
+        self.branch_prompt = None;
+        self.run_git(cx, move || match &prompt.kind {
+            BranchPromptKind::Create { start } => {
+                git::branch::create(&prompt.repo, &name, start.as_deref())
+            }
+            BranchPromptKind::Rename { old } => git::branch::rename(&prompt.repo, old, &name),
         });
+    }
+
+    /// Every change row in sidebar order, for stepping through files.
+    fn change_selections(&self) -> Vec<Selection> {
+        let mut selections = Vec::new();
+        for repo in &self.repos {
+            for staged in [true, false] {
+                selections.extend(
+                    repo.status
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            if staged {
+                                entry.staged.is_some()
+                            } else {
+                                entry.unstaged.is_some()
+                            }
+                        })
+                        .map(|entry| Selection {
+                            repo: repo.path.clone(),
+                            path: entry.path.clone(),
+                            staged,
+                        }),
+                );
+            }
+        }
+        selections
+    }
+
+    /// Shows the changed file after (or before) the current one, wrapping.
+    fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let selections = self.change_selections();
+        if selections.is_empty() {
+            return;
+        }
+        let current = match &self.shown {
+            Some(Shown::Change(shown)) => selections.iter().position(|s| s == shown),
+            _ => None,
+        };
+        let count = selections.len();
+        let next = match (current, forward) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(ix), true) => (ix + 1) % count,
+            (Some(ix), false) => (ix + count - 1) % count,
+        };
+        self.show(Shown::Change(selections[next].clone()), cx);
     }
 
     /// Moves the current branch to `hash`. A hard reset destroys uncommitted
@@ -674,7 +745,7 @@ impl Workspace {
         .detach();
     }
 
-    fn toggle_diff_mode(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_diff_mode(&mut self, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| {
             let next = match diff.mode() {
                 DiffMode::Split => DiffMode::Unified,
@@ -700,59 +771,62 @@ impl Workspace {
 
         TitleBar::new()
             .child(
-                h_flex().gap_1().child(
-                    Button::new("project-menu")
-                        .ghost()
-                        .small()
-                        .label(label)
-                        .dropdown_caret(true)
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for project in &projects {
-                                let target = project.clone();
-                                let workspace = workspace.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(display_name(project))
-                                        .checked(current.as_ref() == Some(project))
-                                        .on_click(move |_, _, cx| {
-                                            let target = target.clone();
-                                            workspace
-                                                .update(cx, |this, cx| {
-                                                    this.open_project(target, cx)
-                                                })
-                                                .ok();
-                                        }),
-                                );
-                            }
-                            if !projects.is_empty() {
-                                menu = menu.separator();
-                            }
-                            let adder = workspace.clone();
-                            menu = menu.item(PopupMenuItem::new("Add Project…").on_click(
-                                move |_, _, cx| {
-                                    adder.update(cx, |this, cx| this.add_project(cx)).ok();
-                                },
-                            ));
-                            if let Some(current) = current.clone() {
-                                let remover = workspace.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!(
-                                        "Remove “{}” from List",
-                                        display_name(&current)
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        let current = current.clone();
-                                        remover
-                                            .update(cx, |this, cx| {
-                                                this.remove_project(current, cx)
-                                            })
-                                            .ok();
-                                    }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .children(branch_menu),
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("project-menu")
+                            .ghost()
+                            .small()
+                            .label(label)
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for project in &projects {
+                                    let target = project.clone();
+                                    let workspace = workspace.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(display_name(project))
+                                            .checked(current.as_ref() == Some(project))
+                                            .on_click(move |_, _, cx| {
+                                                let target = target.clone();
+                                                workspace
+                                                    .update(cx, |this, cx| {
+                                                        this.open_project(target, cx)
+                                                    })
+                                                    .ok();
+                                            }),
+                                    );
+                                }
+                                if !projects.is_empty() {
+                                    menu = menu.separator();
+                                }
+                                let adder = workspace.clone();
+                                menu = menu.item(PopupMenuItem::new("Add Project…").on_click(
+                                    move |_, _, cx| {
+                                        adder.update(cx, |this, cx| this.add_project(cx)).ok();
+                                    },
+                                ));
+                                if let Some(current) = current.clone() {
+                                    let remover = workspace.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "Remove “{}” from List",
+                                                display_name(&current)
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let current = current.clone();
+                                                remover
+                                                    .update(cx, |this, cx| {
+                                                        this.remove_project(current, cx)
+                                                    })
+                                                    .ok();
+                                            }),
+                                        );
+                                }
+                                menu
+                            }),
+                    )
+                    .children(branch_menu),
             )
             .child(
                 h_flex().pr_2().gap_1().children(sync_buttons).child(
@@ -767,7 +841,10 @@ impl Workspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = TABS.iter().position(|(tab, _)| *tab == self.tab).unwrap_or(0);
+        let selected = TABS
+            .iter()
+            .position(|(tab, _)| *tab == self.tab)
+            .unwrap_or(0);
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
@@ -780,25 +857,18 @@ impl Workspace {
                     }))
                     .children(TABS.iter().map(|(_, label)| Tab::new().label(*label))),
             )
-            .child(
-                div()
-                    .id("sidebar-content")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(match self.tab {
-                        SidebarTab::Changes => self.render_changes(cx),
-                        SidebarTab::Files => self.render_files(cx),
-                        SidebarTab::History => self.render_history(cx),
-                    }),
-            )
+            .child(match self.tab {
+                SidebarTab::Changes => self.render_changes(cx),
+                SidebarTab::Files => self.render_files(cx),
+                SidebarTab::History => self.render_history(cx),
+            })
             .when(self.tab == SidebarTab::Changes, |this| {
                 this.children(self.render_commit_box(cx))
             })
     }
 
     fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let new_branch_bar = self.render_new_branch_bar(cx);
+        let new_branch_bar = self.render_branch_prompt_bar(cx);
         let commit_bar = self.render_commit_bar(cx);
         let theme = cx.theme();
         v_flex()
@@ -850,6 +920,42 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &actions::AddProject, _, cx| this.add_project(cx)))
+            .on_action(cx.listener(|this, _: &actions::Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &actions::ShowChanges, _, cx| {
+                this.set_tab(SidebarTab::Changes, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ShowFiles, _, cx| {
+                this.set_tab(SidebarTab::Files, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ShowHistory, _, cx| {
+                this.set_tab(SidebarTab::History, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleDiffMode, _, cx| this.toggle_diff_mode(cx)),
+            )
+            .on_action(cx.listener(|this, _: &actions::NextChange, _, cx| {
+                this.diff.update(cx, |diff, cx| diff.next_change(cx))
+            }))
+            .on_action(cx.listener(|this, _: &actions::PreviousChange, _, cx| {
+                this.diff.update(cx, |diff, cx| diff.previous_change(cx))
+            }))
+            .on_action(cx.listener(|this, _: &actions::NextFile, _, cx| this.step_file(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &actions::PreviousFile, _, cx| this.step_file(false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &actions::Commit, window, cx| this.commit(window, cx)))
+            .on_action(cx.listener(|this, _: &actions::NewBranch, window, cx| {
+                this.begin_branch_prompt(BranchPromptKind::Create { start: None }, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::Fetch, _, cx| this.sync(SyncKind::Fetch, cx)),
+            )
+            .on_action(cx.listener(|this, _: &actions::Pull, _, cx| this.sync(SyncKind::Pull, cx)))
+            .on_action(cx.listener(|this, _: &actions::Push, _, cx| this.sync(SyncKind::Push, cx)))
+            .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_title_bar(cx))
             .child(
@@ -878,10 +984,10 @@ mod tests {
 
     use super::Workspace;
     use crate::app::Shown;
-    use crate::git::status::ChangeKind;
     use crate::git;
-    use crate::store::Store;
+    use crate::git::status::ChangeKind;
     use crate::git::testing::{commit_all, repo, write};
+    use crate::store::Store;
 
     fn open(
         project: &Path,
@@ -918,9 +1024,10 @@ mod tests {
             assert_eq!(this.shown, None);
         });
 
-        for (id, path, additions, deletions) in
-            [("file-0-u-0", "a.txt", 1, 1), ("file-0-u-1", "new.txt", 1, 0)]
-        {
+        for (id, path, additions, deletions) in [
+            ("file-0-u-0", "a.txt", 1, 1),
+            ("file-0-u-1", "new.txt", 1, 0),
+        ] {
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 window.click(id, cx);
@@ -933,7 +1040,10 @@ mod tests {
                 let files = this.diff.read(cx).files();
                 assert_eq!(files.len(), 1);
                 assert_eq!(files[0].path().as_ref(), path);
-                assert_eq!((files[0].additions(), files[0].deletions()), (additions, deletions));
+                assert_eq!(
+                    (files[0].additions(), files[0].deletions()),
+                    (additions, deletions)
+                );
             });
         }
     }
@@ -1080,7 +1190,9 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         workspace.read_with(cx, |this, cx| {
-            assert!(matches!(&this.shown, Some(Shown::Commit { subject, .. }) if subject == "commit 2"));
+            assert!(
+                matches!(&this.shown, Some(Shown::Commit { subject, .. }) if subject == "commit 2")
+            );
             let files = this.diff.read(cx).files();
             assert_eq!(files.len(), 1);
             assert_eq!((files[0].additions(), files[0].deletions()), (1, 1));
@@ -1160,23 +1272,90 @@ mod tests {
             window.render_frame(cx);
             window.click("branch-from-commit", cx);
             workspace.update(cx, |this, cx| {
-                assert!(this.new_branch.is_some());
+                assert!(this.branch_prompt.is_some());
                 this.branch_input
                     .update(cx, |input, cx| input.set_value("from-first", window, cx));
             });
             window.render_frame(cx);
-            window.click("create-branch", cx);
+            window.click("submit-branch", cx);
         })
         .unwrap();
         cx.run_until_parked();
         workspace.read_with(cx, |this, _| {
             assert_eq!(this.error, None);
-            assert_eq!(this.new_branch, None);
+            assert_eq!(this.branch_prompt, None);
             let repo = &this.repos[0];
             assert_eq!(repo.status.branch.as_deref(), Some("from-first"));
             assert_eq!(repo.branches.len(), 2);
             assert_eq!(this.history.len(), 1);
         });
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "1\n");
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_switch_tabs_and_step_through_files(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "a.txt", "one\n");
+        write(&root, "b.txt", "one\n");
+        commit_all(&root, "init");
+        write(&root, "a.txt", "two\n");
+        write(&root, "b.txt", "two\n");
+
+        let config = tempfile::tempdir().unwrap();
+        cx.update(crate::ui::actions::init);
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        let shown_path = |cx: &mut TestAppContext| {
+            workspace.read_with(cx, |this, _| match &this.shown {
+                Some(Shown::Change(shown)) => Some(shown.path.clone()),
+                _ => None,
+            })
+        };
+
+        for (key, expected) in [
+            ("cmd-alt-down", "a.txt"),
+            ("cmd-alt-down", "b.txt"),
+            ("cmd-alt-down", "a.txt"),
+            ("cmd-alt-up", "b.txt"),
+        ] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(shown_path(cx).as_deref(), Some(expected));
+        }
+
+        cx.update_window(window, |_, window, cx| window.press("cmd-3", cx))
+            .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.tab, super::SidebarTab::History);
+            assert_eq!(this.history.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn many_changed_files_stay_clickable(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        for n in 0..500 {
+            write(&root, &format!("f{n:03}.txt"), "x\n");
+        }
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Only the rows in view are built.
+            assert!(window.try_find("file-0-u-0").is_some());
+            assert!(window.try_find("file-0-u-499").is_none());
+            window.click("file-0-u-3", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert!(matches!(&this.shown, Some(Shown::Change(s)) if s.path == "f003.txt"));
+        });
     }
 }

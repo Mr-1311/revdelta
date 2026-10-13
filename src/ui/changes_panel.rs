@@ -14,7 +14,86 @@ use crate::app::{Repo, Selection, Shown};
 use crate::git;
 use crate::git::status::{ChangeKind, FileEntry};
 
+/// Every line of the list is this tall, which is what lets it be virtualized.
+const ROW_HEIGHT: Pixels = px(26.);
+
+/// One line of the Changes list. `repo` indexes `Workspace::repos`; `entry`
+/// indexes that repository's status entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeRow {
+    Repo {
+        repo: usize,
+    },
+    Error {
+        repo: usize,
+    },
+    NoChanges,
+    Section {
+        repo: usize,
+        staged: bool,
+        count: usize,
+    },
+    /// `row` is the file's position within its section.
+    File {
+        repo: usize,
+        entry: usize,
+        row: usize,
+        staged: bool,
+    },
+}
+
 impl Workspace {
+    fn change_rows(&self) -> Vec<ChangeRow> {
+        let mut rows = Vec::new();
+        for (repo_ix, repo) in self.repos.iter().enumerate() {
+            rows.push(ChangeRow::Repo { repo: repo_ix });
+            if repo.error.is_some() {
+                rows.push(ChangeRow::Error { repo: repo_ix });
+                continue;
+            }
+            let before = rows.len();
+            for staged in [true, false] {
+                let files: Vec<usize> = repo
+                    .status
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        if staged {
+                            entry.staged.is_some()
+                        } else {
+                            entry.unstaged.is_some()
+                        }
+                    })
+                    .map(|(ix, _)| ix)
+                    .collect();
+                if files.is_empty() {
+                    continue;
+                }
+                rows.push(ChangeRow::Section {
+                    repo: repo_ix,
+                    staged,
+                    count: files.len(),
+                });
+                rows.extend(
+                    files
+                        .into_iter()
+                        .enumerate()
+                        .map(|(row, entry)| ChangeRow::File {
+                            repo: repo_ix,
+                            entry,
+                            row,
+                            staged,
+                        }),
+                );
+            }
+            if rows.len() == before {
+                rows.push(ChangeRow::NoChanges);
+            }
+        }
+        rows
+    }
+
     pub(super) fn render_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.project.is_none() {
             return hint("Add a project folder to see its changes.", cx);
@@ -25,19 +104,60 @@ impl Workspace {
         if self.repos.is_empty() {
             return hint("No git repositories in this folder.", cx);
         }
-        v_flex()
-            .pb_2()
-            .children(
-                self.repos
+        let rows = self.change_rows();
+        uniform_list(
+            "changes-list",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                rows[range]
                     .iter()
-                    .enumerate()
-                    .map(|(ix, repo)| self.render_repo(ix, repo, cx))
-                    .collect::<Vec<_>>(),
-            )
-            .into_any_element()
+                    .filter_map(|row| this.render_change_row(*row, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
     }
 
-    fn render_repo(&self, ix: usize, repo: &Repo, cx: &mut Context<Self>) -> AnyElement {
+    /// `None` only if the row outlived the status it was built from.
+    fn render_change_row(&self, row: ChangeRow, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let muted = |text: SharedString, color: Hsla| {
+            h_flex()
+                .h(ROW_HEIGHT)
+                .w_full()
+                .px_3()
+                .text_xs()
+                .text_color(color)
+                .child(div().truncate().child(text))
+                .into_any_element()
+        };
+        Some(match row {
+            ChangeRow::Repo { repo } => self.render_repo_header(repo, self.repos.get(repo)?, cx),
+            ChangeRow::Error { repo } => muted(
+                self.repos.get(repo)?.error.clone()?.into(),
+                cx.theme().danger,
+            ),
+            ChangeRow::NoChanges => muted("No changes".into(), cx.theme().muted_foreground),
+            ChangeRow::Section {
+                repo,
+                staged,
+                count,
+            } => self.render_section_header(repo, self.repos.get(repo)?, staged, count, cx),
+            ChangeRow::File {
+                repo,
+                entry,
+                row,
+                staged,
+            } => {
+                let repo_ref = self.repos.get(repo)?;
+                let entry = repo_ref.status.entries.get(entry)?;
+                self.render_file(repo, row, repo_ref, entry, staged, cx)
+            }
+        })
+    }
+
+    fn render_repo_header(&self, ix: usize, repo: &Repo, cx: &mut Context<Self>) -> AnyElement {
         let status = &repo.status;
         let theme = cx.theme();
         let branch = match (&status.branch, &status.head) {
@@ -52,107 +172,90 @@ impl Workspace {
         if status.behind > 0 {
             sync.push_str(&format!(" ↓{}", status.behind));
         }
-        let staged: Vec<_> = status.entries.iter().filter(|e| e.staged.is_some()).collect();
-        let unstaged: Vec<_> = status
-            .entries
-            .iter()
-            .filter(|e| e.unstaged.is_some())
-            .collect();
         // With one repository there is nothing to tell apart.
         let active = self.repos.len() > 1
-            && self.active_repo().is_some_and(|active| active.path == repo.path);
+            && self
+                .active_repo()
+                .is_some_and(|active| active.path == repo.path);
         let path = repo.path.clone();
-        let stage_all_path = repo.path.clone();
-        let unstage_all_path = repo.path.clone();
 
-        v_flex()
+        h_flex()
+            .id(("repo", ix))
+            .test_support()
+            .h(ROW_HEIGHT)
+            .w_full()
+            .px_3()
+            .gap_2()
+            .cursor_pointer()
+            .when(ix > 0, |this| {
+                this.border_t_1().border_color(theme.sidebar_border)
+            })
             .child(
-                h_flex()
-                    .id(("repo", ix))
-                    .test_support()
-                    .px_3()
-                    .pt_3()
-                    .pb_1()
-                    .gap_2()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(active, |this| this.text_color(theme.primary))
-                            .child(repo.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{branch}{sync}")),
-                    )
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(active, |this| this.text_color(theme.link))
+                    .child(repo.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{branch}{sync}")),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_active_repo(path.clone(), cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_section_header(
+        &self,
+        ix: usize,
+        repo: &Repo,
+        staged: bool,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = repo.path.clone();
+        let (title, button) = if staged {
+            (
+                format!("STAGED ({count})"),
+                Button::new(("unstage-all", ix))
+                    .label("Unstage All")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_active_repo(path.clone(), cx);
+                        let repo = path.clone();
+                        this.run_git(cx, move || git::commit::unstage_all(&repo));
                     })),
             )
-            .when_some(repo.error.clone(), |this, error| {
-                this.child(div().px_3().text_xs().text_color(theme.danger).child(error))
-            })
-            .when(
-                repo.error.is_none() && staged.is_empty() && unstaged.is_empty(),
-                |this| {
-                    this.child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("No changes"),
-                    )
-                },
+        } else {
+            (
+                format!("CHANGES ({count})"),
+                Button::new(("stage-all", ix))
+                    .label("Stage All")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let repo = path.clone();
+                        this.run_git(cx, move || git::commit::stage_all(&repo));
+                    })),
             )
-            .when(!staged.is_empty(), |this| {
-                this.child(section_header(
-                    format!("Staged ({})", staged.len()),
-                    Button::new(("unstage-all", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("Unstage All")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let repo = unstage_all_path.clone();
-                            this.run_git(cx, move || git::commit::unstage_all(&repo));
-                        })),
-                    cx,
-                ))
-                .children(
-                    staged
-                        .iter()
-                        .enumerate()
-                        .map(|(row, entry)| self.render_file(ix, row, repo, entry, true, cx))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .when(!unstaged.is_empty(), |this| {
-                this.child(section_header(
-                    format!("Changes ({})", unstaged.len()),
-                    Button::new(("stage-all", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("Stage All")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let repo = stage_all_path.clone();
-                            this.run_git(cx, move || git::commit::stage_all(&repo));
-                        })),
-                    cx,
-                ))
-                .children(
-                    unstaged
-                        .iter()
-                        .enumerate()
-                        .map(|(row, entry)| self.render_file(ix, row, repo, entry, false, cx))
-                        .collect::<Vec<_>>(),
-                )
-            })
+        };
+        h_flex()
+            .h(ROW_HEIGHT)
+            .w_full()
+            .pl_3()
+            .pr_2()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(title),
+            )
+            .child(button.ghost().xsmall())
             .into_any_element()
     }
 
@@ -171,12 +274,13 @@ impl Workspace {
             path: entry.path.clone(),
             staged,
         };
-        let selected =
-            matches!(&self.shown, Some(Shown::Change(shown)) if *shown == selection);
+        let selected = matches!(&self.shown, Some(Shown::Change(shown)) if *shown == selection);
         let kind = if staged { entry.staged } else { entry.unstaged };
         let (letter, color) = match kind {
             _ if entry.conflicted => ("!", theme.danger),
-            Some(kind @ (ChangeKind::Added | ChangeKind::Untracked)) => (kind.letter(), theme.green),
+            Some(kind @ (ChangeKind::Added | ChangeKind::Untracked)) => {
+                (kind.letter(), theme.green)
+            }
             Some(kind @ ChangeKind::Deleted) => (kind.letter(), theme.red),
             Some(kind) => (kind.letter(), theme.yellow),
             None => ("", theme.muted_foreground),
@@ -243,12 +347,15 @@ impl Workspace {
             .id(id("file"))
             .test_support()
             .px_3()
-            .h_6()
+            .h(ROW_HEIGHT)
+            .w_full()
             .gap_2()
             .text_sm()
             .cursor_pointer()
             .when(selected, |this| this.bg(theme.list_active))
-            .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(theme.list_hover))
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -276,9 +383,9 @@ impl Workspace {
                     .text_color(color)
                     .child(letter),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.show(Shown::Change(selection.clone()), cx)
-            }))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.show(Shown::Change(selection.clone()), cx)),
+            )
             .into_any_element()
     }
 
@@ -317,9 +424,11 @@ impl Workspace {
                                 .label("Amend")
                                 .selected(self.amend)
                                 .tooltip("Replace the last commit instead of adding one")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_amend(window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_amend(window, cx)
+                                    }),
+                                ),
                         )
                         .child(div().flex_1())
                         .child(
@@ -328,28 +437,12 @@ impl Workspace {
                                 .small()
                                 .label(target)
                                 .disabled(!can_commit)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit(window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.commit(window, cx)),
+                                ),
                         ),
                 )
                 .into_any_element(),
         )
     }
-}
-
-fn section_header(text: String, action: Button, cx: &App) -> impl IntoElement {
-    h_flex()
-        .pl_3()
-        .pr_2()
-        .pt_2()
-        .pb_1()
-        .child(
-            div()
-                .flex_1()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(text.to_uppercase()),
-        )
-        .child(action)
 }

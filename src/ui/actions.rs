@@ -1,0 +1,84 @@
+//! Commands, their keyboard shortcuts and the menu bar.
+
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::*;
+
+actions!(
+    revdelta,
+    [
+        Quit,
+        AddProject,
+        Refresh,
+        ShowChanges,
+        ShowFiles,
+        ShowHistory,
+        ToggleDiffMode,
+        NextChange,
+        PreviousChange,
+        NextFile,
+        PreviousFile,
+        Commit,
+        NewBranch,
+        Fetch,
+        Pull,
+        Push,
+    ]
+);
+
+pub fn init(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-o", AddProject, None),
+        KeyBinding::new("cmd-r", Refresh, None),
+        KeyBinding::new("cmd-1", ShowChanges, None),
+        KeyBinding::new("cmd-2", ShowFiles, None),
+        KeyBinding::new("cmd-3", ShowHistory, None),
+        KeyBinding::new("cmd-\\", ToggleDiffMode, None),
+        KeyBinding::new("f7", NextChange, None),
+        KeyBinding::new("shift-f7", PreviousChange, None),
+        KeyBinding::new("cmd-alt-down", NextFile, None),
+        KeyBinding::new("cmd-alt-up", PreviousFile, None),
+        KeyBinding::new("cmd-enter", Commit, None),
+        KeyBinding::new("cmd-b", NewBranch, None),
+        KeyBinding::new("cmd-shift-f", Fetch, None),
+        KeyBinding::new("cmd-shift-l", Pull, None),
+        KeyBinding::new("cmd-shift-p", Push, None),
+    ]);
+    cx.set_menus([
+        Menu::new("RevDelta").items([MenuItem::action("Quit RevDelta", Quit)]),
+        Menu::new("File").items([
+            MenuItem::action("Add Project…", AddProject),
+            MenuItem::action("Refresh", Refresh),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Changes", ShowChanges),
+            MenuItem::action("Files", ShowFiles),
+            MenuItem::action("History", ShowHistory),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Split / Unified Diff", ToggleDiffMode),
+            MenuItem::separator(),
+            MenuItem::action("Next Change", NextChange),
+            MenuItem::action("Previous Change", PreviousChange),
+            MenuItem::action("Next File", NextFile),
+            MenuItem::action("Previous File", PreviousFile),
+        ]),
+        Menu::new("Repository").items([
+            MenuItem::action("Commit", Commit),
+            MenuItem::action("New Branch…", NewBranch),
+            MenuItem::separator(),
+            MenuItem::action("Fetch", Fetch),
+            MenuItem::action("Pull", Pull),
+            MenuItem::action("Push", Push),
+        ]),
+    ]);
+}

@@ -17,14 +17,15 @@ impl ProjectWatcher {
     pub fn new(root: &Path) -> notify::Result<Self> {
         let dirty = Arc::new(AtomicBool::new(false));
         let flag = dirty.clone();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event
-                && !event.kind.is_access()
-                && event.paths.iter().any(|path| is_relevant(path))
-            {
-                flag.store(true, Ordering::Relaxed);
-            }
-        })?;
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event
+                    && !event.kind.is_access()
+                    && event.paths.iter().any(|path| is_relevant(path))
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })?;
         watcher.watch(root, RecursiveMode::Recursive)?;
         Ok(Self {
             dirty,

@@ -20,6 +20,7 @@ fn main() {
         .and_then(|path| std::fs::canonicalize(path).ok());
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
+        ui::actions::init(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,

@@ -123,7 +123,10 @@ mod tests {
         unstage_all(root).unwrap();
         discard(root, "a.txt").unwrap();
         discard_untracked(root, "junk.txt").unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\n"
+        );
         assert!(status(root).unwrap().entries.is_empty());
     }
 }

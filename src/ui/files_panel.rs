@@ -1,6 +1,6 @@
 //! The Files tab: a lazily expanded tree of the project folder.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -18,14 +18,19 @@ impl Workspace {
         if rows.is_empty() {
             return hint("This folder is empty.", cx);
         }
-        v_flex()
-            .py_1()
-            .children(
-                rows.into_iter()
-                    .map(|row| self.render_tree_row(row, cx))
-                    .collect::<Vec<_>>(),
-            )
-            .into_any_element()
+        uniform_list(
+            "file-tree",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                rows[range]
+                    .iter()
+                    .map(|row| this.render_tree_row(row.clone(), cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
     }
 
     fn render_tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> AnyElement {
@@ -50,12 +55,15 @@ impl Workspace {
             .test_support()
             .pl(px(12. + 14. * row.depth as f32))
             .pr_3()
+            .w_full()
             .h_6()
             .gap_1()
             .text_sm()
             .cursor_pointer()
             .when(selected, |this| this.bg(theme.list_active))
-            .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(theme.list_hover))
+            })
             .child(
                 div()
                     .w_3()

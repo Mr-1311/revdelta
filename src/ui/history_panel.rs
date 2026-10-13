@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::hint;
-use super::workspace::{SyncKind, Workspace};
+use super::workspace::{BranchPromptKind, SyncKind, Workspace};
 use crate::app::{Shown, relative_time};
 use crate::git;
 use crate::git::branch::ResetMode;
@@ -33,7 +33,8 @@ impl Workspace {
         let repo_path = repo.path.clone();
 
         v_flex()
-            .pb_2()
+            .flex_1()
+            .min_h_0()
             // With several repositories, say whose history this is and let
             // the user pick another.
             .when(self.repos.len() > 1, |this| {
@@ -75,16 +76,27 @@ impl Workspace {
             .when(self.history.is_empty(), |this| {
                 this.child(hint("No commits yet.", cx))
             })
-            .children(
-                self.history
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, commit)| self.render_commit_row(ix, commit, now, cx))
-                    .collect::<Vec<_>>(),
-            )
+            .when(!self.history.is_empty(), |this| {
+                this.child(
+                    uniform_list(
+                        "history-list",
+                        self.history.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|ix| {
+                                    let commit = this.history.get(ix)?;
+                                    Some(this.render_commit_row(ix, commit, now, cx))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0(),
+                )
+            })
             .when(self.history_more, |this| {
                 this.child(
-                    h_flex().p_2().justify_center().child(
+                    h_flex().flex_none().p_2().justify_center().child(
                         Button::new("history-more")
                             .ghost()
                             .small()
@@ -120,10 +132,14 @@ impl Workspace {
             .id(("commit", ix))
             .test_support()
             .px_3()
-            .py_1()
+            .w_full()
+            .h(px(44.))
+            .justify_center()
             .cursor_pointer()
             .when(selected, |this| this.bg(theme.list_active))
-            .when(!selected, |this| this.hover(|this| this.bg(theme.list_hover)))
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(theme.list_hover))
+            })
             .child(
                 h_flex()
                     .gap_1()
@@ -223,7 +239,11 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let (repo, hash) = branch_from.clone();
                             this.set_active_repo(repo, cx);
-                            this.begin_new_branch(Some(hash), window, cx);
+                            this.begin_branch_prompt(
+                                BranchPromptKind::Create { start: Some(hash) },
+                                window,
+                                cx,
+                            );
                         })),
                 )
                 .child(
@@ -251,13 +271,16 @@ impl Workspace {
         )
     }
 
-    /// The name field shown while a branch is being created.
-    pub(super) fn render_new_branch_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pending = self.new_branch.as_ref()?;
+    /// The name field shown while a branch is being created or renamed.
+    pub(super) fn render_branch_prompt_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.branch_prompt.as_ref()?;
         let theme = cx.theme();
-        let from = match &pending.start {
-            Some(hash) => format!("New branch at {}", short(hash)),
-            None => "New branch".to_string(),
+        let (title, confirm) = match &prompt.kind {
+            BranchPromptKind::Create { start: Some(hash) } => {
+                (format!("New branch at {}", short(hash)), "Create Branch")
+            }
+            BranchPromptKind::Create { start: None } => ("New branch".to_string(), "Create Branch"),
+            BranchPromptKind::Rename { old } => (format!("Rename “{old}” to"), "Rename Branch"),
         };
         Some(
             h_flex()
@@ -267,14 +290,14 @@ impl Workspace {
                 .gap_2()
                 .border_b_1()
                 .border_color(theme.border)
-                .child(div().flex_none().text_sm().child(from))
+                .child(div().flex_none().text_sm().child(title))
                 .child(div().flex_1().child(Input::new(&self.branch_input).small()))
                 .child(
-                    Button::new("create-branch")
+                    Button::new("submit-branch")
                         .primary()
                         .small()
-                        .label("Create Branch")
-                        .on_click(cx.listener(|this, _, _, cx| this.create_branch(cx))),
+                        .label(confirm)
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_branch_prompt(cx))),
                 )
                 .child(
                     Button::new("cancel-branch")
@@ -282,7 +305,7 @@ impl Workspace {
                         .small()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.new_branch = None;
+                            this.branch_prompt = None;
                             cx.notify();
                         })),
                 )
@@ -314,7 +337,7 @@ impl Workspace {
                 .small()
                 .label(label)
                 .dropdown_caret(true)
-                .dropdown_menu(move |mut menu, _, _| {
+                .dropdown_menu(move |mut menu, window, cx| {
                     for branch in &branches {
                         let (workspace, repo) = (workspace.clone(), path.clone());
                         let name = branch.name.clone();
@@ -336,14 +359,66 @@ impl Workspace {
                     if !branches.is_empty() {
                         menu = menu.separator();
                     }
-                    let workspace = workspace.clone();
-                    menu.item(
-                        PopupMenuItem::new("New Branch…").on_click(move |_, window, cx| {
-                            workspace
-                                .update(cx, |this, cx| this.begin_new_branch(None, window, cx))
+                    let creator = workspace.clone();
+                    menu = menu.item(PopupMenuItem::new("New Branch…").on_click(
+                        move |_, window, cx| {
+                            creator
+                                .update(cx, |this, cx| {
+                                    this.begin_branch_prompt(
+                                        BranchPromptKind::Create { start: None },
+                                        window,
+                                        cx,
+                                    )
+                                })
                                 .ok();
-                        }),
-                    )
+                        },
+                    ));
+                    if let Some(current) = branches.iter().find(|branch| branch.current) {
+                        let (renamer, old) = (workspace.clone(), current.name.clone());
+                        menu = menu.item(PopupMenuItem::new("Rename Current Branch…").on_click(
+                            move |_, window, cx| {
+                                let old = old.clone();
+                                renamer
+                                    .update(cx, |this, cx| {
+                                        this.begin_branch_prompt(
+                                            BranchPromptKind::Rename { old },
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .ok();
+                            },
+                        ));
+                    }
+                    // The checked-out branch cannot be deleted, so it is not offered.
+                    let others: Vec<_> = branches
+                        .iter()
+                        .filter(|branch| !branch.current)
+                        .map(|branch| branch.name.clone())
+                        .collect();
+                    if !others.is_empty() {
+                        let (workspace, repo) = (workspace.clone(), path.clone());
+                        menu = menu.submenu("Delete Branch", window, cx, move |mut menu, _, _| {
+                            for name in &others {
+                                let (workspace, repo) = (workspace.clone(), repo.clone());
+                                let name = name.clone();
+                                menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                    move |_, _, cx| {
+                                        let (repo, name) = (repo.clone(), name.clone());
+                                        workspace
+                                            .update(cx, |this, cx| {
+                                                this.run_git(cx, move || {
+                                                    git::branch::delete(&repo, &name)
+                                                })
+                                            })
+                                            .ok();
+                                    },
+                                ));
+                            }
+                            menu
+                        });
+                    }
+                    menu
                 })
                 .into_any_element(),
         )

@@ -1,0 +1,110 @@
+//! Application data that the views render. No drawing here.
+
+use std::path::{Path, PathBuf};
+
+use crate::discover::discover;
+use crate::git::branch::{self, Branch};
+use crate::git::status::{RepoStatus, status};
+
+/// One repository of the open project and its last known status.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub path: PathBuf,
+    /// Path relative to the project folder; the folder's own name when the
+    /// project is itself the repository.
+    pub name: String,
+    pub status: RepoStatus,
+    pub branches: Vec<Branch>,
+    /// Set when git could not report status.
+    pub error: Option<String>,
+}
+
+/// A changed file and which of its diffs is meant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub repo: PathBuf,
+    pub path: String,
+    pub staged: bool,
+}
+
+/// What the main pane shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// The diff of a changed file.
+    Change(Selection),
+    /// A whole file from the file browser.
+    File(PathBuf),
+    /// Everything one commit changed.
+    Commit {
+        repo: PathBuf,
+        hash: String,
+        subject: String,
+    },
+}
+
+pub fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Discovers the project's repositories and reads each one's status.
+/// Blocking: run on a background thread.
+pub fn load_repos(project: &Path) -> Vec<Repo> {
+    discover(project)
+        .into_iter()
+        .map(|path| {
+            let name = match path.strip_prefix(project) {
+                Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+                _ => display_name(&path),
+            };
+            let (status, error) = match status(&path) {
+                Ok(status) => (status, None),
+                Err(err) => (RepoStatus::default(), Some(err.message)),
+            };
+            let branches = branch::list(&path).unwrap_or_default();
+            Repo {
+                path,
+                name,
+                status,
+                branches,
+                error,
+            }
+        })
+        .collect()
+}
+
+/// A short "how long ago" label; `timestamp` and `now` are Unix seconds.
+pub fn relative_time(timestamp: i64, now: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let age = now - timestamp;
+    match age {
+        _ if age < MINUTE => "just now".into(),
+        _ if age < HOUR => format!("{}m ago", age / MINUTE),
+        _ if age < DAY => format!("{}h ago", age / HOUR),
+        _ if age < 30 * DAY => format!("{}d ago", age / DAY),
+        _ if age < 365 * DAY => format!("{}mo ago", age / (30 * DAY)),
+        _ => format!("{}y ago", age / (365 * DAY)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_time;
+
+    #[test]
+    fn relative_time_picks_the_largest_unit() {
+        let now = 1_000_000_000;
+        let ago = |seconds| relative_time(now - seconds, now);
+        assert_eq!(ago(5), "just now");
+        assert_eq!(ago(59 * 60), "59m ago");
+        assert_eq!(ago(3 * 3600), "3h ago");
+        assert_eq!(ago(29 * 86400), "29d ago");
+        assert_eq!(ago(90 * 86400), "3mo ago");
+        assert_eq!(ago(800 * 86400), "2y ago");
+        // A clock skewed into the future must not underflow.
+        assert_eq!(ago(-30), "just now");
+    }
+}

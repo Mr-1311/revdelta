@@ -1,0 +1,1182 @@
+//! The single window: its state, the actions on it, and the outer layout.
+//! The sidebar tabs are drawn in `changes_panel` and `files_panel`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::hint;
+use crate::app::{Repo, Shown, display_name, load_repos};
+use crate::git;
+use crate::git::branch::ResetMode;
+use crate::git::log::Commit;
+use crate::git::status::ChangeKind;
+use crate::store::Store;
+use crate::tree::{FileTree, read_text};
+use crate::watcher::ProjectWatcher;
+
+/// How often file-system changes are folded into one refresh.
+const WATCH_INTERVAL: Duration = Duration::from_millis(300);
+
+/// Commits fetched per page of history.
+const HISTORY_PAGE: usize = 200;
+
+/// A branch about to be created, waiting for its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NewBranch {
+    pub(super) repo: PathBuf,
+    /// The commit to start from; HEAD when `None`.
+    pub(super) start: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncKind {
+    Fetch,
+    Pull,
+    Push,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Changes,
+    Files,
+    History,
+}
+
+const TABS: [(SidebarTab, &str); 3] = [
+    (SidebarTab::Changes, "Changes"),
+    (SidebarTab::Files, "Files"),
+    (SidebarTab::History, "History"),
+];
+
+pub struct Workspace {
+    store: Store,
+    store_path: Option<PathBuf>,
+    pub(super) project: Option<PathBuf>,
+    pub(super) repos: Vec<Repo>,
+    pub(super) loading: bool,
+    tab: SidebarTab,
+    pub(super) shown: Option<Shown>,
+    diff: Entity<DiffState>,
+    /// Bumped per request so a slow, superseded result is dropped on arrival.
+    repos_generation: u64,
+    diff_generation: u64,
+    /// Why the shown file could not be displayed.
+    diff_error: Option<SharedString>,
+    /// Git's message from the last failed action.
+    error: Option<SharedString>,
+    /// The repository the commit box targets; the first one when unset.
+    pub(super) active_repo: Option<PathBuf>,
+    pub(super) commit_input: Entity<TextareaState>,
+    pub(super) amend: bool,
+    pub(super) tree: FileTree,
+    /// History of the active repository, newest first.
+    pub(super) history: Vec<Commit>,
+    /// Whether older commits remain to be loaded.
+    pub(super) history_more: bool,
+    history_generation: u64,
+    pub(super) new_branch: Option<NewBranch>,
+    pub(super) branch_input: Entity<InputState>,
+    /// The remote operation in flight, if any.
+    pub(super) syncing: Option<SyncKind>,
+    /// Polls the project's file watcher; replaced when the project changes.
+    watch_task: Option<Task<()>>,
+}
+
+impl Workspace {
+    /// `open` is a project folder to open right away (from the command
+    /// line); otherwise the last project is reopened.
+    pub fn new(
+        store_path: Option<PathBuf>,
+        open: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store = store_path.as_deref().map(Store::load).unwrap_or_default();
+        let last = open
+            .or_else(|| store.last_project.clone())
+            .filter(|path| path.is_dir());
+        let mut this = Self {
+            store,
+            store_path,
+            project: None,
+            repos: Vec::new(),
+            loading: false,
+            tab: SidebarTab::Changes,
+            shown: None,
+            diff: cx.new(|cx| DiffState::new([], cx).with_mode(DiffMode::Split)),
+            repos_generation: 0,
+            diff_generation: 0,
+            diff_error: None,
+            error: None,
+            active_repo: None,
+            commit_input: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("Commit message")),
+            amend: false,
+            tree: FileTree::default(),
+            history: Vec::new(),
+            history_more: false,
+            history_generation: 0,
+            new_branch: None,
+            branch_input: cx.new(|cx| InputState::new(window, cx).placeholder("Branch name")),
+            syncing: None,
+            watch_task: None,
+        };
+        cx.subscribe(&this.branch_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.create_branch(cx);
+            }
+        })
+        .detach();
+        // Coming back from the editor or terminal is when things have changed.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh(cx);
+            }
+        })
+        .detach();
+        if let Some(project) = last {
+            this.open_project(project, cx);
+        }
+        this
+    }
+
+    fn save_store(&mut self) {
+        if let Some(path) = &self.store_path
+            && let Err(err) = self.store.save(path)
+        {
+            self.error = Some(format!("Could not save project list: {err}").into());
+        }
+    }
+
+    fn add_project(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add Project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| this.open_project(path, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Forgets everything about the open project's contents.
+    fn clear_project_state(&mut self, cx: &mut Context<Self>) {
+        self.repos.clear();
+        self.shown = None;
+        self.active_repo = None;
+        self.amend = false;
+        self.error = None;
+        self.diff_error = None;
+        self.history.clear();
+        self.history_more = false;
+        self.history_generation += 1;
+        self.new_branch = None;
+        self.repos_generation += 1;
+        self.diff_generation += 1;
+        self.diff.update(cx, |diff, cx| diff.set_files([], cx));
+    }
+
+    fn open_project(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+        self.store.remember(&project);
+        self.save_store();
+        self.clear_project_state(cx);
+        self.tree.reset(&project);
+        self.watch(&project, cx);
+        self.project = Some(project);
+        self.loading = true;
+        self.refresh(cx);
+    }
+
+    fn remove_project(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+        self.store.forget(&project);
+        self.save_store();
+        if self.project.as_ref() == Some(&project) {
+            self.project = None;
+            self.watch_task = None;
+            self.tree.clear();
+            self.clear_project_state(cx);
+        }
+        cx.notify();
+    }
+
+    /// Refreshes whenever files under `project` change. Without a watcher
+    /// (it can fail on exotic file systems) the app still refreshes when its
+    /// window is activated.
+    fn watch(&mut self, project: &std::path::Path, cx: &mut Context<Self>) {
+        // Headless tests drive refreshes themselves.
+        if cfg!(test) {
+            return;
+        }
+        let Ok(watcher) = ProjectWatcher::new(project) else {
+            self.watch_task = None;
+            return;
+        };
+        self.watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_INTERVAL).await;
+                if watcher.take_dirty()
+                    && this.update(cx, |this, cx| this.refresh(cx)).is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Re-reads repositories, status and the file tree, then the shown file.
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.tree.reload();
+        self.repos_generation += 1;
+        let generation = self.repos_generation;
+        cx.spawn(async move |this, cx| {
+            let repos = cx
+                .background_spawn(async move { load_repos(&project) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.repos_generation != generation {
+                    return;
+                }
+                this.repos = repos;
+                this.loading = false;
+                this.reconcile_shown();
+                this.load_shown(cx);
+                if this.tab == SidebarTab::History {
+                    this.load_history(false, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Stops showing a change that no longer exists or a file that is gone.
+    fn reconcile_shown(&mut self) {
+        let still_there = match &self.shown {
+            None => return,
+            Some(Shown::File(path)) => path.is_file(),
+            // A commit stays valid whatever the worktree does.
+            Some(Shown::Commit { .. }) => return,
+            Some(Shown::Change(selection)) => self
+                .repos
+                .iter()
+                .filter(|repo| repo.path == selection.repo)
+                .flat_map(|repo| &repo.status.entries)
+                .any(|entry| {
+                    entry.path == selection.path
+                        && if selection.staged {
+                            entry.staged.is_some()
+                        } else {
+                            entry.unstaged.is_some()
+                        }
+                }),
+        };
+        if !still_there {
+            self.shown = None;
+        }
+    }
+
+    pub(super) fn active_repo(&self) -> Option<&Repo> {
+        self.active_repo
+            .as_ref()
+            .and_then(|path| self.repos.iter().find(|repo| repo.path == *path))
+            .or_else(|| self.repos.first())
+    }
+
+    pub(super) fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
+        if let Shown::Change(selection) = &shown {
+            self.active_repo = Some(selection.repo.clone());
+        }
+        self.shown = Some(shown);
+        self.load_shown(cx);
+        cx.notify();
+    }
+
+    /// Loads what `shown` names into the diff view, off the UI thread.
+    fn load_shown(&mut self, cx: &mut Context<Self>) {
+        self.diff_generation += 1;
+        let generation = self.diff_generation;
+        let Some(shown) = self.shown.clone() else {
+            self.diff_error = None;
+            self.diff.update(cx, |diff, cx| diff.set_files([], cx));
+            return;
+        };
+        let untracked = matches!(&shown, Shown::Change(selection) if self
+            .repos
+            .iter()
+            .filter(|repo| repo.path == selection.repo)
+            .flat_map(|repo| &repo.status.entries)
+            .any(|entry| {
+                entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
+            }));
+        let project = self.project.clone();
+        cx.spawn(async move |this, cx| {
+            let result: Result<Vec<DiffFile>, String> = cx
+                .background_spawn(async move {
+                    match shown {
+                        Shown::Change(selection) => {
+                            let patch = if selection.staged {
+                                git::diff::staged(&selection.repo, &selection.path)
+                            } else if untracked {
+                                git::diff::untracked(&selection.repo, &selection.path)
+                            } else {
+                                git::diff::unstaged(&selection.repo, &selection.path)
+                            }
+                            .map_err(|err| err.message)?;
+                            DiffFile::parse(&patch)
+                                .map_err(|err| format!("Could not read diff: {err}"))
+                        }
+                        Shown::Commit { repo, hash, .. } => {
+                            let patch =
+                                git::diff::commit(&repo, &hash).map_err(|err| err.message)?;
+                            DiffFile::parse(&patch)
+                                .map_err(|err| format!("Could not read diff: {err}"))
+                        }
+                        Shown::File(path) => {
+                            let text = read_text(&path)?;
+                            let label = project
+                                .as_deref()
+                                .and_then(|project| path.strip_prefix(project).ok())
+                                .unwrap_or(&path)
+                                .display()
+                                .to_string();
+                            Ok(vec![DiffFile::unchanged(label, &text)])
+                        }
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.diff_generation != generation {
+                    return;
+                }
+                let (files, error) = match result {
+                    Ok(files) => (files, None),
+                    Err(message) => (Vec::new(), Some(message.into())),
+                };
+                this.diff_error = error;
+                this.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs a git action in the background, then refreshes. A failure shows
+    /// git's own message.
+    pub(super) fn run_git(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce() -> git::Result<()> + Send + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { action() }).await;
+            this.update(cx, |this, cx| {
+                this.error = result.err().map(|err| err.message.into());
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Throws away a file's worktree changes after the user confirms.
+    pub(super) fn discard(
+        &mut self,
+        repo: PathBuf,
+        path: String,
+        untracked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (message, confirm) = if untracked {
+            (format!("Delete “{path}”?"), "Delete File")
+        } else {
+            (format!("Discard changes to “{path}”?"), "Discard Changes")
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("This cannot be undone."),
+            &[confirm, "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.run_git(cx, move || {
+                    if untracked {
+                        git::commit::discard_untracked(&repo, &path)
+                    } else {
+                        git::commit::discard(&repo, &path)
+                    }
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repo().map(|repo| repo.path.clone()) else {
+            return;
+        };
+        let message = self.commit_input.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            self.error = Some("Enter a commit message first.".into());
+            cx.notify();
+            return;
+        }
+        let amend = self.amend;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { git::commit::commit(&repo, &message, amend) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        this.error = None;
+                        this.amend = false;
+                        this.commit_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                    Err(err) => this.error = Some(err.message.into()),
+                }
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turning amend on with an empty box pre-fills the last commit's message.
+    pub(super) fn toggle_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.amend = !self.amend;
+        cx.notify();
+        let empty = self.commit_input.read(cx).value().trim().is_empty();
+        let Some(repo) = self.active_repo().map(|repo| repo.path.clone()) else {
+            return;
+        };
+        if !self.amend || !empty {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let message = cx
+                .background_spawn(async move { git::commit::last_message(&repo) })
+                .await;
+            this.update_in(cx, |this, window, cx| match message {
+                Ok(message) if this.amend => this
+                    .commit_input
+                    .update(cx, |input, cx| input.set_value(message, window, cx)),
+                Ok(_) => {}
+                Err(err) => {
+                    this.amend = false;
+                    this.error = Some(err.message.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Makes `repo` the target of the commit box, branch menu and history.
+    pub(super) fn set_active_repo(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
+        if self.active_repo().is_some_and(|active| active.path == repo) {
+            return;
+        }
+        self.active_repo = Some(repo);
+        self.history.clear();
+        self.history_more = false;
+        if self.tab == SidebarTab::History {
+            self.load_history(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == SidebarTab::History {
+            self.load_history(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Loads the active repository's history: the next page when `more`,
+    /// otherwise everything shown so far again.
+    pub(super) fn load_history(&mut self, more: bool, cx: &mut Context<Self>) {
+        self.history_generation += 1;
+        let generation = self.history_generation;
+        let Some(repo) = self.active_repo().map(|repo| repo.path.clone()) else {
+            self.history.clear();
+            self.history_more = false;
+            return;
+        };
+        let (skip, limit) = if more {
+            (self.history.len(), HISTORY_PAGE)
+        } else {
+            (0, self.history.len().max(HISTORY_PAGE))
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { git::log::log(&repo, skip, limit) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.history_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(commits) => {
+                        this.history_more = commits.len() == limit;
+                        if more {
+                            this.history.extend(commits);
+                        } else {
+                            this.history = commits;
+                        }
+                    }
+                    Err(err) => this.error = Some(err.message.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the name field for a branch starting at `start` (HEAD if `None`).
+    pub(super) fn begin_new_branch(
+        &mut self,
+        start: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repo().map(|repo| repo.path.clone()) else {
+            return;
+        };
+        self.new_branch = Some(NewBranch { repo, start });
+        self.branch_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn create_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.new_branch.clone() else {
+            return;
+        };
+        let name = self.branch_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.new_branch = None;
+        self.run_git(cx, move || {
+            git::branch::create(&pending.repo, &name, pending.start.as_deref())
+        });
+    }
+
+    /// Moves the current branch to `hash`. A hard reset destroys uncommitted
+    /// work, so it asks first.
+    pub(super) fn reset_to(
+        &mut self,
+        repo: PathBuf,
+        hash: String,
+        mode: ResetMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mode == ResetMode::Soft {
+            self.run_git(cx, move || git::branch::reset(&repo, mode, &hash));
+            return;
+        }
+        let short = hash[..hash.len().min(7)].to_string();
+        let answer = window.prompt(
+            PromptLevel::Critical,
+            &format!("Hard reset to {short}?"),
+            Some(
+                "The branch moves to this commit and every uncommitted change is \
+                 discarded. This cannot be undone.",
+            ),
+            &["Hard Reset", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.run_git(cx, move || git::branch::reset(&repo, mode, &hash));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fetches, pulls or pushes the active repository.
+    pub(super) fn sync(&mut self, kind: SyncKind, cx: &mut Context<Self>) {
+        if self.syncing.is_some() {
+            return;
+        }
+        let Some(repo) = self.active_repo() else {
+            return;
+        };
+        let path = repo.path.clone();
+        let branch = repo.status.branch.clone();
+        let has_upstream = repo.status.upstream.is_some();
+        self.syncing = Some(kind);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    match kind {
+                        SyncKind::Fetch => git::sync::fetch(&path),
+                        SyncKind::Pull => git::sync::pull(&path),
+                        SyncKind::Push => match branch {
+                            Some(branch) => git::sync::push(&path, &branch, has_upstream),
+                            None => Err(git::GitError {
+                                message: "Check out a branch before pushing.".into(),
+                            }),
+                        },
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.syncing = None;
+                this.error = result.err().map(|err| err.message.into());
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_diff_mode(&mut self, cx: &mut Context<Self>) {
+        self.diff.update(cx, |diff, cx| {
+            let next = match diff.mode() {
+                DiffMode::Split => DiffMode::Unified,
+                _ => DiffMode::Split,
+            };
+            diff.set_mode(next, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self
+            .project
+            .as_deref()
+            .map(display_name)
+            .unwrap_or_else(|| "Select Project".into());
+        let projects = self.store.projects.clone();
+        let current = self.project.clone();
+        let workspace = cx.entity().downgrade();
+        let split = self.diff.read(cx).mode() == DiffMode::Split;
+        let branch_menu = self.render_branch_menu(cx);
+        let sync_buttons = self.render_sync_buttons(cx);
+
+        TitleBar::new()
+            .child(
+                h_flex().gap_1().child(
+                    Button::new("project-menu")
+                        .ghost()
+                        .small()
+                        .label(label)
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for project in &projects {
+                                let target = project.clone();
+                                let workspace = workspace.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(display_name(project))
+                                        .checked(current.as_ref() == Some(project))
+                                        .on_click(move |_, _, cx| {
+                                            let target = target.clone();
+                                            workspace
+                                                .update(cx, |this, cx| {
+                                                    this.open_project(target, cx)
+                                                })
+                                                .ok();
+                                        }),
+                                );
+                            }
+                            if !projects.is_empty() {
+                                menu = menu.separator();
+                            }
+                            let adder = workspace.clone();
+                            menu = menu.item(PopupMenuItem::new("Add Project…").on_click(
+                                move |_, _, cx| {
+                                    adder.update(cx, |this, cx| this.add_project(cx)).ok();
+                                },
+                            ));
+                            if let Some(current) = current.clone() {
+                                let remover = workspace.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "Remove “{}” from List",
+                                        display_name(&current)
+                                    ))
+                                    .on_click(move |_, _, cx| {
+                                        let current = current.clone();
+                                        remover
+                                            .update(cx, |this, cx| {
+                                                this.remove_project(current, cx)
+                                            })
+                                            .ok();
+                                    }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .children(branch_menu),
+            )
+            .child(
+                h_flex().pr_2().gap_1().children(sync_buttons).child(
+                    Button::new("diff-mode")
+                        .ghost()
+                        .small()
+                        .label(if split { "Split" } else { "Unified" })
+                        .tooltip("Switch between split and unified diff")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_mode(cx))),
+                ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = TABS.iter().position(|(tab, _)| *tab == self.tab).unwrap_or(0);
+        v_flex()
+            .size_full()
+            .bg(cx.theme().sidebar)
+            .child(
+                TabBar::new("sidebar-tabs")
+                    .underline()
+                    .selected_index(selected)
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.set_tab(TABS[*ix].0, cx);
+                    }))
+                    .children(TABS.iter().map(|(_, label)| Tab::new().label(*label))),
+            )
+            .child(
+                div()
+                    .id("sidebar-content")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(match self.tab {
+                        SidebarTab::Changes => self.render_changes(cx),
+                        SidebarTab::Files => self.render_files(cx),
+                        SidebarTab::History => self.render_history(cx),
+                    }),
+            )
+            .when(self.tab == SidebarTab::Changes, |this| {
+                this.children(self.render_commit_box(cx))
+            })
+    }
+
+    fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let new_branch_bar = self.render_new_branch_bar(cx);
+        let commit_bar = self.render_commit_bar(cx);
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(div().flex_1().min_w_0().child(error))
+                        .child(
+                            Button::new("dismiss-error")
+                                .ghost()
+                                .xsmall()
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .children(new_branch_bar)
+            .children(commit_bar)
+            .child(match (&self.shown, &self.diff_error) {
+                (None, _) => hint("Select a file to see it here.", cx),
+                (Some(_), Some(error)) => div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(error.clone())
+                    .into_any_element(),
+                (Some(_), None) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Diff::new(&self.diff).size_full())
+                    .into_any_element(),
+            })
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .text_color(cx.theme().foreground)
+            .child(self.render_title_bar(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("workspace")
+                        .child(
+                            resizable_panel()
+                                .size(px(300.))
+                                .size_range(px(200.)..px(600.))
+                                .child(self.render_sidebar(cx)),
+                        )
+                        .child(resizable_panel().child(self.render_diff_pane(cx))),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    // No glob imports here: with test-support, `gpui_kit::*` carries GPUI's
+    // own `test` macro, which would shadow Rust's `#[test]`.
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
+
+    use super::Workspace;
+    use crate::app::Shown;
+    use crate::git::status::ChangeKind;
+    use crate::git;
+    use crate::store::Store;
+    use crate::git::testing::{commit_all, repo, write};
+
+    fn open(
+        project: &Path,
+        config: &Path,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Workspace>) {
+        cx.update(gpui_kit::init);
+        let config = config.to_path_buf();
+        let project = project.to_path_buf();
+        let opened = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(Some(config), Some(project), window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        opened
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_changed_file_shows_its_diff(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "a.txt", "one\n");
+        commit_all(&root, "init");
+        write(&root, "a.txt", "two\n");
+        write(&root, "new.txt", "fresh\n");
+
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.repos.len(), 1);
+            assert_eq!(this.repos[0].status.entries.len(), 2);
+            assert_eq!(this.shown, None);
+        });
+
+        for (id, path, additions, deletions) in
+            [("file-0-u-0", "a.txt", 1, 1), ("file-0-u-1", "new.txt", 1, 0)]
+        {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, cx| {
+                assert!(matches!(&this.shown, Some(Shown::Change(shown)) if shown.path == path));
+                assert_eq!(this.diff_error, None);
+                let files = this.diff.read(cx).files();
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].path().as_ref(), path);
+                assert_eq!((files[0].additions(), files[0].deletions()), (additions, deletions));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn folder_of_repos_lists_each_and_remembers_project(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["proj-1", "nested/proj-2"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            git::run(&path, &["init", "-q", "-b", "main"]).unwrap();
+        }
+        let config = tempfile::tempdir().unwrap();
+        let config = config.path().join("projects.json");
+        let (_, workspace) = open(&root, &config, cx);
+        workspace.read_with(cx, |this, _| {
+            let names: Vec<_> = this.repos.iter().map(|repo| repo.name.as_str()).collect();
+            assert_eq!(names, ["nested/proj-2", "proj-1"]);
+        });
+        let store = Store::load(&config);
+        assert_eq!(store.last_project.as_deref(), Some(root.as_path()));
+    }
+
+    #[gpui_kit::test]
+    fn stage_then_commit_from_the_sidebar(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "a.txt", "one\n");
+        commit_all(&root, "init");
+        write(&root, "a.txt", "two\n");
+
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("stage-0-u-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let entry = &this.repos[0].status.entries[0];
+            assert_eq!(entry.staged, Some(ChangeKind::Modified));
+            assert_eq!(entry.unstaged, None);
+            // The button must not also select the row under it.
+            assert_eq!(this.shown, None);
+        });
+
+        // An empty message is refused before git is asked.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| assert!(this.error.is_some()));
+
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.commit_input
+                    .update(cx, |input, cx| input.set_value("second", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.error, None);
+            assert!(this.repos[0].status.entries.is_empty());
+            assert_eq!(this.commit_input.read(cx).value().as_ref(), "");
+        });
+        assert_eq!(git::commit::last_message(&root).unwrap(), "second");
+    }
+
+    #[gpui_kit::test]
+    fn file_browser_opens_any_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "docs/guide.md", "# Guide\n");
+        write(&root, "blob.bin", "");
+        std::fs::write(root.join("blob.bin"), [0xff, 0x00]).unwrap();
+
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("sidebar-tabs").click(1usize, cx);
+            window.render_frame(cx);
+            window.click("tree-docs", cx);
+            window.render_frame(cx);
+            window.click("tree-docs/guide.md", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.shown, Some(Shown::File(root.join("docs/guide.md"))));
+            let files = this.diff.read(cx).files();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path().as_ref(), "docs/guide.md");
+            assert!(!files[0].has_changes());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("tree-blob.bin", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert!(this.diff_error.as_ref().unwrap().contains("Binary"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_shows_commits_and_goes_back_in_time(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        for n in 1..=3 {
+            write(&root, "a.txt", &format!("{n}\n"));
+            commit_all(&root, &format!("commit {n}"));
+        }
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("sidebar-tabs").click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let subjects: Vec<_> = this.history.iter().map(|c| c.subject.as_str()).collect();
+            assert_eq!(subjects, ["commit 3", "commit 2", "commit 1"]);
+            assert!(!this.history_more);
+        });
+
+        // Open the middle commit: its patch fills the diff pane.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert!(matches!(&this.shown, Some(Shown::Commit { subject, .. }) if subject == "commit 2"));
+            let files = this.diff.read(cx).files();
+            assert_eq!(files.len(), 1);
+            assert_eq!((files[0].additions(), files[0].deletions()), (1, 1));
+        });
+
+        // Soft reset: the branch moves back, commit 3's change stays staged.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("reset-soft", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.error, None);
+            assert_eq!(this.history.len(), 2);
+            assert_eq!(this.repos[0].status.branch.as_deref(), Some("main"));
+            assert_eq!(
+                this.repos[0].status.entries[0].staged,
+                Some(ChangeKind::Modified)
+            );
+        });
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "3\n");
+
+        // A dirty tree makes git refuse the checkout; its message is shown.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 1usize), cx);
+            window.render_frame(cx);
+            window.click("checkout-commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert!(this.error.is_some());
+            assert_eq!(this.repos[0].status.branch.as_deref(), Some("main"));
+        });
+
+        // Commit the staged change, then the checkout goes through.
+        git::commit::commit(&root, "commit 3 again", false).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("checkout-commit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.error, None);
+            assert_eq!(this.repos[0].status.branch, None);
+        });
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "1\n");
+    }
+
+    #[gpui_kit::test]
+    fn new_branch_from_a_commit(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        for n in 1..=2 {
+            write(&root, "a.txt", &format!("{n}\n"));
+            commit_all(&root, &format!("commit {n}"));
+        }
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("sidebar-tabs").click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("branch-from-commit", cx);
+            workspace.update(cx, |this, cx| {
+                assert!(this.new_branch.is_some());
+                this.branch_input
+                    .update(cx, |input, cx| input.set_value("from-first", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("create-branch", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.error, None);
+            assert_eq!(this.new_branch, None);
+            let repo = &this.repos[0];
+            assert_eq!(repo.status.branch.as_deref(), Some("from-first"));
+            assert_eq!(repo.branches.len(), 2);
+            assert_eq!(this.history.len(), 1);
+        });
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "1\n");
+    }
+}

@@ -274,7 +274,14 @@ impl Workspace {
             path: entry.path.clone(),
             staged,
         };
-        let selected = matches!(&self.shown, Some(Shown::Change(shown)) if *shown == selection);
+        let selected = match &self.shown {
+            Some(Shown::Change(shown)) => *shown == selection,
+            // The file open in the editor stays marked among its changes.
+            Some(Shown::File(path)) => {
+                !selection.staged && selection.repo.join(&selection.path) == *path
+            }
+            _ => false,
+        };
         let kind = if staged { entry.staged } else { entry.unstaged };
         let (letter, color) = match kind {
             _ if entry.conflicted => ("!", theme.danger),
@@ -383,9 +390,9 @@ impl Workspace {
                     .text_color(color)
                     .child(letter),
             )
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.show(Shown::Change(selection.clone()), cx)),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open(Shown::Change(selection.clone()), window, cx)
+            }))
             .into_any_element()
     }
 

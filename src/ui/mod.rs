@@ -1,5 +1,7 @@
 pub mod actions;
 mod changes_panel;
+#[cfg(debug_assertions)]
+mod demo;
 mod files_panel;
 mod history_panel;
 pub mod workspace;

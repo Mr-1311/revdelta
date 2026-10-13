@@ -174,9 +174,9 @@ impl Workspace {
                         relative_time(commit.timestamp, now)
                     )),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(target) = target.clone() {
-                    this.show(target, cx);
+                    this.open(target, window, cx);
                 }
             }))
             .into_any_element()

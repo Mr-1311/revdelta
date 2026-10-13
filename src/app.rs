@@ -74,6 +74,39 @@ pub fn load_repos(project: &Path) -> Vec<Repo> {
         .collect()
 }
 
+/// The syntax-highlighting language for a file, by its name.
+pub fn language_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    match extension.as_str() {
+        "sh" | "bash" | "zsh" => "bash",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "css" | "scss" => "css",
+        "go" => "go",
+        "html" | "htm" => "html",
+        "java" => "java",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "json" | "jsonc" => "json",
+        "kt" | "kts" => "kotlin",
+        "md" | "mdx" => "markdown",
+        "php" => "php",
+        "py" | "pyi" => "python",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "swift" => "swift",
+        "toml" => "toml",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "yaml" | "yml" => "yaml",
+        _ => "text",
+    }
+}
+
 /// A short "how long ago" label; `timestamp` and `now` are Unix seconds.
 pub fn relative_time(timestamp: i64, now: i64) -> String {
     const MINUTE: i64 = 60;

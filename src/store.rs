@@ -4,11 +4,23 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Store {
     pub projects: Vec<PathBuf>,
     pub last_project: Option<PathBuf>,
+    /// Long lines wrap instead of scrolling sideways.
+    pub soft_wrap: bool,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            last_project: None,
+            soft_wrap: true,
+        }
+    }
 }
 
 impl Store {

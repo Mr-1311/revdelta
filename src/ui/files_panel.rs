@@ -68,17 +68,17 @@ impl Workspace {
                 div()
                     .w_3()
                     .flex_none()
-                    .text_xs()
+                    .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(marker),
             )
             .child(div().min_w_0().truncate().child(row.name))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if is_dir {
                     this.tree.toggle(&path);
                     cx.notify();
                 } else {
-                    this.show(Shown::File(path.clone()), cx);
+                    this.open(Shown::File(path.clone()), window, cx);
                 }
             }))
             .into_any_element()

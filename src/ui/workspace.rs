@@ -6,17 +6,20 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex,
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::actions;
 use super::hint;
-use crate::app::{Repo, Selection, Shown, display_name, load_repos};
+use crate::app::{Repo, Selection, Shown, display_name, language_for, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::Commit;
@@ -30,6 +33,19 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Commits fetched per page of history.
 const HISTORY_PAGE: usize = 200;
+
+/// Split view needs two sides: a diff that only adds or only removes lines is
+/// shown unified, whatever the preference.
+fn diff_mode(split: bool, files: &[DiffFile]) -> DiffMode {
+    let two_sided = files
+        .iter()
+        .any(|file| file.additions() > 0 && file.deletions() > 0);
+    if split && two_sided {
+        DiffMode::Split
+    } else {
+        DiffMode::Unified
+    }
+}
 
 /// A branch operation waiting for the user to type a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +65,17 @@ pub(super) enum BranchPromptKind {
     },
 }
 
+/// The file open in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Editing {
+    pub(super) path: PathBuf,
+    /// The text last read from or written to disk.
+    saved: SharedString,
+    pub(super) dirty: bool,
+    /// The file changed on disk while it had unsaved edits.
+    pub(super) stale: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SyncKind {
     Fetch,
@@ -57,7 +84,7 @@ pub(super) enum SyncKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
+pub(super) enum SidebarTab {
     Changes,
     Files,
     History,
@@ -78,6 +105,13 @@ pub struct Workspace {
     tab: SidebarTab,
     pub(super) shown: Option<Shown>,
     diff: Entity<DiffState>,
+    pub(super) editor: Entity<EditorState>,
+    pub(super) editing: Option<Editing>,
+    /// Long lines wrap instead of scrolling sideways.
+    pub(super) soft_wrap: bool,
+    /// The user's choice of split over unified diffs.
+    split: bool,
+    window: AnyWindowHandle,
     /// Bumped per request so a slow, superseded result is dropped on arrival.
     repos_generation: u64,
     diff_generation: u64,
@@ -117,6 +151,7 @@ impl Workspace {
         let last = open
             .or_else(|| store.last_project.clone())
             .filter(|path| path.is_dir());
+        let soft_wrap = store.soft_wrap;
         let mut this = Self {
             store,
             store_path,
@@ -126,6 +161,11 @@ impl Workspace {
             tab: SidebarTab::Changes,
             shown: None,
             diff: cx.new(|cx| DiffState::new([], cx).with_mode(DiffMode::Split)),
+            editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(soft_wrap)),
+            editing: None,
+            soft_wrap,
+            split: true,
+            window: window.window_handle(),
             repos_generation: 0,
             diff_generation: 0,
             diff_error: None,
@@ -150,6 +190,30 @@ impl Workspace {
             Theme::sync_system_appearance(Some(window), cx);
         })
         .detach();
+        cx.subscribe(&this.editor, |this, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(editing) = &mut this.editing
+            {
+                let dirty = editor.read(cx).value() != editing.saved;
+                if dirty != editing.dirty {
+                    editing.dirty = dirty;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        let closing = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing
+                .update(cx, |this, cx| {
+                    let clean = !this.is_dirty();
+                    if !clean {
+                        this.guard_unsaved(window, cx, |_, window, _| window.remove_window());
+                    }
+                    clean
+                })
+                .unwrap_or(true)
+        });
         cx.subscribe(&this.branch_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_branch_prompt(cx);
@@ -166,6 +230,8 @@ impl Workspace {
         if let Some(project) = last {
             this.open_project(project, cx);
         }
+        #[cfg(debug_assertions)]
+        super::demo::run(window, cx);
         this
     }
 
@@ -200,6 +266,7 @@ impl Workspace {
     fn clear_project_state(&mut self, cx: &mut Context<Self>) {
         self.repos.clear();
         self.shown = None;
+        self.editing = None;
         self.active_repo = None;
         self.amend = false;
         self.error = None;
@@ -293,7 +360,8 @@ impl Workspace {
     fn reconcile_shown(&mut self) {
         let still_there = match &self.shown {
             None => return,
-            Some(Shown::File(path)) => path.is_file(),
+            // Unsaved edits outlive the file; saving writes it again.
+            Some(Shown::File(path)) => path.is_file() || self.is_dirty(),
             // A commit stays valid whatever the worktree does.
             Some(Shown::Commit { .. }) => return,
             Some(Shown::Change(selection)) => self
@@ -312,6 +380,7 @@ impl Workspace {
         };
         if !still_there {
             self.shown = None;
+            self.editing = None;
         }
     }
 
@@ -322,9 +391,132 @@ impl Workspace {
             .or_else(|| self.repos.first())
     }
 
-    pub(super) fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
-        if let Shown::Change(selection) = &shown {
-            self.active_repo = Some(selection.repo.clone());
+    pub(super) fn is_dirty(&self) -> bool {
+        self.editing.as_ref().is_some_and(|editing| editing.dirty)
+    }
+
+    /// Runs `then` right away, or after asking what to do with unsaved edits.
+    /// It does not run when the user cancels or saving fails.
+    pub(super) fn guard_unsaved(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(editing) = self.editing.as_ref().filter(|editing| editing.dirty) else {
+            then(self, window, cx);
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save changes to “{}”?", display_name(&editing.path)),
+            Some("Your edits are lost if you don't save them."),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                match answer {
+                    Ok(0) if this.save_file(cx) => {}
+                    Ok(1) => this.editing = None,
+                    _ => return,
+                }
+                then(this, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows `shown`, first settling any unsaved edits.
+    pub(super) fn open(&mut self, shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.as_ref() == Some(&shown) {
+            return;
+        }
+        self.guard_unsaved(window, cx, move |this, _, cx| this.show(shown, cx));
+    }
+
+    /// Writes the editor's text to its file. False when that failed.
+    pub(super) fn save_file(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editing) = &mut self.editing else {
+            return true;
+        };
+        let text = self.editor.read(cx).value();
+        if let Err(err) = std::fs::write(&editing.path, text.as_ref()) {
+            self.error = Some(format!("Could not save {}: {err}", editing.path.display()).into());
+            cx.notify();
+            return false;
+        }
+        editing.saved = text;
+        editing.dirty = false;
+        editing.stale = false;
+        self.refresh(cx);
+        true
+    }
+
+    /// Drops unsaved edits and loads the file from disk again.
+    pub(super) fn revert_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = self.editing.take() {
+            self.shown = Some(Shown::File(editing.path));
+            self.load_shown(cx);
+        }
+    }
+
+    /// The change, if any, that the file at `path` has; unstaged first.
+    pub(super) fn change_for(&self, path: &std::path::Path) -> Option<Selection> {
+        let mut selections = self.change_selections();
+        selections.sort_by_key(|selection| selection.staged);
+        selections
+            .into_iter()
+            .find(|selection| selection.repo.join(&selection.path) == path)
+    }
+
+    /// Switches between a change's diff and its working-tree file in the
+    /// editor.
+    pub(super) fn edit_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match &self.shown {
+            Some(Shown::Change(selection)) => {
+                let path = selection.repo.join(&selection.path);
+                path.is_file().then_some(Shown::File(path))
+            }
+            Some(Shown::File(path)) => self.change_for(path).map(Shown::Change),
+            _ => None,
+        };
+        if let Some(target) = target {
+            self.open(target, window, cx);
+        }
+    }
+
+    pub(super) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.soft_wrap = !self.soft_wrap;
+        let wrap = self.soft_wrap;
+        self.editor
+            .update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
+        self.store.soft_wrap = wrap;
+        self.save_store();
+        cx.notify();
+    }
+
+    fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
+        if !matches!(&shown, Shown::File(path) if self.editing.as_ref().is_some_and(|e| e.path == *path))
+        {
+            self.editing = None;
+        }
+        match &shown {
+            Shown::Change(selection) => self.active_repo = Some(selection.repo.clone()),
+            Shown::File(path) => {
+                // The deepest repository wins when they nest.
+                let owner = self
+                    .repos
+                    .iter()
+                    .filter(|repo| path.starts_with(&repo.path))
+                    .max_by_key(|repo| repo.path.as_os_str().len());
+                if let Some(repo) = owner {
+                    self.active_repo = Some(repo.path.clone());
+                }
+            }
+            Shown::Commit { .. } => {}
         }
         self.shown = Some(shown);
         self.load_shown(cx);
@@ -348,7 +540,10 @@ impl Workspace {
         .any(|entry| {
             entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
         }));
-        let project = self.project.clone();
+        if let Shown::File(path) = shown {
+            self.load_file(path, generation, cx);
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result: Result<Vec<DiffFile>, String> = cx
                 .background_spawn(async move {
@@ -371,16 +566,7 @@ impl Workspace {
                             DiffFile::parse(&patch)
                                 .map_err(|err| format!("Could not read diff: {err}"))
                         }
-                        Shown::File(path) => {
-                            let text = read_text(&path)?;
-                            let label = project
-                                .as_deref()
-                                .and_then(|project| path.strip_prefix(project).ok())
-                                .unwrap_or(&path)
-                                .display()
-                                .to_string();
-                            Ok(vec![DiffFile::unchanged(label, &text)])
-                        }
+                        Shown::File(_) => Ok(Vec::new()),
                     }
                 })
                 .await;
@@ -393,8 +579,74 @@ impl Workspace {
                     Err(message) => (Vec::new(), Some(message.into())),
                 };
                 this.diff_error = error;
-                this.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+                let mode = diff_mode(this.split, &files);
+                this.diff.update(cx, |diff, cx| {
+                    // Mode first: rows are measured for the mode they load in.
+                    if diff.mode() != mode {
+                        diff.set_mode(mode, cx);
+                    }
+                    diff.set_files(files, cx);
+                });
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads `path` into the editor. A file already open keeps its unsaved
+    /// edits; without any, it follows what is on disk.
+    fn load_file(&mut self, path: PathBuf, generation: u64, cx: &mut Context<Self>) {
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let read = path.clone();
+            let result = cx.background_spawn(async move { read_text(&read) }).await;
+            cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    if this.diff_generation != generation {
+                        return;
+                    }
+                    cx.notify();
+                    let text: SharedString = match result {
+                        Ok(text) => text.into(),
+                        Err(message) => {
+                            if !this.is_dirty() {
+                                this.editing = None;
+                                this.diff_error = Some(message.into());
+                            }
+                            return;
+                        }
+                    };
+                    this.diff_error = None;
+                    match &mut this.editing {
+                        Some(editing) if editing.path == path => {
+                            if editing.saved == text {
+                                return;
+                            }
+                            if editing.dirty {
+                                editing.stale = true;
+                                return;
+                            }
+                            editing.saved = text.clone();
+                            this.editor
+                                .update(cx, |editor, cx| editor.set_value(text, window, cx));
+                        }
+                        _ => {
+                            let language = language_for(&path);
+                            this.editor.update(cx, |editor, cx| {
+                                editor.set_highlighter(language, cx);
+                                editor.set_value(text.clone(), window, cx);
+                            });
+                            this.editing = Some(Editing {
+                                path,
+                                saved: text,
+                                dirty: false,
+                                stale: false,
+                            });
+                        }
+                    }
+                })
+                .ok();
             })
             .ok();
         })
@@ -535,7 +787,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+    pub(super) fn set_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         self.tab = tab;
         if tab == SidebarTab::History {
             self.load_history(false, cx);
@@ -624,7 +876,7 @@ impl Workspace {
     }
 
     /// Every change row in sidebar order, for stepping through files.
-    fn change_selections(&self) -> Vec<Selection> {
+    pub(super) fn change_selections(&self) -> Vec<Selection> {
         let mut selections = Vec::new();
         for repo in &self.repos {
             for staged in [true, false] {
@@ -651,7 +903,7 @@ impl Workspace {
     }
 
     /// Shows the changed file after (or before) the current one, wrapping.
-    fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn step_file(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let selections = self.change_selections();
         if selections.is_empty() {
             return;
@@ -667,7 +919,7 @@ impl Workspace {
             (Some(ix), true) => (ix + 1) % count,
             (Some(ix), false) => (ix + count - 1) % count,
         };
-        self.show(Shown::Change(selections[next].clone()), cx);
+        self.open(Shown::Change(selections[next].clone()), window, cx);
     }
 
     /// Moves the current branch to `hash`. A hard reset destroys uncommitted
@@ -746,14 +998,19 @@ impl Workspace {
     }
 
     pub(super) fn toggle_diff_mode(&mut self, cx: &mut Context<Self>) {
-        self.diff.update(cx, |diff, cx| {
-            let next = match diff.mode() {
-                DiffMode::Split => DiffMode::Unified,
-                _ => DiffMode::Split,
-            };
-            diff.set_mode(next, cx);
-        });
+        self.split = !self.split;
+        self.apply_diff_mode(cx);
         cx.notify();
+    }
+
+    fn apply_diff_mode(&mut self, cx: &mut Context<Self>) {
+        let split = self.split;
+        self.diff.update(cx, |diff, cx| {
+            let mode = diff_mode(split, diff.files());
+            if diff.mode() != mode {
+                diff.set_mode(mode, cx);
+            }
+        });
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -765,7 +1022,7 @@ impl Workspace {
         let projects = self.store.projects.clone();
         let current = self.project.clone();
         let workspace = cx.entity().downgrade();
-        let split = self.diff.read(cx).mode() == DiffMode::Split;
+        let split = self.split;
         let branch_menu = self.render_branch_menu(cx);
         let sync_buttons = self.render_sync_buttons(cx);
 
@@ -829,14 +1086,31 @@ impl Workspace {
                     .children(branch_menu),
             )
             .child(
-                h_flex().pr_2().gap_1().children(sync_buttons).child(
-                    Button::new("diff-mode")
-                        .ghost()
-                        .small()
-                        .label(if split { "Split" } else { "Unified" })
-                        .tooltip("Switch between split and unified diff")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_mode(cx))),
-                ),
+                h_flex()
+                    .pr_2()
+                    .gap_1()
+                    .children(sync_buttons)
+                    .child(
+                        Button::new("soft-wrap")
+                            .ghost()
+                            .small()
+                            .label("Wrap")
+                            .selected(self.soft_wrap)
+                            .tooltip("Wrap long lines (⌥Z)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_soft_wrap(window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("diff-mode")
+                            .ghost()
+                            .small()
+                            .label(if split { "Split" } else { "Unified" })
+                            .tooltip("Switch between split and unified diff")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_mode(cx))),
+                    ),
             )
     }
 
@@ -851,6 +1125,7 @@ impl Workspace {
             .child(
                 TabBar::new("sidebar-tabs")
                     .underline()
+                    .px_2()
                     .selected_index(selected)
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         this.set_tab(TABS[*ix].0, cx);
@@ -867,9 +1142,109 @@ impl Workspace {
             })
     }
 
+    /// The strip above the editor (name, save state) or above a working-tree
+    /// diff (a way into the editor).
+    fn render_file_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let bar = h_flex()
+            .px_3()
+            .h_8()
+            .flex_none()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .text_sm();
+        match &self.shown {
+            Some(Shown::File(path)) => {
+                let editing = self.editing.as_ref()?;
+                let label = self
+                    .project
+                    .as_deref()
+                    .and_then(|project| path.strip_prefix(project).ok())
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+                let state = match (editing.stale, editing.dirty) {
+                    (true, _) => Some(("Changed on disk — saving overwrites it", theme.danger)),
+                    (false, true) => Some(("● Unsaved", theme.yellow)),
+                    (false, false) => None,
+                };
+                let changed = self.change_for(path).is_some();
+                Some(
+                    bar.child(div().min_w_0().truncate().child(label))
+                        .children(state.map(|(text, color)| {
+                            div().flex_none().text_xs().text_color(color).child(text)
+                        }))
+                        .child(div().flex_1())
+                        .when(changed, |this| {
+                            this.child(
+                                Button::new("show-diff")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Show Diff")
+                                    .tooltip("Back to this file's changes (⌘E)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.edit_shown(window, cx)
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("revert-file")
+                                .ghost()
+                                .xsmall()
+                                .label("Revert")
+                                .disabled(!editing.dirty)
+                                .tooltip("Drop unsaved edits")
+                                .on_click(cx.listener(|this, _, _, cx| this.revert_file(cx))),
+                        )
+                        .child(
+                            Button::new("save-file")
+                                .primary()
+                                .xsmall()
+                                .label("Save")
+                                .disabled(!editing.dirty)
+                                .tooltip("Save (⌘S)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_file(cx);
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Some(Shown::Change(selection)) if self.diff_error.is_none() => {
+                let exists = selection.repo.join(&selection.path).is_file();
+                Some(
+                    bar.child(div().text_xs().text_color(theme.muted_foreground).child(
+                        if selection.staged {
+                            "Staged changes"
+                        } else {
+                            "Working tree changes"
+                        },
+                    ))
+                    .child(div().flex_1())
+                    .when(exists, |this| {
+                        this.child(
+                            Button::new("edit-file")
+                                .ghost()
+                                .xsmall()
+                                .label("Edit File")
+                                .tooltip("Open the working-tree file in the editor (⌘E)")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.edit_shown(window, cx)),
+                                ),
+                        )
+                    })
+                    .into_any_element(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let new_branch_bar = self.render_branch_prompt_bar(cx);
         let commit_bar = self.render_commit_bar(cx);
+        let file_bar = self.render_file_bar(cx);
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -899,6 +1274,7 @@ impl Workspace {
             })
             .children(new_branch_bar)
             .children(commit_bar)
+            .children(file_bar)
             .child(match (&self.shown, &self.diff_error) {
                 (None, _) => hint("Select a file to see it here.", cx),
                 (Some(_), Some(error)) => div()
@@ -907,10 +1283,22 @@ impl Workspace {
                     .text_color(theme.muted_foreground)
                     .child(error.clone())
                     .into_any_element(),
+                (Some(Shown::File(_)), None) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .when(self.editing.is_some(), |this| {
+                        this.child(
+                            Editor::new(&self.editor)
+                                .appearance(false)
+                                .bordered(false)
+                                .size_full(),
+                        )
+                    })
+                    .into_any_element(),
                 (Some(_), None) => div()
                     .flex_1()
                     .min_h_0()
-                    .child(Diff::new(&self.diff).size_full())
+                    .child(Diff::new(&self.diff).soft_wrap(self.soft_wrap).size_full())
                     .into_any_element(),
             })
     }
@@ -942,10 +1330,26 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &actions::PreviousChange, _, cx| {
                 this.diff.update(cx, |diff, cx| diff.previous_change(cx))
             }))
-            .on_action(cx.listener(|this, _: &actions::NextFile, _, cx| this.step_file(true, cx)))
+            .on_action(cx.listener(|this, _: &actions::NextFile, window, cx| {
+                this.step_file(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::PreviousFile, window, cx| {
+                this.step_file(false, window, cx)
+            }))
             .on_action(
-                cx.listener(|this, _: &actions::PreviousFile, _, cx| this.step_file(false, cx)),
+                cx.listener(|this, _: &actions::EditFile, window, cx| this.edit_shown(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &actions::SaveFile, _, cx| {
+                this.save_file(cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleSoftWrap, window, cx| {
+                    this.toggle_soft_wrap(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &actions::Quit, window, cx| {
+                this.guard_unsaved(window, cx, |_, _, cx| cx.quit())
+            }))
             .on_action(cx.listener(|this, _: &actions::Commit, window, cx| this.commit(window, cx)))
             .on_action(cx.listener(|this, _: &actions::NewBranch, window, cx| {
                 this.begin_branch_prompt(BranchPromptKind::Create { start: None }, window, cx)
@@ -1142,10 +1546,8 @@ mod tests {
         cx.run_until_parked();
         workspace.read_with(cx, |this, cx| {
             assert_eq!(this.shown, Some(Shown::File(root.join("docs/guide.md"))));
-            let files = this.diff.read(cx).files();
-            assert_eq!(files.len(), 1);
-            assert_eq!(files[0].path().as_ref(), "docs/guide.md");
-            assert!(!files[0].has_changes());
+            assert_eq!(this.editor.read(cx).value().as_ref(), "# Guide\n");
+            assert!(!this.is_dirty());
         });
 
         cx.update_window(window, |_, window, cx| {
@@ -1156,6 +1558,83 @@ mod tests {
         cx.run_until_parked();
         workspace.read_with(cx, |this, _| {
             assert!(this.diff_error.as_ref().unwrap().contains("Binary"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editing_a_changed_file_and_saving_it(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "a.txt", "one\n");
+        commit_all(&root, "init");
+        write(&root, "a.txt", "two\n");
+
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-0-u-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("edit-file", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.shown, Some(Shown::File(root.join("a.txt"))));
+            assert_eq!(this.editor.read(cx).value().as_ref(), "two\n");
+        });
+
+        // Typing marks the file unsaved; nothing reaches disk before a save.
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.editor.update(cx, |editor, cx| {
+                    editor.focus(window, cx);
+                    editor.insert("zero\n", window, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| assert!(this.is_dirty()));
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "two\n"
+        );
+
+        // A change on disk must not clobber unsaved edits.
+        write(&root, "a.txt", "elsewhere\n");
+        workspace.update(cx, |this, cx| this.refresh(cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert!(this.editing.as_ref().unwrap().stale);
+            assert_eq!(this.editor.read(cx).value().as_ref(), "zero\ntwo\n");
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("save-file", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "zero\ntwo\n"
+        );
+        workspace.read_with(cx, |this, _| {
+            assert!(!this.is_dirty());
+            assert!(!this.editing.as_ref().unwrap().stale);
+        });
+
+        // Clean again, so the editor follows the file on disk.
+        write(&root, "a.txt", "three\n");
+        workspace.update(cx, |this, cx| this.refresh(cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.editor.read(cx).value().as_ref(), "three\n");
         });
     }
 

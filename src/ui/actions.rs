@@ -22,6 +22,9 @@ actions!(
         Fetch,
         Pull,
         Push,
+        SaveFile,
+        EditFile,
+        ToggleSoftWrap,
     ]
 );
 
@@ -44,12 +47,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", Fetch, None),
         KeyBinding::new("cmd-shift-l", Pull, None),
         KeyBinding::new("cmd-shift-p", Push, None),
+        KeyBinding::new("cmd-s", SaveFile, None),
+        KeyBinding::new("cmd-e", EditFile, None),
+        KeyBinding::new("alt-z", ToggleSoftWrap, None),
     ]);
     cx.set_menus([
         Menu::new("RevDelta").items([MenuItem::action("Quit RevDelta", Quit)]),
         Menu::new("File").items([
             MenuItem::action("Add Project…", AddProject),
             MenuItem::action("Refresh", Refresh),
+            MenuItem::separator(),
+            MenuItem::action("Edit File / Show Diff", EditFile),
+            MenuItem::action("Save", SaveFile),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -66,6 +75,7 @@ pub fn init(cx: &mut App) {
             MenuItem::action("History", ShowHistory),
             MenuItem::separator(),
             MenuItem::action("Toggle Split / Unified Diff", ToggleDiffMode),
+            MenuItem::action("Toggle Line Wrap", ToggleSoftWrap),
             MenuItem::separator(),
             MenuItem::action("Next Change", NextChange),
             MenuItem::action("Previous Change", PreviousChange),

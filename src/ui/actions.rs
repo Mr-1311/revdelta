@@ -3,6 +3,8 @@
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::*;
 
+use crate::store::Appearance;
+
 actions!(
     revdelta,
     [
@@ -30,6 +32,9 @@ actions!(
         ExpandAll,
         ClearSelection,
         ToggleTerminal,
+        UseSystemAppearance,
+        UseLightAppearance,
+        UseDarkAppearance,
     ]
 );
 
@@ -62,6 +67,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", ClearSelection, Some("Workspace")),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
     ]);
+    set_menus(Appearance::System, cx);
+}
+
+/// Builds the menu bar, with a check mark on the chosen `appearance`.
+pub fn set_menus(appearance: Appearance, cx: &mut App) {
     cx.set_menus([
         Menu::new("RevDelta").items([MenuItem::action("Quit RevDelta", Quit)]),
         Menu::new("File").items([
@@ -92,6 +102,18 @@ pub fn init(cx: &mut App) {
             MenuItem::action("Expand All Files", ExpandAll),
             MenuItem::separator(),
             MenuItem::action("Toggle Terminal", ToggleTerminal),
+            MenuItem::separator(),
+            MenuItem::submenu(
+                Menu::new("Appearance").items([
+                    MenuItem::action("Match System", UseSystemAppearance)
+                        .checked(appearance == Appearance::System),
+                    MenuItem::separator(),
+                    MenuItem::action("Light", UseLightAppearance)
+                        .checked(appearance == Appearance::Light),
+                    MenuItem::action("Dark", UseDarkAppearance)
+                        .checked(appearance == Appearance::Dark),
+                ]),
+            ),
             MenuItem::separator(),
             MenuItem::action("Next Change", NextChange),
             MenuItem::action("Previous Change", PreviousChange),

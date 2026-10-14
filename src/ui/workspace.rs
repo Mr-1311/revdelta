@@ -14,7 +14,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme,
-    TitleBar, WindowExt as _, h_flex, v_flex,
+    ThemeMode, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,7 +30,7 @@ use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::Commit;
 use crate::git::status::ChangeKind;
-use crate::store::Store;
+use crate::store::{Appearance, Store};
 use crate::tree::{FileTree, read_text};
 use crate::watcher::ProjectWatcher;
 
@@ -225,9 +225,12 @@ impl Workspace {
         };
         // Shortcuts are handled on the focused path, so start with focus.
         this.focus_handle.focus(window, cx);
-        Theme::sync_system_appearance(Some(window), cx);
-        cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+        this.apply_appearance(window, cx);
+        actions::set_menus(this.store.appearance, cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.store.appearance == Appearance::System {
+                Theme::sync_system_appearance(Some(window), cx);
+            }
         })
         .detach();
         cx.subscribe(&this.editor, |this, editor, event: &InputEvent, cx| {
@@ -648,6 +651,29 @@ impl Workspace {
                     .child(terminal),
             )
             .into_any_element()
+    }
+
+    /// Uses the light or dark theme, or follows the system, and remembers
+    /// the choice.
+    pub(super) fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.appearance = appearance;
+        self.save_store();
+        self.apply_appearance(window, cx);
+        actions::set_menus(appearance, cx);
+        cx.notify();
+    }
+
+    fn apply_appearance(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.store.appearance {
+            Appearance::System => Theme::sync_system_appearance(Some(window), cx),
+            Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+            Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+        }
     }
 
     pub(super) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2182,6 +2208,21 @@ impl Render for Workspace {
                     this.toggle_terminal(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &actions::UseSystemAppearance, window, cx| {
+                    this.set_appearance(Appearance::System, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::UseLightAppearance, window, cx| {
+                    this.set_appearance(Appearance::Light, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::UseDarkAppearance, window, cx| {
+                    this.set_appearance(Appearance::Dark, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::SaveFile, _, cx| {
                 this.save_file(cx);
             }))
@@ -2502,6 +2543,28 @@ mod tests {
         // Hidden, the shell keeps running for next time.
         workspace.read_with(cx, |this, _| assert!(this.terminal.is_some()));
         assert!(!Store::load(&store).terminal_open);
+    }
+
+    #[gpui_kit::test]
+    fn appearance_is_chosen_and_remembered(cx: &mut TestAppContext) {
+        use crate::store::Appearance;
+        use gpui_kit::component::Theme;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let store = config.path().join("projects.json");
+        let (window, workspace) = open(&root, &store, cx);
+
+        for (appearance, dark) in [(Appearance::Dark, true), (Appearance::Light, false)] {
+            cx.update_window(window, |_, window, cx| {
+                workspace.update(cx, |this, cx| this.set_appearance(appearance, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| assert_eq!(Theme::global(cx).is_dark(), dark));
+            assert_eq!(Store::load(&store).appearance, appearance);
+        }
     }
 
     #[gpui_kit::test]

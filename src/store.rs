@@ -4,6 +4,17 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Which theme the app uses.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    /// Light or dark, following the system as it changes.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Store {
@@ -14,6 +25,7 @@ pub struct Store {
     /// The terminal panel was open when the app last ran.
     pub terminal_open: bool,
     pub terminal_height: f32,
+    pub appearance: Appearance,
 }
 
 impl Default for Store {
@@ -24,6 +36,7 @@ impl Default for Store {
             soft_wrap: true,
             terminal_open: false,
             terminal_height: 260.,
+            appearance: Appearance::System,
         }
     }
 }
@@ -85,6 +98,7 @@ mod tests {
         store.remember(Path::new("/a"));
         store.remember(Path::new("/b"));
         store.remember(Path::new("/a"));
+        store.appearance = Appearance::Dark;
         assert_eq!(store.projects.len(), 2);
         store.save(&path).unwrap();
         assert_eq!(Store::load(&path), store);
@@ -92,5 +106,14 @@ mod tests {
         store.forget(Path::new("/a"));
         assert_eq!(store.projects, [PathBuf::from("/b")]);
         assert_eq!(store.last_project, None);
+    }
+
+    #[test]
+    fn appearance_reads_as_a_word() {
+        let store: Store = serde_json::from_str(r#"{"appearance": "light"}"#).unwrap();
+        assert_eq!(store.appearance, Appearance::Light);
+        // Older files without the field follow the system.
+        let store: Store = serde_json::from_str("{}").unwrap();
+        assert_eq!(store.appearance, Appearance::System);
     }
 }

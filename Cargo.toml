@@ -31,10 +31,13 @@ gpui-kit = { version = "=0.7.3", features = [
     "tree-sitter-typescript",
     "tree-sitter-yaml",
 ] }
+# Already built for GPUI: used only to read image sizes.
+image = { version = "0.25", default-features = false }
 notify = "8.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 trash = "5.2.9"
+usvg = { version = "0.46", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.7.3", features = ["test-support"] }

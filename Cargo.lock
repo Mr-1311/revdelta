@@ -5810,11 +5810,13 @@ version = "0.1.0"
 dependencies = [
  "dirs 7.0.0",
  "gpui-kit",
+ "image",
  "notify",
  "serde",
  "serde_json",
  "tempfile",
  "trash",
+ "usvg 0.46.0",
 ]
 
 [[package]]

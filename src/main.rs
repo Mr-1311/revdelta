@@ -3,6 +3,7 @@ mod discover;
 #[allow(dead_code)]
 mod git;
 mod github;
+mod media;
 mod store;
 mod tree;
 mod ui;

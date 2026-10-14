@@ -83,6 +83,17 @@ pub fn run_allowing(repo: &Path, args: &[&str], ok_codes: &[i32]) -> Result<Stri
 }
 
 /// Runs git with `input` on stdin.
+/// Like `run`, for output that is not text (file contents).
+pub fn run_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = command(repo, args).output().map_err(spawn_error)?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    Err(GitError {
+        message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    })
+}
+
 pub fn run_with_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String> {
     let mut child = command(repo, args)
         .stdin(Stdio::piped())

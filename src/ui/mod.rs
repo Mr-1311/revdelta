@@ -5,6 +5,7 @@ mod demo;
 mod files_panel;
 mod history_panel;
 pub mod icons;
+mod preview;
 pub(crate) mod remote_dialogs;
 pub mod workspace;
 

@@ -21,6 +21,7 @@ use gpui_kit::*;
 
 use super::actions;
 use super::hint;
+use super::preview::{Preview, shown_image};
 use crate::app::{Repo, Selection, Shown, display_name, language_for, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
@@ -116,18 +117,22 @@ pub struct Workspace {
     diff: Entity<DiffState>,
     pub(super) editor: Entity<EditorState>,
     pub(super) editing: Option<Editing>,
+    /// The picture(s) shown instead of text, for image files.
+    pub(super) preview: Option<Preview>,
+    /// Pictures at their own size instead of fitted to the pane.
+    pub(super) actual_size: bool,
     /// Long lines wrap instead of scrolling sideways.
     pub(super) soft_wrap: bool,
     /// The user's choice of split over unified diffs.
-    split: bool,
+    pub(super) split: bool,
     /// The diff shows every line of its files, not only the changed parts.
     pub(super) whole_file: bool,
     window: AnyWindowHandle,
     /// Bumped per request so a slow, superseded result is dropped on arrival.
     repos_generation: u64,
-    diff_generation: u64,
+    pub(super) diff_generation: u64,
     /// Why the shown file could not be displayed.
-    diff_error: Option<SharedString>,
+    pub(super) diff_error: Option<SharedString>,
     /// Git's message from the last failed action.
     pub(super) error: Option<SharedString>,
     /// The repository the commit box targets; the first one when unset.
@@ -178,6 +183,8 @@ impl Workspace {
             diff: cx.new(|cx| DiffState::new([], cx).with_mode(DiffMode::Split)),
             editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(soft_wrap)),
             editing: None,
+            preview: None,
+            actual_size: false,
             soft_wrap,
             split: true,
             whole_file: false,
@@ -283,6 +290,7 @@ impl Workspace {
         self.repos.clear();
         self.shown = None;
         self.editing = None;
+        self.preview = None;
         self.clear_picks();
         self.active_repo = None;
         self.amend = false;
@@ -552,6 +560,8 @@ impl Workspace {
 
     fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
         self.whole_file = false;
+        // The old picture would linger until the new one is read.
+        self.preview = None;
         if !matches!(&shown, Shown::File(path) if self.editing.as_ref().is_some_and(|e| e.path == *path))
         {
             self.editing = None;
@@ -599,9 +609,15 @@ impl Workspace {
         let generation = self.diff_generation;
         let Some(shown) = self.shown.clone() else {
             self.diff_error = None;
+            self.preview = None;
             self.diff.update(cx, |diff, cx| diff.set_files([], cx));
             return;
         };
+        if let Some(format) = shown_image(&shown) {
+            self.load_preview(shown, format, generation, cx);
+            return;
+        }
+        self.preview = None;
         let untracked = matches!(&shown, Shown::Change(selection) if self
         .repos
         .iter()
@@ -1319,6 +1335,71 @@ impl Workspace {
             .tooltip("Show every line, not only the changed parts (⌘⇧W)")
             .on_click(cx.listener(|this, _, _, cx| this.toggle_whole_file(cx)));
         match &self.shown {
+            Some(shown) if self.preview.is_some() => {
+                let preview = self.preview.as_ref()?;
+                let label = match shown {
+                    Shown::File(path) => self
+                        .project
+                        .as_deref()
+                        .and_then(|project| path.strip_prefix(project).ok())
+                        .unwrap_or(path)
+                        .display()
+                        .to_string(),
+                    Shown::Change(selection) if selection.staged => "Staged changes".into(),
+                    _ => "Working tree changes".into(),
+                };
+                let info = (!preview.compare)
+                    .then(|| preview.after.as_ref().map(|side| side.info()))
+                    .flatten();
+                let changed = matches!(shown, Shown::File(path) if self.change_for(path).is_some());
+                let external = self.preview_path();
+                Some(
+                    bar.child(div().min_w_0().truncate().child(label))
+                        .children(info.map(|info| {
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(info)
+                        }))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("actual-size")
+                                .ghost()
+                                .xsmall()
+                                .label("Actual Size")
+                                .selected(self.actual_size)
+                                .tooltip("Show pictures at their own size instead of fitted")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.actual_size = !this.actual_size;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(changed, |this| {
+                            this.child(
+                                Button::new("show-diff")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Show Changes")
+                                    .tooltip("Before and after (⌘E)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.edit_shown(window, cx)
+                                    })),
+                            )
+                        })
+                        .when_some(external, |this, path| {
+                            this.child(
+                                Button::new("open-externally")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Open Externally")
+                                    .tooltip("Open in the default app")
+                                    .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
             Some(Shown::File(path)) => {
                 let editing = self.editing.as_ref()?;
                 let label = self
@@ -1480,6 +1561,9 @@ impl Workspace {
             .children(file_bar)
             .child(match (&self.shown, &self.diff_error) {
                 (None, _) => hint("Select a file to see it here.", cx),
+                (Some(_), None) if self.preview.is_some() => {
+                    self.render_preview(self.preview.as_ref().unwrap(), cx)
+                }
                 (Some(_), Some(error)) => div()
                     .p_4()
                     .text_sm()
@@ -1794,6 +1878,57 @@ mod tests {
             assert_eq!(remotes.len(), 1);
             assert_eq!(remotes[0].name, "origin");
             assert_eq!(remotes[0].url, "https://example.com/me/app.git");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn changed_images_show_before_and_after(cx: &mut TestAppContext) {
+        use image::ImageEncoder as _;
+        let png = |size: u32| {
+            let mut bytes = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(
+                    &vec![255; (size * size * 4) as usize],
+                    size,
+                    size,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .unwrap();
+            bytes
+        };
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("logo.png"), png(4)).unwrap();
+        commit_all(&root, "init");
+        std::fs::write(root.join("logo.png"), png(8)).unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-0-u-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let preview = this.preview.as_ref().expect("a picture, not a text diff");
+            assert!(preview.compare);
+            assert!(preview.before.as_ref().unwrap().info().starts_with("4 × 4"));
+            assert!(preview.after.as_ref().unwrap().info().starts_with("8 × 8"));
+        });
+
+        // The same file from the tree is one picture.
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open(Shown::File(root.join("logo.png")), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let preview = this.preview.as_ref().unwrap();
+            assert!(!preview.compare && preview.before.is_none());
+            assert!(this.editing.is_none());
         });
     }
 

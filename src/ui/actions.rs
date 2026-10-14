@@ -29,10 +29,12 @@ actions!(
         CollapseAll,
         ExpandAll,
         ClearSelection,
+        ToggleTerminal,
     ]
 );
 
 pub fn init(cx: &mut App) {
+    super::terminal_view::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -58,6 +60,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-[", CollapseAll, None),
         KeyBinding::new("cmd-]", ExpandAll, None),
         KeyBinding::new("escape", ClearSelection, Some("Workspace")),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
     ]);
     cx.set_menus([
         Menu::new("RevDelta").items([MenuItem::action("Quit RevDelta", Quit)]),
@@ -87,6 +90,8 @@ pub fn init(cx: &mut App) {
             MenuItem::action("Toggle Whole File", ToggleWholeFile),
             MenuItem::action("Collapse All Files", CollapseAll),
             MenuItem::action("Expand All Files", ExpandAll),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Terminal", ToggleTerminal),
             MenuItem::separator(),
             MenuItem::action("Next Change", NextChange),
             MenuItem::action("Previous Change", PreviousChange),

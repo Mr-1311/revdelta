@@ -5,6 +5,8 @@ edition = "2024"
 description = "A fast, lightweight git diff viewer and client"
 
 [dependencies]
+alacritty_terminal = "0.26.0"
+async-channel = "2"
 dirs = "7.0.0"
 # Syntax highlighting grammars are chosen one by one: the kit's
 # `tree-sitter-languages` bundle adds every grammar and about 8 MB.

@@ -11,6 +11,9 @@ pub struct Store {
     pub last_project: Option<PathBuf>,
     /// Long lines wrap instead of scrolling sideways.
     pub soft_wrap: bool,
+    /// The terminal panel was open when the app last ran.
+    pub terminal_open: bool,
+    pub terminal_height: f32,
 }
 
 impl Default for Store {
@@ -19,6 +22,8 @@ impl Default for Store {
             projects: Vec::new(),
             last_project: None,
             soft_wrap: true,
+            terminal_open: false,
+            terminal_height: 260.,
         }
     }
 }

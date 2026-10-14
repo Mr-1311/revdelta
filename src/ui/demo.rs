@@ -61,6 +61,13 @@ impl Workspace {
             }
             "add-remote" => self.open_remote_form(RemoteFormKind::Add, window, cx),
             "github" => self.open_github_form(window, cx),
+            "terminal" => self.toggle_terminal(window, cx),
+            // Runs a command in the open terminal.
+            "term" => {
+                if let Some(terminal) = &self.terminal {
+                    terminal.read(cx).run_command(argument);
+                }
+            }
             "file" => {
                 if let Some(project) = &self.project {
                     self.open(Shown::File(project.join(argument)), window, cx);

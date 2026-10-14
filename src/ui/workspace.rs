@@ -10,7 +10,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, InputState, SelectAll, TextareaState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex,
@@ -22,6 +22,7 @@ use gpui_kit::*;
 use super::actions;
 use super::hint;
 use super::preview::{Preview, shown_image};
+use super::terminal_view::TerminalView;
 use crate::app::{Repo, Selection, Shown, display_name, language_for, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
@@ -149,6 +150,12 @@ pub struct Workspace {
     pub(super) branch_input: Entity<InputState>,
     /// The remote operation in flight, if any.
     pub(super) syncing: Option<SyncKind>,
+    /// The shell in the project folder, started on first use.
+    pub(super) terminal: Option<Entity<TerminalView>>,
+    terminal_open: bool,
+    terminal_height: Pixels,
+    /// Writes the dragged terminal height once the drag settles.
+    terminal_save: Option<Task<()>>,
     /// Polls the project's file watcher; replaced when the project changes.
     watch_task: Option<Task<()>>,
     focus_handle: FocusHandle,
@@ -168,6 +175,7 @@ impl Workspace {
             .or_else(|| store.last_project.clone())
             .filter(|path| path.is_dir());
         let soft_wrap = store.soft_wrap;
+        let (terminal_open, terminal_height) = (store.terminal_open, px(store.terminal_height));
         let mut this = Self {
             store,
             store_path,
@@ -203,6 +211,10 @@ impl Workspace {
             branch_prompt: None,
             branch_input: cx.new(|cx| InputState::new(window, cx).placeholder("Branch name")),
             syncing: None,
+            terminal: None,
+            terminal_open,
+            terminal_height,
+            terminal_save: None,
             watch_task: None,
             focus_handle: cx.focus_handle(),
         };
@@ -311,6 +323,18 @@ impl Workspace {
         self.clear_project_state(cx);
         self.tree.reset(&project);
         self.watch(&project, cx);
+        // A shell belongs to its project; the next one starts in the new folder.
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.read(cx).cwd() != project)
+        {
+            self.terminal = None;
+        }
+        if self.terminal_open && self.terminal.is_none() {
+            let cwd = project.clone();
+            self.terminal = Some(cx.new(|cx| TerminalView::new(cwd, cx)));
+        }
         self.project = Some(project);
         self.loading = true;
         self.refresh(cx);
@@ -546,6 +570,78 @@ impl Workspace {
         if let Some(target) = target {
             self.open(target, window, cx);
         }
+    }
+
+    /// Shows the terminal (starting a shell in the project folder) and
+    /// focuses it, or hides it.
+    pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            self.error = Some("Add a project first: the terminal opens in its folder.".into());
+            cx.notify();
+            return;
+        };
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            let terminal = match &self.terminal {
+                Some(terminal) => terminal.clone(),
+                None => {
+                    let terminal = cx.new(|cx| TerminalView::new(project, cx));
+                    self.terminal = Some(terminal.clone());
+                    terminal
+                }
+            };
+            let focus = terminal.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        self.store.terminal_open = self.terminal_open;
+        self.save_store();
+        cx.notify();
+    }
+
+    /// Remembers a dragged terminal height, saving it once dragging stops.
+    fn terminal_resized(&mut self, height: Pixels, cx: &mut Context<Self>) {
+        if height == self.terminal_height {
+            return;
+        }
+        self.terminal_height = height;
+        self.terminal_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            this.update(cx, |this, _| {
+                this.store.terminal_height = f32::from(this.terminal_height);
+                this.save_store();
+            })
+            .ok();
+        }));
+    }
+
+    /// The main pane, with the terminal under it when open.
+    fn render_right_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let terminal = self.terminal.clone().filter(|_| self.terminal_open);
+        let workspace = cx.entity().downgrade();
+        let pane = self.render_diff_pane(cx).into_any_element();
+        let Some(terminal) = terminal else {
+            return pane;
+        };
+        v_resizable("right-pane")
+            .on_resize(move |state, _, cx| {
+                if let Some(height) = state.read(cx).sizes().last().copied() {
+                    workspace
+                        .update(cx, |this, cx| this.terminal_resized(height, cx))
+                        .ok();
+                }
+            })
+            .child(resizable_panel().child(pane))
+            .child(
+                resizable_panel()
+                    .size(self.terminal_height)
+                    .size_range(px(100.)..px(2000.))
+                    .child(terminal),
+            )
+            .into_any_element()
     }
 
     pub(super) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1264,6 +1360,17 @@ impl Workspace {
                     .children(remote_menu)
                     .children(sync_buttons)
                     .child(
+                        Button::new("toggle-terminal")
+                            .ghost()
+                            .small()
+                            .label("Terminal")
+                            .selected(self.terminal_open)
+                            .tooltip("Show or hide the terminal (⌃`)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
+                            ),
+                    )
+                    .child(
                         Button::new("soft-wrap")
                             .ghost()
                             .small()
@@ -1647,6 +1754,11 @@ impl Render for Workspace {
                 SidebarTab::Files => this.pick_whole_tree(cx),
                 SidebarTab::History => {}
             }))
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleTerminal, window, cx| {
+                    this.toggle_terminal(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::SaveFile, _, cx| {
                 this.save_file(cx);
             }))
@@ -1679,7 +1791,7 @@ impl Render for Workspace {
                                 .size_range(px(200.)..px(600.))
                                 .child(self.render_sidebar(cx)),
                         )
-                        .child(resizable_panel().child(self.render_diff_pane(cx))),
+                        .child(resizable_panel().child(self.render_right_pane(cx))),
                 ),
             )
     }
@@ -1692,7 +1804,9 @@ mod tests {
     // No glob imports here: with test-support, `gpui_kit::*` carries GPUI's
     // own `test` macro, which would shadow Rust's `#[test]`.
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, WindowOptions,
+    };
 
     use super::Workspace;
     use crate::app::Shown;
@@ -1930,6 +2044,41 @@ mod tests {
             assert!(!preview.compare && preview.before.is_none());
             assert!(this.editing.is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_toggles_and_opens_in_the_project(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let store = config.path().join("projects.json");
+        let (window, workspace) = open(&root, &store, cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("toggle-terminal", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            let terminal = workspace.read(cx).terminal.clone().expect("a terminal");
+            assert_eq!(terminal.read(cx).cwd(), root);
+            assert!(window.try_find("terminal").is_some());
+            assert!(terminal.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+        assert!(Store::load(&store).terminal_open);
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("toggle-terminal", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("terminal").is_none());
+        })
+        .unwrap();
+        // Hidden, the shell keeps running for next time.
+        workspace.read_with(cx, |this, _| assert!(this.terminal.is_some()));
+        assert!(!Store::load(&store).terminal_open);
     }
 
     #[gpui_kit::test]

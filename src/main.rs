@@ -5,6 +5,7 @@ mod git;
 mod github;
 mod media;
 mod store;
+mod terminal;
 mod tree;
 mod ui;
 mod watcher;

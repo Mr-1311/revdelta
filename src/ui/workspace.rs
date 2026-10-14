@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, InputState, SelectAll, TextareaState,
+    Editor, EditorState, InputEvent, InputState, Search, SelectAll, TextareaState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -23,6 +23,7 @@ use super::actions;
 use super::icons::Icons;
 use super::media_panel::{MediaPanel, shown_media};
 use super::preview::{Preview, shown_image};
+use super::search_panel::{ProjectSearch, Reveal, reveals};
 use super::terminal_view::TerminalView;
 use super::{chip, divider, empty_block, empty_state, row_icon, toolbar};
 use crate::app::{Repo, Selection, Shown, display_name, language_for, load_repos};
@@ -94,12 +95,14 @@ pub(super) enum SidebarTab {
     Changes,
     Files,
     History,
+    Search,
 }
 
-const TABS: [(SidebarTab, &str); 3] = [
-    (SidebarTab::Changes, "Changes"),
-    (SidebarTab::Files, "Files"),
-    (SidebarTab::History, "History"),
+const TABS: [(SidebarTab, &str, &str); 4] = [
+    (SidebarTab::Changes, "Changes", "⌘1"),
+    (SidebarTab::Files, "Files", "⌘2"),
+    (SidebarTab::History, "History", "⌘3"),
+    (SidebarTab::Search, "Search", "⌘4"),
 ];
 
 pub struct Workspace {
@@ -162,7 +165,10 @@ pub struct Workspace {
     terminal_save: Option<Task<()>>,
     /// Polls the project's file watcher; replaced when the project changes.
     watch_task: Option<Task<()>>,
-    focus_handle: FocusHandle,
+    pub(super) search: ProjectSearch,
+    /// A search result's match, selected once its file is in the editor.
+    pub(super) reveal: Option<Reveal>,
+    pub(super) focus_handle: FocusHandle,
 }
 
 impl Workspace {
@@ -193,7 +199,11 @@ impl Workspace {
             tree_picked: Vec::new(),
             tree_anchor: None,
             diff: cx.new(|cx| DiffState::new([], cx).with_mode(DiffMode::Split)),
-            editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(soft_wrap)),
+            editor: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .soft_wrap(soft_wrap)
+                    .searchable(true)
+            }),
             editing: None,
             preview: None,
             media: None,
@@ -221,6 +231,8 @@ impl Workspace {
             terminal_height,
             terminal_save: None,
             watch_task: None,
+            search: ProjectSearch::new(window, cx),
+            reveal: None,
             focus_handle: cx.focus_handle(),
         };
         // Shortcuts are handled on the focused path, so start with focus.
@@ -257,6 +269,12 @@ impl Workspace {
                 })
                 .unwrap_or(true)
         });
+        cx.subscribe_in(
+            &this.search.input.clone(),
+            window,
+            |this, _, event, window, cx| this.search_input_event(event, window, cx),
+        )
+        .detach();
         cx.subscribe(&this.branch_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_branch_prompt(cx);
@@ -347,6 +365,7 @@ impl Workspace {
         self.project = Some(project);
         self.loading = true;
         self.refresh(cx);
+        self.schedule_search(false, cx);
     }
 
     fn remove_project(&mut self, project: PathBuf, cx: &mut Context<Self>) {
@@ -357,6 +376,7 @@ impl Workspace {
             self.watch_task = None;
             self.tree.clear();
             self.clear_project_state(cx);
+            self.schedule_search(false, cx);
         }
         cx.notify();
     }
@@ -389,6 +409,10 @@ impl Workspace {
             return;
         };
         self.tree.reload();
+        // Saved edits and new files show up in the results.
+        if self.tab == SidebarTab::Search && self.search.searched_any() {
+            self.schedule_search(false, cx);
+        }
         self.repos_generation += 1;
         let generation = self.repos_generation;
         cx.spawn(async move |this, cx| {
@@ -861,36 +885,43 @@ impl Workspace {
                                 this.editing = None;
                                 this.diff_error = Some(message.into());
                             }
+                            this.reveal = None;
                             return;
                         }
                     };
                     this.diff_error = None;
                     match &mut this.editing {
                         Some(editing) if editing.path == path => {
-                            if editing.saved == text {
-                                return;
-                            }
                             if editing.dirty {
-                                editing.stale = true;
-                                return;
+                                editing.stale |= editing.saved != text;
+                            } else if editing.saved != text {
+                                editing.saved = text.clone();
+                                this.editor
+                                    .update(cx, |editor, cx| editor.set_value(text, window, cx));
                             }
-                            editing.saved = text.clone();
-                            this.editor
-                                .update(cx, |editor, cx| editor.set_value(text, window, cx));
                         }
                         _ => {
                             let language = language_for(&path);
+                            // Matches stay marked only for a file opened from
+                            // the search.
+                            let from_search = reveals(&this.reveal, &path);
                             this.editor.update(cx, |editor, cx| {
                                 editor.set_highlighter(language, cx);
                                 editor.set_value(text.clone(), window, cx);
+                                if !from_search {
+                                    editor.close_search(cx);
+                                }
                             });
                             this.editing = Some(Editing {
-                                path,
+                                path: path.clone(),
                                 saved: text,
                                 dirty: false,
                                 stale: false,
                             });
                         }
+                    }
+                    if reveals(&this.reveal, &path) {
+                        this.apply_reveal(window, cx);
                     }
                 })
                 .ok();
@@ -1084,9 +1115,13 @@ impl Workspace {
     }
 
     pub(super) fn set_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        let switched = self.tab != tab;
         self.tab = tab;
         if tab == SidebarTab::History {
             self.load_history(false, cx);
+        }
+        if switched && tab == SidebarTab::Search && self.search.searched_any() {
+            self.schedule_search(false, cx);
         }
         cx.notify();
     }
@@ -1488,7 +1523,7 @@ impl Workspace {
         let theme = cx.theme();
         let selected = TABS
             .iter()
-            .position(|(tab, _)| *tab == self.tab)
+            .position(|(tab, ..)| *tab == self.tab)
             .unwrap_or(0);
         let changes: usize = self
             .repos
@@ -1496,18 +1531,21 @@ impl Workspace {
             .map(|repo| repo.status.entries.len())
             .sum();
         let radius = theme.radius;
-        let tabs = TABS.iter().enumerate().map(|(ix, (tab, label))| {
+        // Only the open tab is labeled, which leaves room for all four in a
+        // narrow sidebar; the others name themselves on hover.
+        let tabs = TABS.iter().enumerate().map(|(ix, &(tab, label, keys))| {
             let icon = match tab {
                 SidebarTab::Changes => Icons::GitCompare,
                 SidebarTab::Files => Icons::Files,
                 SidebarTab::History => Icons::GitCommitVertical,
+                SidebarTab::Search => Icons::Search,
             };
             let active = ix == selected;
-            let tab = *tab;
             h_flex()
                 .id(ix)
                 .test_support()
-                .flex_auto()
+                .when(active, |this| this.flex_auto())
+                .when(!active, |this| this.flex_1())
                 .h(px(26.))
                 .px_2()
                 .gap_1p5()
@@ -1527,7 +1565,13 @@ impl Workspace {
                     }
                 })
                 .child(Icon::new(icon).small())
-                .child(*label)
+                .when(active, |this| this.child(label))
+                .when(!active, |this| {
+                    this.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(format!("{label}  {keys}"))
+                            .build(window, cx)
+                    })
+                })
                 .when(tab == SidebarTab::Changes && changes > 0, |this| {
                     this.child(
                         div()
@@ -1540,7 +1584,13 @@ impl Workspace {
                             .child(changes.to_string()),
                     )
                 })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if tab == SidebarTab::Search {
+                        this.focus_search(window, cx)
+                    } else {
+                        this.set_tab(tab, cx)
+                    }
+                }))
         });
         v_flex()
             .size_full()
@@ -1561,6 +1611,7 @@ impl Workspace {
                 SidebarTab::Changes => self.render_changes(cx),
                 SidebarTab::Files => self.render_files(cx),
                 SidebarTab::History => self.render_history(cx),
+                SidebarTab::Search => self.render_search(cx),
             })
             .when(self.tab == SidebarTab::Changes, |this| {
                 this.children(self.render_commit_box(cx))
@@ -2071,22 +2122,26 @@ impl Workspace {
                 "Select a commit to see what it changed",
                 "Right-click a commit to check it out, branch from it or reset to it.",
             ),
+            SidebarTab::Search => (
+                "Select a result to open it",
+                "↑ and ↓ step through results; ↵ opens the file to edit.",
+            ),
+        };
+        let icon = match self.tab {
+            SidebarTab::Search => Icons::TextSearch,
+            _ => Icons::GitCompare,
         };
         v_flex()
             .flex_1()
             .items_center()
             .justify_center()
             .gap_5()
-            .child(empty_block(
-                Icons::GitCompare,
-                title,
-                Some(detail.into()),
-                cx,
-            ))
+            .child(empty_block(icon, title, Some(detail.into()), cx))
             .child(
                 v_flex()
                     .gap_2()
                     .child(shortcut("⌘1 ⌘2 ⌘3", "Changes, Files, History"))
+                    .child(shortcut("⌘P", "Search files and text"))
                     .child(shortcut("⌥⌘↓", "Next changed file"))
                     .child(shortcut("F7", "Next change in the file"))
                     .child(shortcut("⌘E", "Edit file / back to diff"))
@@ -2164,6 +2219,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &actions::ShowHistory, _, cx| {
                 this.set_tab(SidebarTab::History, cx)
             }))
+            .on_action(cx.listener(|this, _: &actions::ShowSearch, window, cx| {
+                this.focus_search(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::FindInProject, window, cx| {
+                this.focus_search(window, cx)
+            }))
+            // ⌘F in a field that has no find of its own.
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
             .on_action(
                 cx.listener(|this, _: &actions::ToggleDiffMode, _, cx| this.toggle_diff_mode(cx)),
             )
@@ -2201,7 +2264,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| match this.tab {
                 SidebarTab::Changes => this.pick_whole_section(cx),
                 SidebarTab::Files => this.pick_whole_tree(cx),
-                SidebarTab::History => {}
+                SidebarTab::History | SidebarTab::Search => {}
             }))
             .on_action(
                 cx.listener(|this, _: &actions::ToggleTerminal, window, cx| {
@@ -3012,6 +3075,83 @@ mod tests {
             assert_eq!(this.history.len(), 1);
         });
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "1\n");
+    }
+
+    #[gpui_kit::test]
+    fn searching_names_and_text_and_stepping_through(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "notes.md", "say hello\n");
+        write(&root, "src/greet.rs", "fn main() {}\n\npub fn hello() {}\n");
+        write(&root, "src/hello_page.rs", "");
+
+        let config = tempfile::tempdir().unwrap();
+        cx.update(crate::ui::actions::init);
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        // ⌘F outside the editor searches the project.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-f", cx);
+            window.input("hello", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.tab, super::SidebarTab::Search);
+            let results = &this.search.results;
+            let names: Vec<&str> = results.names.iter().map(|n| n.rel.as_str()).collect();
+            assert_eq!(names, ["src/hello_page.rs"]);
+            let files: Vec<&str> = results.files.iter().map(|f| f.rel.as_str()).collect();
+            assert_eq!(files, ["notes.md", "src/greet.rs"]);
+        });
+
+        // ↓ shows each result in turn: the file name first, then the lines.
+        for expected in ["src/hello_page.rs", "notes.md", "src/greet.rs"] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("down", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, _| {
+                assert_eq!(this.shown, Some(Shown::File(root.join(expected))));
+            });
+        }
+        // The match is selected, on its line, and ↵ goes on into the editor.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            workspace.read_with(cx, |this, cx| {
+                let editor = this.editor.read(cx);
+                assert_eq!(editor.cursor_position().line, 2);
+                assert!(editor.focus_handle(cx).is_focused(window));
+            });
+        })
+        .unwrap();
+
+        // A query nothing matches says so; an empty one clears the results.
+        workspace.update(cx, |this, cx| {
+            this.search.options.regex = true;
+            this.schedule_search(false, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.search
+                    .input
+                    .update(cx, |input, cx| input.set_value("(", window, cx));
+                this.schedule_search(false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert!(this.search.error.is_some());
+            assert!(this.search.results.files.is_empty());
+        });
     }
 
     #[gpui_kit::test]

@@ -1,6 +1,6 @@
 //! Commands, their keyboard shortcuts and the menu bar.
 
-use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, Search, SelectAll, Undo};
 use gpui_kit::*;
 
 use crate::store::Appearance;
@@ -14,6 +14,11 @@ actions!(
         ShowChanges,
         ShowFiles,
         ShowHistory,
+        ShowSearch,
+        FindInProject,
+        SearchNext,
+        SearchPrevious,
+        ClearSearch,
         ToggleDiffMode,
         NextChange,
         PreviousChange,
@@ -48,6 +53,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-1", ShowChanges, None),
         KeyBinding::new("cmd-2", ShowFiles, None),
         KeyBinding::new("cmd-3", ShowHistory, None),
+        KeyBinding::new("cmd-4", ShowSearch, None),
+        KeyBinding::new("cmd-p", ShowSearch, None),
+        // In the editor ⌘F finds in the file; anywhere else, in the project.
+        KeyBinding::new("cmd-f", FindInProject, Some("Workspace")),
+        // The search field's own keys step through results and clear it.
+        KeyBinding::new("down", SearchNext, Some("ProjectSearch > Input")),
+        KeyBinding::new("up", SearchPrevious, Some("ProjectSearch > Input")),
+        KeyBinding::new("escape", ClearSearch, Some("ProjectSearch > Input")),
         KeyBinding::new("cmd-\\", ToggleDiffMode, None),
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),
@@ -89,11 +102,14 @@ pub fn set_menus(appearance: Appearance, cx: &mut App) {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find", Search),
         ]),
         Menu::new("View").items([
             MenuItem::action("Changes", ShowChanges),
             MenuItem::action("Files", ShowFiles),
             MenuItem::action("History", ShowHistory),
+            MenuItem::action("Search", ShowSearch),
             MenuItem::separator(),
             MenuItem::action("Toggle Split / Unified Diff", ToggleDiffMode),
             MenuItem::action("Toggle Line Wrap", ToggleSoftWrap),

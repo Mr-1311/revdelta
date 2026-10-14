@@ -8,6 +8,7 @@ mod git;
 mod github;
 mod media;
 mod pdf;
+mod search;
 mod store;
 mod terminal;
 mod tree;

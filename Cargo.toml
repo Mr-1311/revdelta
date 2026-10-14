@@ -34,9 +34,12 @@ gpui-kit = { version = "=0.7.3", features = [
     "tree-sitter-yaml",
 ] }
 hayro = "0.8"
+# Project search: walks the tree as git would (skipping ignored files).
+ignore = "0.4.33"
 # Already built for GPUI: used only to read image sizes.
 image = { version = "0.25", default-features = false }
 notify = "8.2.0"
+regex = "1.13"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

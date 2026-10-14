@@ -58,7 +58,26 @@ impl PdfView {
                         let rendered = document.rendered.clone();
                         this.document = Some(document);
                         this._tasks.push(cx.spawn(async move |this, cx| {
-                            while let Ok(page) = rendered.recv().await {
+                            loop {
+                                // Tests poll: their scheduler refuses wakeups
+                                // that come from the rendering thread.
+                                let page = if cfg!(test) {
+                                    match rendered.try_recv() {
+                                        Ok(page) => page,
+                                        Err(async_channel::TryRecvError::Empty) => {
+                                            cx.background_executor()
+                                                .timer(std::time::Duration::from_millis(10))
+                                                .await;
+                                            continue;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                } else {
+                                    match rendered.recv().await {
+                                        Ok(page) => page,
+                                        Err(_) => break,
+                                    }
+                                };
                                 if this.update(cx, |this, cx| this.receive(page, cx)).is_err() {
                                     break;
                                 }

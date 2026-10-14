@@ -33,12 +33,16 @@ gpui_kit::assets::icon_assets!(
         GitCommitVertical,
         GitCompare,
         Pencil,
+        Regex,
         RotateCcw,
         Rows2,
         Save,
+        SearchX,
+        TextSearch,
         TextWrap,
         Trash,
         UnfoldVertical,
+        WholeWord,
     ]
 );
 

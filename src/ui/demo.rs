@@ -150,6 +150,15 @@ impl Workspace {
             "save" => {
                 self.save_file(cx);
             }
+            // Types a query into the Search tab.
+            "search" => {
+                self.focus_search(window, cx);
+                self.search.input.update(cx, |input, cx| {
+                    input.set_value(argument.to_string(), window, cx)
+                });
+                self.schedule_search(false, cx);
+            }
+            "search-next" => self.step_search(true, window, cx),
             "wrap" => self.toggle_soft_wrap(window, cx),
             "mode" => self.toggle_diff_mode(cx),
             "whole" => self.toggle_whole_file(cx),

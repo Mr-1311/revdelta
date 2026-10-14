@@ -10,6 +10,7 @@ mod pdf_view;
 mod player_view;
 mod preview;
 pub(crate) mod remote_dialogs;
+mod search_panel;
 pub mod terminal_view;
 pub mod theme;
 pub mod workspace;

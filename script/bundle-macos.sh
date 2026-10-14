@@ -16,6 +16,12 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/revdelta "$app/Contents/MacOS/RevDelta"
 
+# The icon is built from assets/revdelta-icon-red-green.png. After changing
+# that image, regenerate it:
+#   swift script/make-icon.swift assets/revdelta-icon-red-green.png /tmp/RevDelta.iconset
+#   iconutil -c icns /tmp/RevDelta.iconset -o assets/RevDelta.icns
+cp assets/RevDelta.icns "$app/Contents/Resources/RevDelta.icns"
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -28,6 +34,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key>
     <string>dev.revdelta.RevDelta</string>
     <key>CFBundleExecutable</key>
+    <string>RevDelta</string>
+    <key>CFBundleIconFile</key>
     <string>RevDelta</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>

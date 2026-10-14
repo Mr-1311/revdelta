@@ -88,6 +88,31 @@ pub fn load_repos(project: &Path) -> Vec<Repo> {
         .collect()
 }
 
+/// A program from `PATH`, or from where package managers put it: apps
+/// opened from the Finder do not get the shell's `PATH`.
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let from_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let extra = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/snap/bin",
+    ]
+    .map(PathBuf::from);
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    from_path
+        .into_iter()
+        .chain(extra)
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+}
+
 /// The syntax-highlighting language for a file, by its name.
 pub fn language_for(path: &Path) -> &'static str {
     let extension = path

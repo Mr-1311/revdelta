@@ -18,25 +18,8 @@ pub enum Cli {
     },
 }
 
-/// `gh` from `PATH`, or where installers put it: apps opened from the Finder
-/// do not get the shell's `PATH`.
 fn gh_path() -> Option<PathBuf> {
-    let from_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let extra = [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/home/linuxbrew/.linuxbrew/bin",
-        "/snap/bin",
-    ]
-    .map(PathBuf::from);
-    let name = if cfg!(windows) { "gh.exe" } else { "gh" };
-    from_path
-        .into_iter()
-        .chain(extra)
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+    crate::app::find_program("gh")
 }
 
 fn gh(args: &[&str], cwd: Option<&Path>) -> Result<String> {

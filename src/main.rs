@@ -1,9 +1,13 @@
 mod app;
+#[cfg(target_os = "macos")]
+mod avplayer;
 mod discover;
+mod ffmpeg;
 #[allow(dead_code)]
 mod git;
 mod github;
 mod media;
+mod pdf;
 mod store;
 mod terminal;
 mod tree;

@@ -33,9 +33,11 @@ gpui-kit = { version = "=0.7.3", features = [
     "tree-sitter-typescript",
     "tree-sitter-yaml",
 ] }
+hayro = "0.8"
 # Already built for GPUI: used only to read image sizes.
 image = { version = "0.25", default-features = false }
 notify = "8.2.0"
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 trash = "5.2.9"
@@ -51,3 +53,31 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# mp4 and mov play through AVFoundation; only what the player needs.
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "AVAsset",
+    "AVPlayer",
+    "AVPlayerItem",
+    "AVPlayerItemOutput",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime"] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSDictionary",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }

@@ -24,6 +24,28 @@ pub fn image_format(path: &Path) -> Option<ImageFormat> {
     })
 }
 
+/// How a file is shown when it is not text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image(ImageFormat),
+    Pdf,
+    Audio,
+    Video,
+}
+
+pub fn media_kind(path: &Path) -> Option<MediaKind> {
+    if let Some(format) = image_format(path) {
+        return Some(MediaKind::Image(format));
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "pdf" => MediaKind::Pdf,
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "oga" => MediaKind::Audio,
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "ogv" => MediaKind::Video,
+        _ => return None,
+    })
+}
+
 /// Width and height in pixels, read from the header (or an SVG's own size).
 pub fn image_size(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
     if format == ImageFormat::Svg {
@@ -99,6 +121,18 @@ mod tests {
         assert_eq!(image_format(Path::new("icon.svg")), Some(ImageFormat::Svg));
         assert_eq!(image_format(Path::new("notes.txt")), None);
         assert_eq!(image_format(Path::new("Makefile")), None);
+    }
+
+    #[test]
+    fn kinds_by_name() {
+        assert_eq!(media_kind(Path::new("a.pdf")), Some(MediaKind::Pdf));
+        assert_eq!(media_kind(Path::new("Song.MP3")), Some(MediaKind::Audio));
+        assert_eq!(media_kind(Path::new("clip.webm")), Some(MediaKind::Video));
+        assert_eq!(
+            media_kind(Path::new("x.png")),
+            Some(MediaKind::Image(ImageFormat::Png))
+        );
+        assert_eq!(media_kind(Path::new("main.rs")), None);
     }
 
     #[test]

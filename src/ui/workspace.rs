@@ -21,6 +21,7 @@ use gpui_kit::*;
 
 use super::actions;
 use super::hint;
+use super::media_panel::{MediaPanel, shown_media};
 use super::preview::{Preview, shown_image};
 use super::terminal_view::TerminalView;
 use crate::app::{Repo, Selection, Shown, display_name, language_for, load_repos};
@@ -120,6 +121,8 @@ pub struct Workspace {
     pub(super) editing: Option<Editing>,
     /// The picture(s) shown instead of text, for image files.
     pub(super) preview: Option<Preview>,
+    /// A PDF, sound or video file shown instead of text.
+    pub(super) media: Option<MediaPanel>,
     /// Pictures at their own size instead of fitted to the pane.
     pub(super) actual_size: bool,
     /// Long lines wrap instead of scrolling sideways.
@@ -128,7 +131,7 @@ pub struct Workspace {
     pub(super) split: bool,
     /// The diff shows every line of its files, not only the changed parts.
     pub(super) whole_file: bool,
-    window: AnyWindowHandle,
+    pub(super) window: AnyWindowHandle,
     /// Bumped per request so a slow, superseded result is dropped on arrival.
     repos_generation: u64,
     pub(super) diff_generation: u64,
@@ -192,6 +195,7 @@ impl Workspace {
             editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(soft_wrap)),
             editing: None,
             preview: None,
+            media: None,
             actual_size: false,
             soft_wrap,
             split: true,
@@ -303,6 +307,7 @@ impl Workspace {
         self.shown = None;
         self.editing = None;
         self.preview = None;
+        self.media = None;
         self.clear_picks();
         self.active_repo = None;
         self.amend = false;
@@ -658,6 +663,7 @@ impl Workspace {
         self.whole_file = false;
         // The old picture would linger until the new one is read.
         self.preview = None;
+        self.media = None;
         if !matches!(&shown, Shown::File(path) if self.editing.as_ref().is_some_and(|e| e.path == *path))
         {
             self.editing = None;
@@ -706,9 +712,25 @@ impl Workspace {
         let Some(shown) = self.shown.clone() else {
             self.diff_error = None;
             self.preview = None;
+            self.media = None;
             self.diff.update(cx, |diff, cx| diff.set_files([], cx));
             return;
         };
+        if let Some((path, kind)) = shown_media(&shown) {
+            // A refresh keeps what is open (and playing).
+            if self
+                .media
+                .as_ref()
+                .is_none_or(|media| media.path(cx) != path)
+            {
+                self.media = Some(self.open_media(path, kind, cx));
+            }
+            self.diff_error = None;
+            self.preview = None;
+            cx.notify();
+            return;
+        }
+        self.media = None;
         if let Some(format) = shown_image(&shown) {
             self.load_preview(shown, format, generation, cx);
             return;
@@ -1442,6 +1464,35 @@ impl Workspace {
             .tooltip("Show every line, not only the changed parts (⌘⇧W)")
             .on_click(cx.listener(|this, _, _, cx| this.toggle_whole_file(cx)));
         match &self.shown {
+            Some(shown) if self.media.is_some() => {
+                let path = self.media.as_ref()?.path(cx);
+                let label = match shown {
+                    Shown::Change(selection) if selection.staged => {
+                        "Staged changes · showing the working-tree file".to_string()
+                    }
+                    Shown::Change(_) => "Working tree changes".to_string(),
+                    _ => self
+                        .project
+                        .as_deref()
+                        .and_then(|project| path.strip_prefix(project).ok())
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string(),
+                };
+                Some(
+                    bar.child(div().min_w_0().truncate().child(label))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("open-externally")
+                                .ghost()
+                                .xsmall()
+                                .label("Open Externally")
+                                .tooltip("Open in the default app")
+                                .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                        )
+                        .into_any_element(),
+                )
+            }
             Some(shown) if self.preview.is_some() => {
                 let preview = self.preview.as_ref()?;
                 let label = match shown {
@@ -1668,6 +1719,11 @@ impl Workspace {
             .children(file_bar)
             .child(match (&self.shown, &self.diff_error) {
                 (None, _) => hint("Select a file to see it here.", cx),
+                (Some(_), None) if self.media.is_some() => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.media.as_ref().unwrap().element())
+                    .into_any_element(),
                 (Some(_), None) if self.preview.is_some() => {
                     self.render_preview(self.preview.as_ref().unwrap(), cx)
                 }
@@ -2079,6 +2135,36 @@ mod tests {
         // Hidden, the shell keeps running for next time.
         workspace.read_with(cx, |this, _| assert!(this.terminal.is_some()));
         assert!(!Store::load(&store).terminal_open);
+    }
+
+    #[gpui_kit::test]
+    fn pdf_files_open_as_pages(cx: &mut TestAppContext) {
+        use crate::ui::media_panel::MediaPanel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("doc.pdf"), crate::pdf::tests::tiny_pdf()).unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open(Shown::File(root.join("doc.pdf")), window, cx)
+            });
+        })
+        .unwrap();
+        // The PDF is parsed on another thread.
+        for _ in 0..50 {
+            cx.run_until_parked();
+            let loaded = workspace.read_with(cx, |this, cx| match &this.media {
+                Some(MediaPanel::Pdf(pdf)) => pdf.read(cx).page_count(),
+                _ => panic!("a PDF viewer"),
+            });
+            if loaded == Some(1) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the PDF did not load");
     }
 
     #[gpui_kit::test]

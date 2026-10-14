@@ -68,6 +68,12 @@ impl Workspace {
                     terminal.read(cx).run_command(argument);
                 }
             }
+            // Plays or pauses the open sound or video.
+            "play" => {
+                if let Some(super::media_panel::MediaPanel::Player(player)) = &self.media {
+                    player.update(cx, |player, cx| player.toggle_play(window, cx));
+                }
+            }
             "file" => {
                 if let Some(project) = &self.project {
                     self.open(Shown::File(project.join(argument)), window, cx);

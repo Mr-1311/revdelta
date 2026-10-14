@@ -28,6 +28,7 @@ actions!(
         ToggleWholeFile,
         CollapseAll,
         ExpandAll,
+        ClearSelection,
     ]
 );
 
@@ -56,6 +57,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-w", ToggleWholeFile, None),
         KeyBinding::new("cmd-[", CollapseAll, None),
         KeyBinding::new("cmd-]", ExpandAll, None),
+        KeyBinding::new("escape", ClearSelection, Some("Workspace")),
     ]);
     cx.set_menus([
         Menu::new("RevDelta").items([MenuItem::action("Quit RevDelta", Quit)]),

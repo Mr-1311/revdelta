@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{
+    Editor, EditorState, InputEvent, InputState, SelectAll, TextareaState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -104,6 +106,13 @@ pub struct Workspace {
     pub(super) loading: bool,
     tab: SidebarTab,
     pub(super) shown: Option<Shown>,
+    /// Changed files picked for a bulk action, all from one section of one
+    /// repository. The anchor is where a shift-click range starts.
+    pub(super) picked: Vec<Selection>,
+    pub(super) picked_anchor: Option<Selection>,
+    /// Files and folders picked in the file tree.
+    pub(super) tree_picked: Vec<PathBuf>,
+    pub(super) tree_anchor: Option<PathBuf>,
     diff: Entity<DiffState>,
     pub(super) editor: Entity<EditorState>,
     pub(super) editing: Option<Editing>,
@@ -120,7 +129,7 @@ pub struct Workspace {
     /// Why the shown file could not be displayed.
     diff_error: Option<SharedString>,
     /// Git's message from the last failed action.
-    error: Option<SharedString>,
+    pub(super) error: Option<SharedString>,
     /// The repository the commit box targets; the first one when unset.
     pub(super) active_repo: Option<PathBuf>,
     pub(super) commit_input: Entity<TextareaState>,
@@ -162,6 +171,10 @@ impl Workspace {
             loading: false,
             tab: SidebarTab::Changes,
             shown: None,
+            picked: Vec::new(),
+            picked_anchor: None,
+            tree_picked: Vec::new(),
+            tree_anchor: None,
             diff: cx.new(|cx| DiffState::new([], cx).with_mode(DiffMode::Split)),
             editor: cx.new(|cx| EditorState::new(window, cx).soft_wrap(soft_wrap)),
             editing: None,
@@ -270,6 +283,7 @@ impl Workspace {
         self.repos.clear();
         self.shown = None;
         self.editing = None;
+        self.clear_picks();
         self.active_repo = None;
         self.amend = false;
         self.error = None;
@@ -347,6 +361,7 @@ impl Workspace {
                 this.repos = repos;
                 this.loading = false;
                 this.reconcile_shown();
+                this.reconcile_picks();
                 this.load_shown(cx);
                 if this.tab == SidebarTab::History {
                     this.load_history(false, cx);
@@ -385,6 +400,40 @@ impl Workspace {
             self.shown = None;
             self.editing = None;
         }
+    }
+
+    /// Forgets picked rows whose change or file is gone.
+    fn reconcile_picks(&mut self) {
+        let changes = self.change_selections();
+        self.picked.retain(|selection| changes.contains(selection));
+        if self
+            .picked_anchor
+            .as_ref()
+            .is_some_and(|anchor| !changes.contains(anchor))
+        {
+            self.picked_anchor = None;
+        }
+        self.tree_picked.retain(|path| path.exists());
+        if self.tree_anchor.as_ref().is_some_and(|path| !path.exists()) {
+            self.tree_anchor = None;
+        }
+    }
+
+    /// Narrows the picks back to what is shown (Esc).
+    pub(super) fn clear_extra_picks(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown.clone();
+        self.picked
+            .retain(|selection| matches!(&shown, Some(Shown::Change(open)) if open == selection));
+        self.tree_picked
+            .retain(|path| matches!(&shown, Some(Shown::File(open)) if open == path));
+        cx.notify();
+    }
+
+    pub(super) fn clear_picks(&mut self) {
+        self.picked.clear();
+        self.picked_anchor = None;
+        self.tree_picked.clear();
+        self.tree_anchor = None;
     }
 
     pub(super) fn active_repo(&self) -> Option<&Repo> {
@@ -506,6 +555,23 @@ impl Workspace {
         if !matches!(&shown, Shown::File(path) if self.editing.as_ref().is_some_and(|e| e.path == *path))
         {
             self.editing = None;
+        }
+        // What is shown counts as picked, so ⌘ and shift extend from it.
+        if let Shown::Change(selection) = &shown {
+            if !self.picked.contains(selection) {
+                self.picked = vec![selection.clone()];
+                self.picked_anchor = Some(selection.clone());
+            }
+        } else {
+            self.picked.clear();
+        }
+        if let Shown::File(path) = &shown {
+            if !self.tree_picked.contains(path) {
+                self.tree_picked = vec![path.clone()];
+                self.tree_anchor = Some(path.clone());
+            }
+        } else {
+            self.tree_picked.clear();
         }
         match &shown {
             Shown::Change(selection) => self.active_repo = Some(selection.repo.clone()),
@@ -691,24 +757,50 @@ impl Workspace {
         .detach();
     }
 
-    /// Throws away a file's worktree changes after the user confirms.
+    /// Throws away the worktree changes of `files` (path, untracked) after
+    /// the user confirms. Untracked files are deleted.
     pub(super) fn discard(
         &mut self,
         repo: PathBuf,
-        path: String,
-        untracked: bool,
+        files: Vec<(String, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (message, confirm) = if untracked {
-            (format!("Delete “{path}”?"), "Delete File")
-        } else {
-            (format!("Discard changes to “{path}”?"), "Discard Changes")
+        let untracked = files.iter().filter(|(_, untracked)| *untracked).count();
+        let (message, detail, confirm) = match files.as_slice() {
+            [] => return,
+            [(path, true)] => (
+                format!("Delete “{path}”?"),
+                "This cannot be undone.".to_string(),
+                "Delete File",
+            ),
+            [(path, false)] => (
+                format!("Discard changes to “{path}”?"),
+                "This cannot be undone.".to_string(),
+                "Discard Changes",
+            ),
+            _ if untracked > 0 => (
+                format!("Discard changes to {} files?", files.len()),
+                format!(
+                    "{untracked} untracked {} deleted. This cannot be undone.",
+                    if untracked == 1 {
+                        "file is"
+                    } else {
+                        "files are"
+                    }
+                ),
+                "Discard Changes",
+            ),
+            _ => (
+                format!("Discard changes to {} files?", files.len()),
+                "This cannot be undone.".to_string(),
+                "Discard Changes",
+            ),
         };
         let answer = window.prompt(
             PromptLevel::Warning,
             &message,
-            Some("This cannot be undone."),
+            Some(&detail),
             &[confirm, "Cancel"],
             cx,
         );
@@ -717,12 +809,15 @@ impl Workspace {
                 return;
             }
             this.update(cx, |this, cx| {
+                this.picked.clear();
                 this.run_git(cx, move || {
-                    if untracked {
-                        git::commit::discard_untracked(&repo, &path)
-                    } else {
-                        git::commit::discard(&repo, &path)
-                    }
+                    let (untracked, tracked): (Vec<_>, Vec<_>) =
+                        files.into_iter().partition(|(_, untracked)| *untracked);
+                    let paths = |files: Vec<(String, bool)>| -> Vec<String> {
+                        files.into_iter().map(|(path, _)| path).collect()
+                    };
+                    git::commit::discard(&repo, &paths(tracked))?;
+                    git::commit::discard_untracked(&repo, &paths(untracked))
                 });
             })
             .ok();
@@ -1445,6 +1540,14 @@ impl Render for Workspace {
                     this.set_all_collapsed(false, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &actions::ClearSelection, _, cx| this.clear_extra_picks(cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| match this.tab {
+                SidebarTab::Changes => this.pick_whole_section(cx),
+                SidebarTab::Files => this.pick_whole_tree(cx),
+                SidebarTab::History => {}
+            }))
             .on_action(cx.listener(|this, _: &actions::SaveFile, _, cx| {
                 this.save_file(cx);
             }))
@@ -1515,6 +1618,130 @@ mod tests {
         });
         cx.run_until_parked();
         opened
+    }
+
+    /// A left click on `id` with keys held, which `TestWindowExt` lacks.
+    fn click_with(
+        window: &mut gpui_kit::Window,
+        id: &'static str,
+        modifiers: gpui_kit::Modifiers,
+        cx: &mut gpui_kit::App,
+    ) {
+        use gpui_kit::{InputEvent as _, MouseButton, MouseDownEvent, MouseUpEvent};
+        window.render_frame(cx);
+        let position = window.find(id).bounds().center();
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+
+    #[gpui_kit::test]
+    fn shift_and_cmd_click_pick_several_changes(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            write(&root, name, "one\n");
+        }
+        commit_all(&root, "init");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            write(&root, name, "two\n");
+        }
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("file-0-u-0", cx);
+            click_with(window, "file-0-u-2", Modifiers::shift(), cx);
+            click_with(window, "file-0-u-1", Modifiers::secondary_key(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let picked: Vec<_> = this.picked.iter().map(|row| row.path.as_str()).collect();
+            assert_eq!(picked, ["a.txt", "c.txt"]);
+            // Picking more does not change what is shown.
+            assert!(matches!(&this.shown, Some(Shown::Change(shown)) if shown.path == "a.txt"));
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pick-stage", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let staged: Vec<_> = this.repos[0]
+                .status
+                .entries
+                .iter()
+                .filter(|entry| entry.staged.is_some())
+                .map(|entry| entry.path.as_str())
+                .collect();
+            assert_eq!(staged, ["a.txt", "c.txt"]);
+            assert!(this.picked.len() <= 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picked_tree_rows_move_to_the_trash(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        // Not a repository: only the file tree matters here.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            std::fs::write(root.join(name), "x\n").unwrap();
+        }
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("sidebar-tabs").click(1usize, cx);
+            window.render_frame(cx);
+            window.click("tree-one.txt", cx);
+            click_with(window, "tree-two.txt", Modifiers::secondary_key(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(
+                this.tree_picked,
+                [root.join("one.txt"), root.join("two.txt")]
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pick-trash", cx);
+        })
+        .unwrap();
+        // The confirmation prompt is answered "Move to Trash".
+        cx.simulate_prompt_answer("Move to Trash");
+        cx.run_until_parked();
+        assert!(!root.join("one.txt").exists());
+        assert!(!root.join("two.txt").exists());
+        assert!(root.join("three.txt").exists());
     }
 
     #[gpui_kit::test]

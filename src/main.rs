@@ -18,7 +18,7 @@ fn main() {
     let open = std::env::args_os()
         .nth(1)
         .and_then(|path| std::fs::canonicalize(path).ok());
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(ui::icons::Assets).run(move |cx| {
         init(cx);
         ui::actions::init(cx);
         let options = WindowOptions {

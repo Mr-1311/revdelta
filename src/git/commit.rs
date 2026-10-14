@@ -8,20 +8,31 @@ fn has_head(repo: &Path) -> bool {
     run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok()
 }
 
-pub fn stage(repo: &Path, path: &str) -> Result<()> {
-    run(repo, &["add", "--", path]).map(drop)
+/// `git <args> -- <paths>`, skipped when there are no paths.
+fn run_on_paths<S: AsRef<str>>(repo: &Path, args: &[&str], paths: &[S]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = args.to_vec();
+    args.push("--");
+    args.extend(paths.iter().map(AsRef::as_ref));
+    run(repo, &args).map(drop)
+}
+
+pub fn stage<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+    run_on_paths(repo, &["add"], paths)
 }
 
 pub fn stage_all(repo: &Path) -> Result<()> {
     run(repo, &["add", "-A"]).map(drop)
 }
 
-pub fn unstage(repo: &Path, path: &str) -> Result<()> {
+pub fn unstage<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
     // `git restore --staged` needs a HEAD to restore from.
     if has_head(repo) {
-        run(repo, &["restore", "--staged", "--", path]).map(drop)
+        run_on_paths(repo, &["restore", "--staged"], paths)
     } else {
-        run(repo, &["rm", "-q", "--cached", "--", path]).map(drop)
+        run_on_paths(repo, &["rm", "-q", "--cached"], paths)
     }
 }
 
@@ -33,14 +44,14 @@ pub fn unstage_all(repo: &Path) -> Result<()> {
     }
 }
 
-/// Throws away the worktree changes of a tracked file.
-pub fn discard(repo: &Path, path: &str) -> Result<()> {
-    run(repo, &["restore", "--", path]).map(drop)
+/// Throws away the worktree changes of tracked files.
+pub fn discard<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+    run_on_paths(repo, &["restore"], paths)
 }
 
-/// Deletes an untracked file.
-pub fn discard_untracked(repo: &Path, path: &str) -> Result<()> {
-    run(repo, &["clean", "-f", "-q", "--", path]).map(drop)
+/// Deletes untracked files.
+pub fn discard_untracked<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+    run_on_paths(repo, &["clean", "-f", "-q"], paths)
 }
 
 /// Commits the index. With `amend`, replaces the last commit instead.
@@ -69,12 +80,12 @@ mod tests {
         let dir = repo();
         let root = dir.path();
         write(root, "a.txt", "one\n");
-        stage(root, "a.txt").unwrap();
+        stage(root, &["a.txt"]).unwrap();
         assert_eq!(
             status(root).unwrap().entries[0].staged,
             Some(ChangeKind::Added)
         );
-        unstage(root, "a.txt").unwrap();
+        unstage(root, &["a.txt"]).unwrap();
         assert_eq!(
             status(root).unwrap().entries[0].unstaged,
             Some(ChangeKind::Untracked)
@@ -121,12 +132,34 @@ mod tests {
         write(root, "junk.txt", "x\n");
 
         unstage_all(root).unwrap();
-        discard(root, "a.txt").unwrap();
-        discard_untracked(root, "junk.txt").unwrap();
+        discard(root, &["a.txt"]).unwrap();
+        discard_untracked(root, &["junk.txt"]).unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("a.txt")).unwrap(),
             "one\n"
         );
+        assert!(status(root).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn several_paths_in_one_call() {
+        let dir = repo();
+        let root = dir.path();
+        write(root, "a.txt", "one\n");
+        write(root, "b.txt", "one\n");
+        commit_all(root, "init");
+        write(root, "a.txt", "two\n");
+        write(root, "b.txt", "two\n");
+        write(root, "c.txt", "new\n");
+        write(root, "d.txt", "new\n");
+
+        stage(root, &["a.txt", "b.txt"]).unwrap();
+        let entries = status(root).unwrap().entries;
+        assert!(entries[..2].iter().all(|entry| entry.staged.is_some()));
+        unstage(root, &["a.txt", "b.txt"]).unwrap();
+        discard(root, &["a.txt", "b.txt"]).unwrap();
+        discard_untracked(root, &["c.txt", "d.txt"]).unwrap();
+        stage(root, &[] as &[&str]).unwrap();
         assert!(status(root).unwrap().entries.is_empty());
     }
 }

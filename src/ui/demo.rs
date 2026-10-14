@@ -41,6 +41,23 @@ impl Workspace {
                     self.open(Shown::Change(selection), window, cx);
                 }
             }
+            // Adds change N to the picked rows, as ⌘-click does.
+            "pick" => {
+                let index = argument.parse().unwrap_or(0);
+                if let Some(selection) = self.change_selections().into_iter().nth(index)
+                    && !self.picked.contains(&selection)
+                {
+                    self.picked.push(selection);
+                    cx.notify();
+                }
+            }
+            // Adds a project-relative path to the picked tree rows.
+            "pick-file" => {
+                if let Some(project) = &self.project {
+                    self.tree_picked.push(project.join(argument));
+                    cx.notify();
+                }
+            }
             "file" => {
                 if let Some(project) = &self.project {
                     self.open(Shown::File(project.join(argument)), window, cx);

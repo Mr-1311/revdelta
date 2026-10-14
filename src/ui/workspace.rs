@@ -111,6 +111,8 @@ pub struct Workspace {
     pub(super) soft_wrap: bool,
     /// The user's choice of split over unified diffs.
     split: bool,
+    /// The diff shows every line of its files, not only the changed parts.
+    pub(super) whole_file: bool,
     window: AnyWindowHandle,
     /// Bumped per request so a slow, superseded result is dropped on arrival.
     repos_generation: u64,
@@ -165,6 +167,7 @@ impl Workspace {
             editing: None,
             soft_wrap,
             split: true,
+            whole_file: false,
             window: window.window_handle(),
             repos_generation: 0,
             diff_generation: 0,
@@ -499,6 +502,7 @@ impl Workspace {
     }
 
     fn show(&mut self, shown: Shown, cx: &mut Context<Self>) {
+        self.whole_file = false;
         if !matches!(&shown, Shown::File(path) if self.editing.as_ref().is_some_and(|e| e.path == *path))
         {
             self.editing = None;
@@ -544,25 +548,32 @@ impl Workspace {
             self.load_file(path, generation, cx);
             return;
         }
+        // One file is cheap to fetch whole, which lets its hidden parts be
+        // revealed in place. A commit can span many files, so it is fetched
+        // whole only on request.
+        let context = match &shown {
+            Shown::Commit { .. } if !self.whole_file => git::diff::Context::Hunks,
+            _ => git::diff::Context::WholeFile,
+        };
         cx.spawn(async move |this, cx| {
             let result: Result<Vec<DiffFile>, String> = cx
                 .background_spawn(async move {
                     match shown {
                         Shown::Change(selection) => {
                             let patch = if selection.staged {
-                                git::diff::staged(&selection.repo, &selection.path)
+                                git::diff::staged(&selection.repo, &selection.path, context)
                             } else if untracked {
                                 git::diff::untracked(&selection.repo, &selection.path)
                             } else {
-                                git::diff::unstaged(&selection.repo, &selection.path)
+                                git::diff::unstaged(&selection.repo, &selection.path, context)
                             }
                             .map_err(|err| err.message)?;
                             DiffFile::parse(&patch)
                                 .map_err(|err| format!("Could not read diff: {err}"))
                         }
                         Shown::Commit { repo, hash, .. } => {
-                            let patch =
-                                git::diff::commit(&repo, &hash).map_err(|err| err.message)?;
+                            let patch = git::diff::commit(&repo, &hash, context)
+                                .map_err(|err| err.message)?;
                             DiffFile::parse(&patch)
                                 .map_err(|err| format!("Could not read diff: {err}"))
                         }
@@ -585,7 +596,16 @@ impl Workspace {
                     if diff.mode() != mode {
                         diff.set_mode(mode, cx);
                     }
+                    let first = files.first().map(|file| file.path().clone());
                     diff.set_files(files, cx);
+                    if this.whole_file {
+                        diff.expand_unchanged(cx);
+                        // Expanding keeps the first line in place, which
+                        // would leave the file's header scrolled out of view.
+                        if let Some(first) = first {
+                            diff.scroll_to_file(&first, cx);
+                        }
+                    }
                 });
                 cx.notify();
             })
@@ -997,6 +1017,33 @@ impl Workspace {
         .detach();
     }
 
+    /// Shows every line of the diffed files, or only the changed parts again.
+    pub(super) fn toggle_whole_file(&mut self, cx: &mut Context<Self>) {
+        self.whole_file = !self.whole_file;
+        if matches!(self.shown, Some(Shown::Commit { .. })) {
+            self.load_shown(cx);
+        } else if self.whole_file {
+            self.diff.update(cx, |diff, cx| diff.expand_unchanged(cx));
+        } else {
+            self.diff.update(cx, |diff, cx| diff.collapse_unchanged(cx));
+        }
+        cx.notify();
+    }
+
+    /// Folds every file of the diff to its header, or opens them all.
+    pub(super) fn set_all_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.diff.update(cx, |diff, cx| {
+            let paths: Vec<SharedString> = diff
+                .files()
+                .iter()
+                .map(|file| file.path().clone())
+                .collect();
+            for path in paths {
+                diff.set_file_collapsed(&path, collapsed, cx);
+            }
+        });
+    }
+
     pub(super) fn toggle_diff_mode(&mut self, cx: &mut Context<Self>) {
         self.split = !self.split;
         self.apply_diff_mode(cx);
@@ -1154,6 +1201,13 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .text_sm();
+        let whole_file = Button::new("whole-file")
+            .ghost()
+            .xsmall()
+            .label("Whole File")
+            .selected(self.whole_file)
+            .tooltip("Show every line, not only the changed parts (⌘⇧W)")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_whole_file(cx)));
         match &self.shown {
             Some(Shown::File(path)) => {
                 let editing = self.editing.as_ref()?;
@@ -1211,6 +1265,44 @@ impl Workspace {
                         .into_any_element(),
                 )
             }
+            Some(Shown::Commit { .. }) if self.diff_error.is_none() => {
+                let count = self.diff.read(cx).files().len();
+                let label = match count {
+                    1 => "1 file changed".to_string(),
+                    count => format!("{count} files changed"),
+                };
+                Some(
+                    bar.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("collapse-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Collapse All")
+                            .tooltip("Fold every file to its name (⌘[)")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_all_collapsed(true, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("expand-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Expand All")
+                            .tooltip("Open every file (⌘])")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_all_collapsed(false, cx)),
+                            ),
+                    )
+                    .child(whole_file)
+                    .into_any_element(),
+                )
+            }
             Some(Shown::Change(selection)) if self.diff_error.is_none() => {
                 let exists = selection.repo.join(&selection.path).is_file();
                 Some(
@@ -1222,6 +1314,7 @@ impl Workspace {
                         },
                     ))
                     .child(div().flex_1())
+                    .child(whole_file)
                     .when(exists, |this| {
                         this.child(
                             Button::new("edit-file")
@@ -1338,6 +1431,19 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|this, _: &actions::EditFile, window, cx| this.edit_shown(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleWholeFile, _, cx| this.toggle_whole_file(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::CollapseAll, _, cx| {
+                    this.set_all_collapsed(true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::ExpandAll, _, cx| {
+                    this.set_all_collapsed(false, cx)
+                }),
             )
             .on_action(cx.listener(|this, _: &actions::SaveFile, _, cx| {
                 this.save_file(cx);
@@ -1635,6 +1741,63 @@ mod tests {
         cx.run_until_parked();
         workspace.read_with(cx, |this, cx| {
             assert_eq!(this.editor.read(cx).value().as_ref(), "three\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn commit_diff_folds_and_shows_whole_files(cx: &mut TestAppContext) {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        let text = |last: &str| {
+            let mut text: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+            text.push_str(last);
+            text
+        };
+        write(&root, "a.txt", &text("old\n"));
+        write(&root, "b.txt", "one\n");
+        commit_all(&root, "init");
+        write(&root, "a.txt", &text("new\n"));
+        write(&root, "b.txt", "two\n");
+        commit_all(&root, "second");
+
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("sidebar-tabs").click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("commit", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for (id, collapsed) in [("collapse-all", true), ("expand-all", false)] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            workspace.read_with(cx, |this, cx| {
+                let diff = this.diff.read(cx);
+                assert_eq!(diff.is_file_collapsed("a.txt"), collapsed);
+                assert_eq!(diff.is_file_collapsed("b.txt"), collapsed);
+            });
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("whole-file", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // What git returns for each context is covered in `git::diff`.
+        workspace.read_with(cx, |this, cx| {
+            assert!(this.whole_file);
+            assert_eq!(this.diff_error, None);
+            assert_eq!(this.diff.read(cx).files().len(), 2);
         });
     }
 

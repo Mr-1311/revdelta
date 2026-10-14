@@ -368,7 +368,8 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(div().flex_none().child(name))
+                    .overflow_hidden()
+                    .child(div().min_w_0().truncate().child(name))
                     .when_some(dir, |this, dir| {
                         this.child(
                             div()

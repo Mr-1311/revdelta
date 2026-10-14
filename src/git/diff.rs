@@ -4,14 +4,33 @@ use std::path::Path;
 
 use super::{Result, run, run_allowing};
 
+/// How much unchanged text surrounds each change in a patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context {
+    /// Git's default of three lines.
+    Hunks,
+    /// Every line of the file, so the view can reveal any of it.
+    WholeFile,
+}
+
+impl Context {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Hunks => "--unified=3",
+            // More lines than any file the app will show.
+            Self::WholeFile => "--unified=100000000",
+        }
+    }
+}
+
 /// Worktree against the index.
-pub fn unstaged(repo: &Path, path: &str) -> Result<String> {
-    run(repo, &["diff", "--", path])
+pub fn unstaged(repo: &Path, path: &str, context: Context) -> Result<String> {
+    run(repo, &["diff", context.flag(), "--", path])
 }
 
 /// Index against HEAD.
-pub fn staged(repo: &Path, path: &str) -> Result<String> {
-    run(repo, &["diff", "--cached", "--", path])
+pub fn staged(repo: &Path, path: &str, context: Context) -> Result<String> {
+    run(repo, &["diff", "--cached", context.flag(), "--", path])
 }
 
 /// An untracked file, shown as entirely added.
@@ -24,8 +43,11 @@ pub fn untracked(repo: &Path, path: &str) -> Result<String> {
 }
 
 /// Everything a commit changed.
-pub fn commit(repo: &Path, hash: &str) -> Result<String> {
-    run(repo, &["show", "--format=", "--patch", hash, "--"])
+pub fn commit(repo: &Path, hash: &str, context: Context) -> Result<String> {
+    run(
+        repo,
+        &["show", "--format=", "--patch", context.flag(), hash, "--"],
+    )
 }
 
 #[cfg(test)]
@@ -43,9 +65,9 @@ mod tests {
         run(root, &["add", "a.txt"]).unwrap();
         write(root, "a.txt", "three\n");
 
-        let staged = staged(root, "a.txt").unwrap();
+        let staged = staged(root, "a.txt", Context::Hunks).unwrap();
         assert!(staged.contains("-one") && staged.contains("+two"));
-        let unstaged = unstaged(root, "a.txt").unwrap();
+        let unstaged = unstaged(root, "a.txt", Context::Hunks).unwrap();
         assert!(unstaged.contains("-two") && unstaged.contains("+three"));
     }
 
@@ -63,7 +85,26 @@ mod tests {
         let dir = repo();
         write(dir.path(), "a.txt", "one\n");
         commit_all(dir.path(), "init");
-        let patch = commit(dir.path(), "HEAD").unwrap();
+        let patch = commit(dir.path(), "HEAD", Context::Hunks).unwrap();
         assert!(patch.contains("+one"));
+    }
+
+    #[test]
+    fn whole_file_context_reaches_far_lines() {
+        let dir = repo();
+        let root = dir.path();
+        let lines = |last: &str| {
+            let mut text: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+            text.push_str(last);
+            text
+        };
+        write(root, "a.txt", &lines("old\n"));
+        commit_all(root, "init");
+        write(root, "a.txt", &lines("new\n"));
+
+        let hunks = unstaged(root, "a.txt", Context::Hunks).unwrap();
+        assert!(!hunks.contains(" line 1\n"));
+        let whole = unstaged(root, "a.txt", Context::WholeFile).unwrap();
+        assert!(whole.contains(" line 1\n") && whole.contains("+new"));
     }
 }

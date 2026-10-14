@@ -25,6 +25,9 @@ actions!(
         SaveFile,
         EditFile,
         ToggleSoftWrap,
+        ToggleWholeFile,
+        CollapseAll,
+        ExpandAll,
     ]
 );
 
@@ -50,6 +53,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-s", SaveFile, None),
         KeyBinding::new("cmd-e", EditFile, None),
         KeyBinding::new("alt-z", ToggleSoftWrap, None),
+        KeyBinding::new("cmd-shift-w", ToggleWholeFile, None),
+        KeyBinding::new("cmd-[", CollapseAll, None),
+        KeyBinding::new("cmd-]", ExpandAll, None),
     ]);
     cx.set_menus([
         Menu::new("RevDelta").items([MenuItem::action("Quit RevDelta", Quit)]),
@@ -76,6 +82,9 @@ pub fn init(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Toggle Split / Unified Diff", ToggleDiffMode),
             MenuItem::action("Toggle Line Wrap", ToggleSoftWrap),
+            MenuItem::action("Toggle Whole File", ToggleWholeFile),
+            MenuItem::action("Collapse All Files", CollapseAll),
+            MenuItem::action("Expand All Files", ExpandAll),
             MenuItem::separator(),
             MenuItem::action("Next Change", NextChange),
             MenuItem::action("Previous Change", PreviousChange),

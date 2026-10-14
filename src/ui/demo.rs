@@ -76,6 +76,9 @@ impl Workspace {
             }
             "wrap" => self.toggle_soft_wrap(window, cx),
             "mode" => self.toggle_diff_mode(cx),
+            "whole" => self.toggle_whole_file(cx),
+            "collapse" => self.set_all_collapsed(true, cx),
+            "expand-all" => self.set_all_collapsed(false, cx),
             "branch" => {
                 self.begin_branch_prompt(BranchPromptKind::Create { start: None }, window, cx)
             }

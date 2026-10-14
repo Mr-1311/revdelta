@@ -14,13 +14,20 @@ pub fn pull(repo: &Path) -> Result<()> {
 }
 
 /// Pushes the current branch. A branch with no upstream yet is published to
-/// `origin` and starts tracking it.
-pub fn push(repo: &Path, branch: &str, has_upstream: bool) -> Result<()> {
-    if has_upstream {
-        run(repo, &["push", "-q"]).map(drop)
-    } else {
-        run(repo, &["push", "-q", "-u", "origin", branch]).map(drop)
+/// `remote` and starts tracking it.
+pub fn push(repo: &Path, branch: &str, upstream: Upstream<'_>) -> Result<()> {
+    match upstream {
+        Upstream::Tracking => run(repo, &["push", "-q"]).map(drop),
+        Upstream::Publish { remote } => run(repo, &["push", "-q", "-u", remote, branch]).map(drop),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Upstream<'a> {
+    /// The branch already tracks a remote branch.
+    Tracking,
+    /// The branch is new to the remote.
+    Publish { remote: &'a str },
 }
 
 #[cfg(test)]
@@ -39,7 +46,7 @@ mod tests {
         write(ours.path(), "a.txt", "one\n");
         commit_all(ours.path(), "first");
         run(ours.path(), &["remote", "add", "origin", url]).unwrap();
-        push(ours.path(), "main", false).unwrap();
+        push(ours.path(), "main", Upstream::Publish { remote: "origin" }).unwrap();
         assert_eq!(
             status(ours.path()).unwrap().upstream.as_deref(),
             Some("origin/main")
@@ -53,7 +60,7 @@ mod tests {
         write(theirs.path(), "a.txt", "two\n");
         commit_all(theirs.path(), "second");
         assert_eq!(status(theirs.path()).unwrap().ahead, 1);
-        push(theirs.path(), "main", true).unwrap();
+        push(theirs.path(), "main", Upstream::Tracking).unwrap();
 
         fetch(ours.path()).unwrap();
         assert_eq!(status(ours.path()).unwrap().behind, 1);

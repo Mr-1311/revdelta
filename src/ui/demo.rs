@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 
+use super::remote_dialogs::RemoteFormKind;
 use super::workspace::{BranchPromptKind, SidebarTab, Workspace};
 use crate::app::Shown;
 
@@ -58,6 +59,8 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            "add-remote" => self.open_remote_form(RemoteFormKind::Add, window, cx),
+            "github" => self.open_github_form(window, cx),
             "file" => {
                 if let Some(project) = &self.project {
                     self.open(Shown::File(project.join(argument)), window, cx);

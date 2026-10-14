@@ -1085,6 +1085,12 @@ impl Workspace {
         let path = repo.path.clone();
         let branch = repo.status.branch.clone();
         let has_upstream = repo.status.upstream.is_some();
+        let Some(remote) = repo.push_remote().map(|remote| remote.name.clone()) else {
+            self.error =
+                Some("This repository has no remote. Add one from the remote menu.".into());
+            cx.notify();
+            return;
+        };
         self.syncing = Some(kind);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1094,7 +1100,14 @@ impl Workspace {
                         SyncKind::Fetch => git::sync::fetch(&path),
                         SyncKind::Pull => git::sync::pull(&path),
                         SyncKind::Push => match branch {
-                            Some(branch) => git::sync::push(&path, &branch, has_upstream),
+                            Some(branch) => {
+                                let upstream = if has_upstream {
+                                    git::sync::Upstream::Tracking
+                                } else {
+                                    git::sync::Upstream::Publish { remote: &remote }
+                                };
+                                git::sync::push(&path, &branch, upstream)
+                            }
                             None => Err(git::GitError {
                                 message: "Check out a branch before pushing.".into(),
                             }),
@@ -1167,6 +1180,7 @@ impl Workspace {
         let split = self.split;
         let branch_menu = self.render_branch_menu(cx);
         let sync_buttons = self.render_sync_buttons(cx);
+        let remote_menu = self.render_remote_menu(cx);
 
         TitleBar::new()
             .child(
@@ -1231,6 +1245,7 @@ impl Workspace {
                 h_flex()
                     .pr_2()
                     .gap_1()
+                    .children(remote_menu)
                     .children(sync_buttons)
                     .child(
                         Button::new("soft-wrap")
@@ -1742,6 +1757,44 @@ mod tests {
         assert!(!root.join("one.txt").exists());
         assert!(!root.join("two.txt").exists());
         assert!(root.join("three.txt").exists());
+    }
+
+    #[gpui_kit::test]
+    fn adding_a_remote_through_its_dialog(cx: &mut TestAppContext) {
+        use crate::ui::remote_dialogs::RemoteFormKind;
+
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "a.txt", "one\n");
+        commit_all(&root, "init");
+        let config = tempfile::tempdir().unwrap();
+        let (window, workspace) = open(&root, &config.path().join("projects.json"), cx);
+        workspace.read_with(cx, |this, _| assert!(this.repos[0].remotes.is_empty()));
+
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_remote_form(RemoteFormKind::Add, window, cx)
+            });
+        })
+        .unwrap();
+        // Let the dialog's entrance animation finish.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("remote-url", cx);
+            window.input("https://example.com/me/app.git", cx);
+            window.click("remote-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let remotes = &this.repos[0].remotes;
+            assert_eq!(remotes.len(), 1);
+            assert_eq!(remotes[0].name, "origin");
+            assert_eq!(remotes[0].url, "https://example.com/me/app.git");
+        });
     }
 
     #[gpui_kit::test]

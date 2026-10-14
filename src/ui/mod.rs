@@ -5,6 +5,7 @@ mod demo;
 mod files_panel;
 mod history_panel;
 pub mod icons;
+pub(crate) mod remote_dialogs;
 pub mod workspace;
 
 use gpui_kit::component::ActiveTheme as _;

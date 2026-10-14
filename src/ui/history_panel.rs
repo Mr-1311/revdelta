@@ -430,6 +430,7 @@ impl Workspace {
             return Vec::new();
         };
         let status = &repo.status;
+        let no_remote = repo.remotes.is_empty();
         let count = |label: &str, arrow: &str, n: u32| match n {
             0 => label.to_string(),
             n => format!("{label} {arrow}{n}"),
@@ -446,7 +447,8 @@ impl Workspace {
                 .small()
                 .label(label)
                 .loading(self.syncing == Some(kind))
-                .disabled(self.syncing.is_some())
+                .disabled(self.syncing.is_some() || no_remote)
+                .when(no_remote, |this| this.tooltip("Add a remote first"))
                 .on_click(cx.listener(move |this, _, _, cx| this.sync(kind, cx)))
                 .into_any_element()
         })

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::discover::discover;
 use crate::git::branch::{self, Branch};
+use crate::git::remote::{self, Remote};
 use crate::git::status::{RepoStatus, status};
 
 /// One repository of the open project and its last known status.
@@ -15,8 +16,19 @@ pub struct Repo {
     pub name: String,
     pub status: RepoStatus,
     pub branches: Vec<Branch>,
+    pub remotes: Vec<Remote>,
     /// Set when git could not report status.
     pub error: Option<String>,
+}
+
+impl Repo {
+    /// The remote a new branch is published to: `origin`, else the first.
+    pub fn push_remote(&self) -> Option<&Remote> {
+        self.remotes
+            .iter()
+            .find(|remote| remote.name == "origin")
+            .or_else(|| self.remotes.first())
+    }
 }
 
 /// A changed file and which of its diffs is meant.
@@ -63,11 +75,13 @@ pub fn load_repos(project: &Path) -> Vec<Repo> {
                 Err(err) => (RepoStatus::default(), Some(err.message)),
             };
             let branches = branch::list(&path).unwrap_or_default();
+            let remotes = remote::list(&path).unwrap_or_default();
             Repo {
                 path,
                 name,
                 status,
                 branches,
+                remotes,
                 error,
             }
         })

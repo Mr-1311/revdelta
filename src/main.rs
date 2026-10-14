@@ -2,6 +2,7 @@ mod app;
 mod discover;
 #[allow(dead_code)]
 mod git;
+mod github;
 mod store;
 mod tree;
 mod ui;

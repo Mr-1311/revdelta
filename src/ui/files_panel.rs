@@ -3,25 +3,32 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::changes_panel::ROW_HEIGHT;
+use super::changes_panel::{ROW_HEIGHT, file_menu_items};
 use super::icons::Icons;
 use super::workspace::Workspace;
-use super::{Picked, hint, pick, selected_row};
+use super::{Picked, empty_state, file_icon, pick, row_icon, selected_row};
 use crate::app::{Shown, display_name};
+use crate::git::status::ChangeKind;
 use crate::tree::TreeRow;
 
 impl Workspace {
     pub(super) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(project) = self.project.as_deref() else {
-            return hint("Add a project folder to browse its files.", cx);
+            return empty_state(
+                Icons::FolderOpen,
+                "No project open",
+                Some("Add a folder to browse and edit its files.".into()),
+                cx,
+            );
         };
         let rows = self.tree.rows(project);
         if rows.is_empty() {
-            return hint("This folder is empty.", cx);
+            return empty_state(Icons::Folder, "This folder is empty", None, cx);
         }
         v_flex()
             .flex_1()
@@ -162,13 +169,17 @@ impl Workspace {
         Some(
             h_flex()
                 .flex_none()
-                .h(ROW_HEIGHT)
+                .mx_2()
+                .mt_2()
+                .mb_1()
+                .h(px(36.))
                 .pl_3()
-                .pr_2()
+                .pr_1()
                 .gap_1()
+                .rounded(theme.radius)
                 .bg(theme.list_active)
-                .border_b_1()
-                .border_color(theme.sidebar_border)
+                .border_1()
+                .border_color(theme.list_active_border.opacity(0.45))
                 .child(
                     div()
                         .flex_1()
@@ -199,6 +210,7 @@ impl Workspace {
     }
 
     fn render_tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> AnyElement {
+        let workspace = cx.entity().downgrade();
         let theme = cx.theme();
         let open = matches!(&self.shown, Some(Shown::File(path)) if *path == row.path);
         let selected = open || self.tree_picked.contains(&row.path);
@@ -209,40 +221,76 @@ impl Workspace {
             .map(|rel| rel.display().to_string())
             .unwrap_or_default();
         let id = |what: &str| ElementId::Name(format!("{what}-{rel}").into());
-        let marker = match (row.is_dir, row.expanded) {
-            (true, true) => "▾",
-            (true, false) => "▸",
-            (false, _) => "",
-        };
+        // Changed files take their change's color, as in the Changes tab.
+        let changed = (!row.is_dir)
+            .then(|| self.change_for(&row.path))
+            .flatten()
+            .and_then(|selection| {
+                self.repos
+                    .iter()
+                    .find(|repo| repo.path == selection.repo)?
+                    .status
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path == selection.path)
+                    .map(|entry| match entry.unstaged.or(entry.staged) {
+                        Some(ChangeKind::Added | ChangeKind::Untracked) => theme.green,
+                        Some(ChangeKind::Deleted) => theme.red,
+                        _ => theme.yellow,
+                    })
+            });
         let path = row.path.clone();
         let trash_path = row.path.clone();
         let is_dir = row.is_dir;
+        let icon = file_icon(&row.path, row.is_dir, row.expanded);
+        let menu = tree_menu(workspace, row.path.clone(), rel.clone());
 
         h_flex()
             .id(id("tree"))
             .test_support()
             .group("tree-row")
-            .pl(px(9. + 14. * row.depth as f32))
-            .pr_2()
+            .pl(px(6. + 14. * row.depth as f32))
+            .pr_1p5()
             .w_full()
             .h(ROW_HEIGHT)
             .gap_1()
             .text_sm()
             .cursor_pointer()
-            .when(open, |this| this.font_weight(FontWeight::MEDIUM))
             .map(|this| selected_row(this, selected, cx))
             .when(!selected, |this| {
                 this.hover(|this| this.bg(theme.list_hover))
             })
+            .child(div().w_4().flex_none().when(row.is_dir, |this| {
+                this.child(row_icon(
+                    if row.expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    theme.muted_foreground,
+                ))
+            }))
+            .child(row_icon(
+                icon,
+                if row.is_dir {
+                    theme.list_active_border.opacity(0.85)
+                } else {
+                    theme.muted_foreground
+                },
+            ))
             .child(
                 div()
-                    .w_3()
-                    .flex_none()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(marker),
+                    .flex_1()
+                    .min_w_0()
+                    .ml_0p5()
+                    .truncate()
+                    .when(open, |this| this.font_weight(FontWeight::MEDIUM))
+                    .when_some(changed, |this, color| this.text_color(color))
+                    .child(row.name),
             )
-            .child(div().flex_1().min_w_0().truncate().child(row.name))
+            .when_some(changed, |this, color| {
+                this.child(div().flex_none().size_1p5().rounded_full().bg(color))
+            })
             .child(
                 div()
                     .flex_none()
@@ -251,7 +299,7 @@ impl Workspace {
                     .child(
                         Button::new(id("trash"))
                             .ghost()
-                            .small()
+                            .xsmall()
                             .icon(Icons::Trash)
                             .tooltip("Move to Trash")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -262,7 +310,49 @@ impl Workspace {
             .on_click(cx.listener(move |this, event, window, cx| {
                 this.click_tree(path.clone(), is_dir, event, window, cx)
             }))
+            .context_menu(menu)
             .into_any_element()
+    }
+
+    /// The rows an action on `clicked` applies to: every picked row when the
+    /// clicked one is among them, otherwise it alone.
+    fn tree_acted_on(&self, clicked: &PathBuf) -> Vec<PathBuf> {
+        if self.tree_picked.len() > 1 && self.tree_picked.contains(clicked) {
+            self.tree_picked.clone()
+        } else {
+            vec![clicked.clone()]
+        }
+    }
+}
+
+/// The right-click menu of a file or folder in the tree.
+fn tree_menu(
+    workspace: WeakEntity<Workspace>,
+    path: PathBuf,
+    rel: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, cx| {
+        let Some(this) = workspace.upgrade() else {
+            return menu;
+        };
+        let paths = this.read(cx).tree_acted_on(&path);
+        let label = match paths.len() {
+            1 => "Move to Trash…".to_string(),
+            n => format!("Move {n} Items to Trash…"),
+        };
+        let menu = file_menu_items(menu, &workspace, path.clone(), Some(rel.clone()));
+        let workspace = workspace.clone();
+        menu.separator()
+            .item(
+                PopupMenuItem::new(label)
+                    .icon(Icons::Trash)
+                    .on_click(move |_, window, cx| {
+                        let paths = paths.clone();
+                        workspace
+                            .update(cx, |this, cx| this.move_to_trash(paths, window, cx))
+                            .ok();
+                    }),
+            )
     }
 }
 

@@ -11,11 +11,13 @@ use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::icons::Icons;
 use super::workspace::Workspace;
 use crate::app::display_name;
 use crate::git;
@@ -719,62 +721,90 @@ impl Workspace {
         .detach();
     }
 
-    /// The menu of the active repository's remotes, left of Fetch.
+    /// The menu of the active repository's remotes, left of Fetch. Without
+    /// one it offers to publish the repository.
     pub(super) fn render_remote_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let repo = self.active_repo()?;
+        let theme = cx.theme();
         let remotes = repo.remotes.clone();
-        let label: SharedString = match repo.push_remote() {
-            Some(remote) => remote.name.clone().into(),
-            None => "No Remote".into(),
+        let (label, icon): (SharedString, Icons) = match repo.push_remote() {
+            Some(remote) => (remote.name.clone().into(), Icons::Globe),
+            None => ("Publish".into(), Icons::CloudUpload),
         };
         let workspace = cx.entity().downgrade();
         Some(
             Button::new("remote-menu")
                 .ghost()
                 .small()
+                .icon(Icon::new(icon).text_color(theme.muted_foreground))
                 .label(label)
                 .dropdown_caret(true)
-                .tooltip("Remotes")
+                .tooltip(if remotes.is_empty() {
+                    "Add a remote or create a GitHub repository"
+                } else {
+                    "Remotes"
+                })
                 .dropdown_menu(move |mut menu, window, cx| {
+                    if !remotes.is_empty() {
+                        menu = menu.label("Remotes");
+                    }
                     for remote in &remotes {
                         let name = remote.name.clone();
+                        let url = remote.url.clone();
                         let web = remote.web_url();
                         let workspace = workspace.clone();
-                        menu = menu.submenu(
-                            format!("{}  {}", remote.name, remote.url),
+                        menu = menu.submenu_with_icon(
+                            Some(Icon::new(Icons::Globe)),
+                            remote.name.clone(),
                             window,
                             cx,
                             move |mut menu, _, _| {
+                                menu = menu.label(url.clone());
                                 if let Some(web) = web.clone() {
                                     menu = menu.item(
                                         PopupMenuItem::new("Open in Browser")
+                                            .icon(IconName::ExternalLink)
                                             .on_click(move |_, _, cx| cx.open_url(&web)),
                                     );
                                 }
-                                for (label, action) in
-                                    [("Change URL…", 0), ("Rename…", 1), ("Remove…", 2)]
-                                {
+                                let copied = url.clone();
+                                menu = menu
+                                    .item(
+                                        PopupMenuItem::new("Copy URL")
+                                            .icon(IconName::Copy)
+                                            .on_click(move |_, _, cx| {
+                                                super::copy_text(copied.clone(), cx)
+                                            }),
+                                    )
+                                    .separator();
+                                for (label, icon, action) in [
+                                    ("Change URL…", Icon::from(Icons::Pencil), 0),
+                                    ("Rename…", Icon::from(Icons::Pencil), 1),
+                                    ("Remove…", Icon::from(Icons::Trash), 2),
+                                ] {
                                     let (workspace, name) = (workspace.clone(), name.clone());
-                                    menu = menu.item(PopupMenuItem::new(label).on_click(
-                                        move |_, window, cx| {
-                                            let name = name.clone();
-                                            workspace
-                                                .update(cx, |this, cx| match action {
-                                                    0 => this.open_remote_form(
-                                                        RemoteFormKind::ChangeUrl { name },
-                                                        window,
-                                                        cx,
-                                                    ),
-                                                    1 => this.open_remote_form(
-                                                        RemoteFormKind::Rename { name },
-                                                        window,
-                                                        cx,
-                                                    ),
-                                                    _ => this.remove_remote(name, window, cx),
-                                                })
-                                                .ok();
-                                        },
-                                    ));
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .when(action != 1, |this| this.icon(icon))
+                                            .on_click(move |_, window, cx| {
+                                                let name = name.clone();
+                                                workspace
+                                                    .update(cx, |this, cx| match action {
+                                                        0 => this.open_remote_form(
+                                                            RemoteFormKind::ChangeUrl { name },
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                        1 => this.open_remote_form(
+                                                            RemoteFormKind::Rename { name },
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                        _ => this.remove_remote(name, window, cx),
+                                                    })
+                                                    .ok();
+                                            }),
+                                    );
                                 }
                                 menu
                             },
@@ -784,23 +814,27 @@ impl Workspace {
                         menu = menu.separator();
                     }
                     let adder = workspace.clone();
-                    menu = menu.item(PopupMenuItem::new("Add Remote…").on_click(
-                        move |_, window, cx| {
-                            adder
-                                .update(cx, |this, cx| {
-                                    this.open_remote_form(RemoteFormKind::Add, window, cx)
-                                })
-                                .ok();
-                        },
-                    ));
+                    menu = menu.item(
+                        PopupMenuItem::new("Add Remote…")
+                            .icon(IconName::Plus)
+                            .on_click(move |_, window, cx| {
+                                adder
+                                    .update(cx, |this, cx| {
+                                        this.open_remote_form(RemoteFormKind::Add, window, cx)
+                                    })
+                                    .ok();
+                            }),
+                    );
                     let creator = workspace.clone();
-                    menu.item(PopupMenuItem::new("Create GitHub Repository…").on_click(
-                        move |_, window, cx| {
-                            creator
-                                .update(cx, |this, cx| this.open_github_form(window, cx))
-                                .ok();
-                        },
-                    ))
+                    menu.item(
+                        PopupMenuItem::new("Create GitHub Repository…")
+                            .icon(IconName::Github)
+                            .on_click(move |_, window, cx| {
+                                creator
+                                    .update(cx, |this, cx| this.open_github_form(window, cx))
+                                    .ok();
+                            }),
+                    )
                 })
                 .into_any_element(),
         )

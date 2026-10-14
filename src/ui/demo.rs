@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::InputEvent as _;
 use gpui_kit::*;
 
 use super::remote_dialogs::RemoteFormKind;
@@ -27,6 +28,48 @@ pub(super) fn run(window: &mut Window, cx: &mut Context<Workspace>) {
         }
     })
     .detach();
+}
+
+fn mouse(
+    window: &mut Window,
+    position: Point<Pixels>,
+    button: MouseButton,
+    hover: bool,
+    cx: &mut App,
+) {
+    window.dispatch_event(
+        MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        }
+        .to_platform_input(),
+        cx,
+    );
+    if hover {
+        return;
+    }
+    window.dispatch_event(
+        MouseDownEvent {
+            button,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.dispatch_event(
+        MouseUpEvent {
+            button,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
 }
 
 impl Workspace {
@@ -114,6 +157,26 @@ impl Workspace {
             "expand-all" => self.set_all_collapsed(false, cx),
             "branch" => {
                 self.begin_branch_prompt(BranchPromptKind::Create { start: None }, window, cx)
+            }
+            // Clicks (or right-clicks, or points at) window coordinates,
+            // e.g. "click 120 16", to open a menu for a capture.
+            "click" | "rclick" | "hover" => {
+                let mut numbers = argument.split_whitespace().filter_map(|n| n.parse().ok());
+                if let (Some(x), Some(y)) = (numbers.next(), numbers.next()) {
+                    let button = if name == "rclick" {
+                        MouseButton::Right
+                    } else {
+                        MouseButton::Left
+                    };
+                    mouse(window, point(px(x), px(y)), button, name == "hover", cx);
+                }
+            }
+            // Overrides the system appearance until it next changes.
+            "light" => {
+                gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx)
+            }
+            "dark" => {
+                gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx)
             }
             _ => eprintln!("unknown demo step: {step}"),
         }

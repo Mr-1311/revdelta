@@ -1,24 +1,27 @@
 //! The Changes tab: every repository's staged and unstaged files, and the
 //! commit box.
 
+use std::path::PathBuf;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::icons::Icons;
 use super::workspace::Workspace;
-use super::{Picked, hint, pick, selected_row};
+use super::{Picked, copy_text, empty_state, pick, row_icon, selected_row, status_badge};
 use crate::app::{Repo, Selection, Shown};
 use crate::git;
 use crate::git::status::{ChangeKind, FileEntry};
 
 /// Every line of the list is this tall, which is what lets it be virtualized.
-pub(super) const ROW_HEIGHT: Pixels = px(32.);
+pub(super) const ROW_HEIGHT: Pixels = px(30.);
 
 /// One line of the Changes list. `repo` indexes `Workspace::repos`; `entry`
 /// indexes that repository's status entries.
@@ -49,7 +52,10 @@ impl Workspace {
     fn change_rows(&self) -> Vec<ChangeRow> {
         let mut rows = Vec::new();
         for (repo_ix, repo) in self.repos.iter().enumerate() {
-            rows.push(ChangeRow::Repo { repo: repo_ix });
+            // One repository needs no header: the title bar names it.
+            if self.repos.len() > 1 {
+                rows.push(ChangeRow::Repo { repo: repo_ix });
+            }
             if repo.error.is_some() {
                 rows.push(ChangeRow::Error { repo: repo_ix });
                 continue;
@@ -99,13 +105,30 @@ impl Workspace {
 
     pub(super) fn render_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.project.is_none() {
-            return hint("Add a project folder to see its changes.", cx);
+            return self.render_welcome_hint(cx);
         }
         if self.loading {
-            return hint("Looking for repositories…", cx);
+            return empty_state(Icons::LoaderCircle, "Looking for repositories…", None, cx);
         }
         if self.repos.is_empty() {
-            return hint("No git repositories in this folder.", cx);
+            return empty_state(
+                Icons::FolderGit2,
+                "No git repositories here",
+                Some("Files are still browsable from the Files tab.".into()),
+                cx,
+            );
+        }
+        let clean = self
+            .repos
+            .iter()
+            .all(|repo| repo.error.is_none() && repo.status.entries.is_empty());
+        if clean {
+            return empty_state(
+                Icons::CircleCheck,
+                "Working tree clean",
+                Some("Nothing to commit. Changes show up here as you make them.".into()),
+                cx,
+            );
         }
         let rows = self.change_rows();
         v_flex()
@@ -123,9 +146,19 @@ impl Workspace {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .pt_1()
                 .flex_1()
                 .min_h_0(),
             )
+            .into_any_element()
+    }
+
+    /// The sidebar's prompt to open a first project.
+    pub(super) fn render_welcome_hint(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(empty_state(Icons::FolderOpen, "No project open", None, cx))
             .into_any_element()
     }
 
@@ -173,46 +206,85 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The rows an action on `clicked` applies to: the whole selection
+    /// when the row is part of one, otherwise the row alone.
+    fn acted_on(&self, clicked: &Selection) -> Vec<Selection> {
+        if self.picked.len() > 1 && self.picked.contains(clicked) {
+            self.picked.clone()
+        } else {
+            vec![clicked.clone()]
+        }
+    }
+
+    /// Each row's path, and whether it is an untracked file.
+    fn discard_list(&self, rows: &[Selection]) -> Vec<(String, bool)> {
+        rows.iter()
+            .map(|row| {
+                let untracked = self
+                    .repos
+                    .iter()
+                    .filter(|repo| repo.path == row.repo)
+                    .flat_map(|repo| &repo.status.entries)
+                    .any(|entry| {
+                        entry.path == row.path && entry.unstaged == Some(ChangeKind::Untracked)
+                    });
+                (row.path.clone(), untracked)
+            })
+            .collect()
+    }
+
+    /// Stages (or unstages) `rows`, which all belong to one repository.
+    fn set_staged(&mut self, rows: Vec<Selection>, stage: bool, cx: &mut Context<Self>) {
+        let Some(repo) = rows.first().map(|row| row.repo.clone()) else {
+            return;
+        };
+        let paths: Vec<String> = rows.into_iter().map(|row| row.path).collect();
+        self.picked.clear();
+        self.run_git(cx, move || {
+            if stage {
+                git::commit::stage(&repo, &paths)
+            } else {
+                git::commit::unstage(&repo, &paths)
+            }
+        });
+    }
+
+    fn discard_rows(&mut self, rows: Vec<Selection>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = rows.first().map(|row| row.repo.clone()) else {
+            return;
+        };
+        let files = self.discard_list(&rows);
+        self.discard(repo, files, window, cx);
+    }
+
     /// The actions for several picked changes, above the list.
     fn render_pick_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.picked.len() < 2 {
             return None;
         }
         let theme = cx.theme();
-        let repo = self.picked[0].repo.clone();
-        let staged = self.picked[0].staged;
-        let paths: Vec<String> = self.picked.iter().map(|row| row.path.clone()).collect();
-        let entries = self
-            .repos
-            .iter()
-            .find(|candidate| candidate.path == repo)
-            .map(|repo| repo.status.entries.as_slice())
-            .unwrap_or_default();
-        let files: Vec<(String, bool)> = paths
-            .iter()
-            .map(|path| {
-                let untracked = entries.iter().any(|entry| {
-                    entry.path == *path && entry.unstaged == Some(ChangeKind::Untracked)
-                });
-                (path.clone(), untracked)
-            })
-            .collect();
+        let rows = self.picked.clone();
+        let staged = rows[0].staged;
 
         let bar = h_flex()
             .flex_none()
-            .h(ROW_HEIGHT)
+            .mx_2()
+            .mt_2()
+            .mb_1()
+            .h(px(36.))
             .pl_3()
-            .pr_2()
+            .pr_1()
             .gap_1()
+            .rounded(theme.radius)
             .bg(theme.list_active)
-            .border_b_1()
-            .border_color(theme.sidebar_border)
+            .border_1()
+            .border_color(theme.list_active_border.opacity(0.45))
             .child(
                 div()
                     .flex_1()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("{} selected", self.picked.len())),
+                    .child(format!("{} selected", rows.len())),
             );
         let bar = if staged {
             bar.child(
@@ -220,21 +292,20 @@ impl Workspace {
                     .small()
                     .icon(IconName::Minus)
                     .label("Unstage")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let (repo, paths) = (repo.clone(), paths.clone());
-                        this.picked.clear();
-                        this.run_git(cx, move || git::commit::unstage(&repo, &paths));
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_staged(rows.clone(), false, cx)),
+                    ),
             )
         } else {
-            let discard_repo = repo.clone();
+            let discarded = rows.clone();
             bar.child(
                 Button::new("pick-discard")
                     .small()
+                    .ghost()
                     .icon(IconName::Undo2)
-                    .label("Discard")
+                    .tooltip("Discard Changes")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.discard(discard_repo.clone(), files.clone(), window, cx);
+                        this.discard_rows(discarded.clone(), window, cx);
                     })),
             )
             .child(
@@ -243,11 +314,9 @@ impl Workspace {
                     .primary()
                     .icon(IconName::Plus)
                     .label("Stage")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let (repo, paths) = (repo.clone(), paths.clone());
-                        this.picked.clear();
-                        this.run_git(cx, move || git::commit::stage(&repo, &paths));
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_staged(rows.clone(), true, cx)),
+                    ),
             )
         };
         Some(
@@ -265,23 +334,30 @@ impl Workspace {
 
     /// `None` only if the row outlived the status it was built from.
     fn render_change_row(&self, row: ChangeRow, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let muted = |text: SharedString, color: Hsla| {
+        let note = |icon: Icons, text: SharedString, color: Hsla| {
             h_flex()
                 .h(ROW_HEIGHT)
                 .w_full()
                 .px_3()
+                .gap_2()
                 .text_xs()
                 .text_color(color)
-                .child(div().truncate().child(text))
+                .child(row_icon(icon, color))
+                .child(div().min_w_0().truncate().child(text))
                 .into_any_element()
         };
         Some(match row {
             ChangeRow::Repo { repo } => self.render_repo_header(repo, self.repos.get(repo)?, cx),
-            ChangeRow::Error { repo } => muted(
+            ChangeRow::Error { repo } => note(
+                Icons::CircleAlert,
                 self.repos.get(repo)?.error.clone()?.into(),
                 cx.theme().danger,
             ),
-            ChangeRow::NoChanges => muted("No changes".into(), cx.theme().muted_foreground),
+            ChangeRow::NoChanges => note(
+                Icons::CircleCheck,
+                "No changes".into(),
+                cx.theme().muted_foreground,
+            ),
             ChangeRow::Section {
                 repo,
                 staged,
@@ -315,11 +391,9 @@ impl Workspace {
         if status.behind > 0 {
             sync.push_str(&format!(" ↓{}", status.behind));
         }
-        // With one repository there is nothing to tell apart.
-        let active = self.repos.len() > 1
-            && self
-                .active_repo()
-                .is_some_and(|active| active.path == repo.path);
+        let active = self
+            .active_repo()
+            .is_some_and(|active| active.path == repo.path);
         let path = repo.path.clone();
 
         h_flex()
@@ -333,23 +407,45 @@ impl Workspace {
             .when(ix > 0, |this| {
                 this.border_t_1().border_color(theme.sidebar_border)
             })
+            .hover(|this| this.bg(theme.list_hover))
+            .child(row_icon(
+                Icons::FolderGit2,
+                if active {
+                    theme.list_active_border
+                } else {
+                    theme.muted_foreground
+                },
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(active, |this| this.text_color(theme.link))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .child(repo.name.clone()),
             )
             .child(
-                div()
+                h_flex()
                     .flex_none()
+                    .gap_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .child(
+                        Icon::new(Icons::GitBranch)
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
+                    )
                     .child(format!("{branch}{sync}")),
             )
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new("Make this the repository to commit to")
+                    .build(window, cx)
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_active_repo(path.clone(), cx);
             }))
@@ -364,24 +460,29 @@ impl Workspace {
         count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme();
         let path = repo.path.clone();
         let (title, button) = if staged {
             (
-                format!("STAGED ({count})"),
+                "Staged",
                 Button::new(("unstage-all", ix))
+                    .icon(IconName::Minus)
                     .label("Unstage All")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let repo = path.clone();
+                        this.picked.clear();
                         this.run_git(cx, move || git::commit::unstage_all(&repo));
                     })),
             )
         } else {
             (
-                format!("CHANGES ({count})"),
+                "Changes",
                 Button::new(("stage-all", ix))
+                    .icon(IconName::Plus)
                     .label("Stage All")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let repo = path.clone();
+                        this.picked.clear();
                         this.run_git(cx, move || git::commit::stage_all(&repo));
                     })),
             )
@@ -390,15 +491,27 @@ impl Workspace {
             .h(ROW_HEIGHT)
             .w_full()
             .pl_3()
-            .pr_2()
+            .pr_1p5()
+            .gap_1p5()
             .child(
                 div()
-                    .flex_1()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
                     .child(title),
             )
-            .child(button.ghost().small())
+            .child(
+                div()
+                    .px_1p5()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(count.to_string()),
+            )
+            .child(div().flex_1())
+            .child(button.ghost().xsmall())
             .into_any_element()
     }
 
@@ -411,6 +524,7 @@ impl Workspace {
         staged: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let workspace = cx.entity().downgrade();
         let theme = cx.theme();
         let selection = Selection {
             repo: repo.path.clone(),
@@ -444,27 +558,26 @@ impl Workspace {
         let suffix = format!("{repo_ix}-{}-{row}", if staged { "s" } else { "u" });
         let id = |what: &str| ElementId::Name(format!("{what}-{suffix}").into());
         let untracked = kind == Some(ChangeKind::Untracked);
-        let (repo_path, file_path) = (repo.path.clone(), entry.path.clone());
 
         let actions = if staged {
+            let unstaged = selection.clone();
             h_flex().child(
                 Button::new(id("unstage"))
                     .ghost()
-                    .small()
+                    .xsmall()
                     .icon(IconName::Minus)
                     .tooltip("Unstage")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let (repo, path) = (repo_path.clone(), file_path.clone());
-                        this.run_git(cx, move || git::commit::unstage(&repo, &[path]));
+                        this.set_staged(vec![unstaged.clone()], false, cx)
                     })),
             )
         } else {
-            let (discard_repo, discard_path) = (repo_path.clone(), file_path.clone());
+            let (discarded, stagee) = (selection.clone(), selection.clone());
             h_flex()
                 .child(
                     Button::new(id("discard"))
                         .ghost()
-                        .small()
+                        .xsmall()
                         .icon(if untracked {
                             Icons::Trash.into()
                         } else {
@@ -476,50 +589,55 @@ impl Workspace {
                             "Discard Changes"
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.discard(
-                                discard_repo.clone(),
-                                vec![(discard_path.clone(), untracked)],
-                                window,
-                                cx,
-                            );
+                            this.discard_rows(vec![discarded.clone()], window, cx);
                         })),
                 )
                 .child(
                     Button::new(id("stage"))
                         .ghost()
-                        .small()
+                        .xsmall()
                         .icon(IconName::Plus)
                         .tooltip("Stage")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let (repo, path) = (repo_path.clone(), file_path.clone());
-                            this.run_git(cx, move || git::commit::stage(&repo, &[path]));
+                            this.set_staged(vec![stagee.clone()], true, cx)
                         })),
                 )
         };
 
+        let clicked = selection.clone();
+        let menu = change_menu(workspace, selection.clone(), untracked);
         h_flex()
             .id(id("file"))
             .test_support()
             .group("change-row")
-            .pl(px(9.))
-            .pr_2()
+            .pl(px(10.))
+            .pr_1p5()
             .h(ROW_HEIGHT)
             .w_full()
             .gap_2()
             .text_sm()
             .cursor_pointer()
-            .when(open, |this| this.font_weight(FontWeight::MEDIUM))
             .map(|this| selected_row(this, selected, cx))
             .when(!selected, |this| {
                 this.hover(|this| this.bg(theme.list_hover))
             })
+            .child(status_badge(letter, color))
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
+                    .gap_1p5()
                     .overflow_hidden()
-                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(open, |this| this.font_weight(FontWeight::MEDIUM))
+                            .when(kind == Some(ChangeKind::Deleted), |this| {
+                                this.line_through().text_color(theme.muted_foreground)
+                            })
+                            .child(name),
+                    )
                     .when_some(dir, |this, dir| {
                         this.child(
                             div()
@@ -540,21 +658,79 @@ impl Workspace {
                     .when(!selected, |this| this.opacity(0.))
                     .group_hover("change-row", |this| this.opacity(1.)),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w_3()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(color)
-                    .child(letter),
-            )
             .on_click(cx.listener(move |this, event, window, cx| {
-                this.click_change(selection.clone(), event, window, cx)
+                this.click_change(clicked.clone(), event, window, cx)
             }))
+            .context_menu(menu)
             .into_any_element()
     }
+}
 
+/// The right-click menu of a change row. It acts on every picked row when the
+/// clicked one is among them.
+fn change_menu(
+    workspace: WeakEntity<Workspace>,
+    selection: Selection,
+    untracked: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |mut menu, _, cx| {
+        let Some(this) = workspace.upgrade() else {
+            return menu;
+        };
+        let rows = this.read(cx).acted_on(&selection);
+        let count = rows.len();
+        let many = |verb: &str| match count {
+            1 => verb.to_string(),
+            n => format!("{verb} {n} Files"),
+        };
+        let act = |f: fn(&mut Workspace, Vec<Selection>, &mut Window, &mut Context<Workspace>)| {
+            let (workspace, rows) = (workspace.clone(), rows.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                workspace
+                    .update(cx, |this, cx| f(this, rows.clone(), window, cx))
+                    .ok();
+            }
+        };
+        menu = if selection.staged {
+            menu.item(
+                PopupMenuItem::new(many("Unstage"))
+                    .icon(IconName::Minus)
+                    .on_click(act(|this, rows, _, cx| this.set_staged(rows, false, cx))),
+            )
+        } else {
+            let discard = if count == 1 && untracked {
+                "Delete File…".to_string()
+            } else {
+                many("Discard Changes") + "…"
+            };
+            menu.item(
+                PopupMenuItem::new(many("Stage"))
+                    .icon(IconName::Plus)
+                    .on_click(act(|this, rows, _, cx| this.set_staged(rows, true, cx))),
+            )
+            .item(
+                PopupMenuItem::new(discard)
+                    .icon(if count == 1 && untracked {
+                        Icon::from(Icons::Trash)
+                    } else {
+                        Icon::from(IconName::Undo2)
+                    })
+                    .on_click(act(|this, rows, window, cx| {
+                        this.discard_rows(rows, window, cx)
+                    })),
+            )
+        };
+        let file = selection.repo.join(&selection.path);
+        file_menu_items(
+            menu.separator(),
+            &workspace,
+            file,
+            Some(selection.path.clone()),
+        )
+    }
+}
+
+impl Workspace {
     pub(super) fn render_commit_box(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let repo = self.active_repo()?;
         let theme = cx.theme();
@@ -564,12 +740,18 @@ impl Workspace {
             .iter()
             .filter(|entry| entry.staged.is_some())
             .count();
-        let target = if self.repos.len() > 1 {
-            format!("Commit to {}", repo.name)
-        } else {
-            "Commit".to_string()
+        let label = match (self.amend, staged) {
+            (true, _) => "Amend Commit".to_string(),
+            (false, 0) => "Commit".to_string(),
+            (false, 1) => "Commit 1 File".to_string(),
+            (false, n) => format!("Commit {n} Files"),
         };
         let can_commit = staged > 0 || self.amend;
+        let branch = repo
+            .status
+            .branch
+            .clone()
+            .unwrap_or_else(|| "detached HEAD".into());
 
         Some(
             v_flex()
@@ -578,30 +760,54 @@ impl Workspace {
                 .gap_2()
                 .border_t_1()
                 .border_color(theme.sidebar_border)
-                .child(Textarea::new(&self.commit_input).h(px(72.)))
+                // With several repositories, say which one is committed to.
+                .when(self.repos.len() > 1, |this| {
+                    this.child(
+                        h_flex()
+                            .px_1()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                Icon::new(Icons::GitBranch)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("{} · {branch}", repo.name)),
+                            ),
+                    )
+                })
+                .child(Textarea::new(&self.commit_input).h(px(76.)))
                 .child(
                     h_flex()
                         .gap_2()
+                        .pl_1()
                         .child(
-                            Button::new("amend")
-                                .ghost()
-                                .small()
+                            Checkbox::new("amend")
                                 .label("Amend")
-                                .selected(self.amend)
+                                .checked(self.amend)
                                 .tooltip("Replace the last commit instead of adding one")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_amend(window, cx)
-                                    }),
-                                ),
+                                .on_click(cx.listener(|this, _: &bool, window, cx| {
+                                    this.toggle_amend(window, cx)
+                                })),
                         )
                         .child(div().flex_1())
                         .child(
                             Button::new("commit")
                                 .primary()
                                 .small()
-                                .label(target)
+                                .icon(IconName::Check)
+                                .label(label)
                                 .disabled(!can_commit)
+                                .tooltip(if can_commit {
+                                    "Commit (⌘↵)"
+                                } else {
+                                    "Stage changes to commit them"
+                                })
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.commit(window, cx)),
                                 ),
@@ -610,4 +816,59 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+}
+
+/// The menu items every file offers: open it, find it, copy where it is.
+/// `relative` is the path shown to the user, when there is one.
+pub(super) fn file_menu_items(
+    mut menu: PopupMenu,
+    workspace: &WeakEntity<Workspace>,
+    file: PathBuf,
+    relative: Option<String>,
+) -> PopupMenu {
+    let exists = file.is_file();
+    if exists {
+        let (workspace, edited) = (workspace.clone(), file.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Open in Editor")
+                .icon(Icons::Pencil)
+                .on_click(move |_, window, cx| {
+                    let edited = edited.clone();
+                    workspace
+                        .update(cx, |this, cx| this.open(Shown::File(edited), window, cx))
+                        .ok();
+                }),
+        );
+        let opened = file.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Open with Default App")
+                .icon(IconName::ExternalLink)
+                .on_click(move |_, _, cx| cx.open_with_system(&opened)),
+        );
+    }
+    if file.exists() {
+        let revealed = file.clone();
+        menu = menu.item(
+            PopupMenuItem::new(if cfg!(target_os = "macos") {
+                "Reveal in Finder"
+            } else {
+                "Show in File Manager"
+            })
+            .icon(IconName::FolderOpen)
+            .on_click(move |_, _, cx| cx.reveal_path(&revealed)),
+        );
+    }
+    let absolute = file.display().to_string();
+    menu = menu.separator().item(
+        PopupMenuItem::new("Copy Path")
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| copy_text(absolute.clone(), cx)),
+    );
+    if let Some(relative) = relative {
+        menu = menu.item(
+            PopupMenuItem::new("Copy Relative Path")
+                .on_click(move |_, _, cx| copy_text(relative.clone(), cx)),
+        );
+    }
+    menu
 }

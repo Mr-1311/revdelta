@@ -11,7 +11,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -112,7 +112,26 @@ impl TerminalView {
                 self.terminal = Some(terminal);
                 self.error = None;
                 self._events = Some(cx.spawn(async move |this, cx| {
-                    while let Ok(event) = events.recv().await {
+                    loop {
+                        // Tests poll: their scheduler refuses wakeups that
+                        // come from the PTY reader's thread.
+                        let event = if cfg!(test) {
+                            match events.try_recv() {
+                                Ok(event) => event,
+                                Err(async_channel::TryRecvError::Empty) => {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(10))
+                                        .await;
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            match events.recv().await {
+                                Ok(event) => event,
+                                Err(_) => break,
+                            }
+                        };
                         let Ok(()) = this.update(cx, |this, cx| this.handle_event(event, cx))
                         else {
                             break;
@@ -366,6 +385,12 @@ impl TerminalView {
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
+            .bg(theme.sidebar)
+            .child(
+                Icon::new(IconName::SquareTerminal)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            )
             .child(div().font_weight(FontWeight::MEDIUM).child("Terminal"))
             .child(
                 div()

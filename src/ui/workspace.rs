@@ -10,20 +10,21 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, InputState, SelectAll, TextareaState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme,
+    TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::actions;
-use super::hint;
+use super::icons::Icons;
 use super::media_panel::{MediaPanel, shown_media};
 use super::preview::{Preview, shown_image};
 use super::terminal_view::TerminalView;
+use super::{chip, divider, empty_block, empty_state, row_icon, toolbar};
 use crate::app::{Repo, Selection, Shown, display_name, language_for, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
@@ -891,6 +892,18 @@ impl Workspace {
         .detach();
     }
 
+    /// A brief note in the corner that something went through.
+    pub(super) fn toast(&self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let (window, message) = (self.window, message.into());
+        cx.defer(move |cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.push_notification(Notification::success(message), cx)
+                })
+                .ok();
+        });
+    }
+
     /// Throws away the worktree changes of `files` (path, untracked) after
     /// the user confirms. Untracked files are deleted.
     pub(super) fn discard(
@@ -978,6 +991,14 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         this.error = None;
+                        this.toast(
+                            if this.amend {
+                                "Amended the last commit"
+                            } else {
+                                "Committed"
+                            },
+                            cx,
+                        );
                         this.amend = false;
                         this.commit_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1225,6 +1246,13 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let done = match (kind, &branch) {
+            (SyncKind::Fetch, _) => format!("Fetched from {remote}"),
+            (SyncKind::Pull, Some(branch)) => format!("Pulled {branch}"),
+            (SyncKind::Pull, None) => "Pulled".to_string(),
+            (SyncKind::Push, Some(branch)) => format!("Pushed {branch} to {remote}"),
+            (SyncKind::Push, None) => format!("Pushed to {remote}"),
+        };
         self.syncing = Some(kind);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1251,7 +1279,13 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| {
                 this.syncing = None;
-                this.error = result.err().map(|err| err.message.into());
+                match result {
+                    Ok(()) => {
+                        this.error = None;
+                        this.toast(done, cx);
+                    }
+                    Err(err) => this.error = Some(err.message.into()),
+                }
                 this.refresh(cx);
             })
             .ok();
@@ -1307,26 +1341,32 @@ impl Workspace {
             .project
             .as_deref()
             .map(display_name)
-            .unwrap_or_else(|| "Select Project".into());
+            .unwrap_or_else(|| "Open Project".into());
         let projects = self.store.projects.clone();
         let current = self.project.clone();
         let workspace = cx.entity().downgrade();
-        let split = self.split;
         let branch_menu = self.render_branch_menu(cx);
         let sync_buttons = self.render_sync_buttons(cx);
         let remote_menu = self.render_remote_menu(cx);
+        let has_project = self.project.is_some();
+        let theme = cx.theme();
 
         TitleBar::new()
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         Button::new("project-menu")
                             .ghost()
                             .small()
+                            .icon(Icon::new(IconName::Folder).text_color(theme.muted_foreground))
                             .label(label)
                             .dropdown_caret(true)
+                            .tooltip("Switch Project")
                             .dropdown_menu(move |mut menu, _, _| {
+                                if !projects.is_empty() {
+                                    menu = menu.label("Projects");
+                                }
                                 for project in &projects {
                                     let target = project.clone();
                                     let workspace = workspace.clone();
@@ -1347,19 +1387,32 @@ impl Workspace {
                                     menu = menu.separator();
                                 }
                                 let adder = workspace.clone();
-                                menu = menu.item(PopupMenuItem::new("Add Project…").on_click(
-                                    move |_, _, cx| {
-                                        adder.update(cx, |this, cx| this.add_project(cx)).ok();
-                                    },
-                                ));
+                                menu = menu.item(
+                                    PopupMenuItem::new("Add Project…")
+                                        .icon(IconName::Plus)
+                                        .on_click(move |_, _, cx| {
+                                            adder.update(cx, |this, cx| this.add_project(cx)).ok();
+                                        }),
+                                );
                                 if let Some(current) = current.clone() {
+                                    let revealed = current.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(if cfg!(target_os = "macos") {
+                                            "Reveal in Finder"
+                                        } else {
+                                            "Show in File Manager"
+                                        })
+                                        .icon(IconName::FolderOpen)
+                                        .on_click(move |_, _, cx| cx.reveal_path(&revealed)),
+                                    );
                                     let remover = workspace.clone();
                                     menu =
-                                        menu.item(
+                                        menu.separator().item(
                                             PopupMenuItem::new(format!(
                                                 "Remove “{}” from List",
                                                 display_name(&current)
                                             ))
+                                            .icon(IconName::Close)
                                             .on_click(move |_, _, cx| {
                                                 let current = current.clone();
                                                 remover
@@ -1380,59 +1433,103 @@ impl Workspace {
                     .pr_2()
                     .gap_1()
                     .children(remote_menu)
-                    .children(sync_buttons)
+                    .when(!sync_buttons.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .gap_0p5()
+                                .p_0p5()
+                                .rounded(theme.radius)
+                                .bg(theme.secondary.opacity(0.6))
+                                .children(sync_buttons),
+                        )
+                    })
+                    .when(has_project, |this| this.child(divider(cx)))
                     .child(
                         Button::new("toggle-terminal")
                             .ghost()
                             .small()
-                            .label("Terminal")
+                            .icon(IconName::SquareTerminal)
                             .selected(self.terminal_open)
-                            .tooltip("Show or hide the terminal (⌃`)")
+                            .tooltip("Terminal (⌃`)")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
                             ),
-                    )
-                    .child(
-                        Button::new("soft-wrap")
-                            .ghost()
-                            .small()
-                            .label("Wrap")
-                            .selected(self.soft_wrap)
-                            .tooltip("Wrap long lines (⌥Z)")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_soft_wrap(window, cx)
-                                }),
-                            ),
-                    )
-                    .child(
-                        Button::new("diff-mode")
-                            .ghost()
-                            .small()
-                            .label(if split { "Split" } else { "Unified" })
-                            .tooltip("Switch between split and unified diff")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_mode(cx))),
                     ),
             )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         let selected = TABS
             .iter()
             .position(|(tab, _)| *tab == self.tab)
             .unwrap_or(0);
+        let changes: usize = self
+            .repos
+            .iter()
+            .map(|repo| repo.status.entries.len())
+            .sum();
+        let radius = theme.radius;
+        let tabs = TABS.iter().enumerate().map(|(ix, (tab, label))| {
+            let icon = match tab {
+                SidebarTab::Changes => Icons::GitCompare,
+                SidebarTab::Files => Icons::Files,
+                SidebarTab::History => Icons::GitCommitVertical,
+            };
+            let active = ix == selected;
+            let tab = *tab;
+            h_flex()
+                .id(ix)
+                .test_support()
+                .flex_auto()
+                .h(px(26.))
+                .px_2()
+                .gap_1p5()
+                .justify_center()
+                .rounded(radius - px(1.))
+                .text_sm()
+                .cursor_pointer()
+                .map(|this| {
+                    if active {
+                        this.bg(theme.tab_active)
+                            .text_color(theme.tab_active_foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                            .shadow_xs()
+                    } else {
+                        this.text_color(theme.tab_foreground)
+                            .hover(|this| this.text_color(theme.foreground))
+                    }
+                })
+                .child(Icon::new(icon).small())
+                .child(*label)
+                .when(tab == SidebarTab::Changes && changes > 0, |this| {
+                    this.child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(theme.list_active_border.opacity(0.2))
+                            .text_color(theme.list_active_border)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(changes.to_string()),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+        });
         v_flex()
             .size_full()
-            .bg(cx.theme().sidebar)
+            .bg(theme.sidebar)
             .child(
-                TabBar::new("sidebar-tabs")
-                    .underline()
-                    .px_2()
-                    .selected_index(selected)
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.set_tab(TABS[*ix].0, cx);
-                    }))
-                    .children(TABS.iter().map(|(_, label)| Tab::new().label(*label))),
+                div().flex_none().p_2().child(
+                    h_flex()
+                        .id("sidebar-tabs")
+                        .test_support()
+                        .p_0p5()
+                        .gap_0p5()
+                        .rounded(radius + px(1.))
+                        .bg(theme.tab_bar_segmented)
+                        .children(tabs),
+                ),
             )
             .child(match self.tab {
                 SidebarTab::Changes => self.render_changes(cx),
@@ -1444,75 +1541,201 @@ impl Workspace {
             })
     }
 
-    /// The strip above the editor (name, save state) or above a working-tree
-    /// diff (a way into the editor).
-    fn render_file_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The diff and wrap switches, shared by every toolbar that shows text.
+    fn render_view_toggles(&self, diff: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut toggles = Vec::new();
+        if diff {
+            toggles.push(
+                Button::new("whole-file")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icons::UnfoldVertical)
+                    .selected(self.whole_file)
+                    .tooltip("Show Whole File (⌘⇧W)")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_whole_file(cx)))
+                    .into_any_element(),
+            );
+            toggles.push(
+                h_flex()
+                    .gap_0p5()
+                    .child(
+                        Button::new("diff-split")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icons::Columns2)
+                            .selected(self.split)
+                            .tooltip("Side by Side (⌘\\)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.split {
+                                    this.toggle_diff_mode(cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("diff-unified")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icons::Rows2)
+                            .selected(!self.split)
+                            .tooltip("Unified (⌘\\)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.split {
+                                    this.toggle_diff_mode(cx)
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        toggles.push(
+            Button::new("soft-wrap")
+                .ghost()
+                .xsmall()
+                .icon(Icons::TextWrap)
+                .selected(self.soft_wrap)
+                .tooltip("Wrap Long Lines (⌥Z)")
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_soft_wrap(window, cx)))
+                .into_any_element(),
+        );
+        toggles
+    }
+
+    /// A project-relative path: the folder muted, the name in full.
+    fn render_path(&self, path: &std::path::Path, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let bar = h_flex()
-            .px_3()
-            .h_8()
+        let rel = self
+            .project
+            .as_deref()
+            .and_then(|project| path.strip_prefix(project).ok())
+            .unwrap_or(path);
+        let name = display_name(rel);
+        let dir = rel
+            .parent()
+            .map(|dir| dir.display().to_string())
+            .filter(|dir| !dir.is_empty());
+        h_flex()
+            .min_w_0()
+            .gap_1p5()
+            .child(row_icon(
+                super::file_icon(path, false, false),
+                theme.muted_foreground,
+            ))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when_some(dir, |this, dir| {
+                        this.child(
+                            div()
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{dir}/")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// "2 of 5" and the arrows that step through the changed files.
+    fn render_file_stepper(&self, selection: &Selection, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let selections = self.change_selections();
+        let position = selections.iter().position(|row| row == selection);
+        h_flex()
             .flex_none()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .text_sm();
-        let whole_file = Button::new("whole-file")
-            .ghost()
-            .xsmall()
-            .label("Whole File")
-            .selected(self.whole_file)
-            .tooltip("Show every line, not only the changed parts (⌘⇧W)")
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_whole_file(cx)));
+            .gap_0p5()
+            .when_some(position, |this, ix| {
+                this.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} of {}", ix + 1, selections.len())),
+                )
+            })
+            .child(
+                Button::new("previous-file")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronUp)
+                    .disabled(selections.len() < 2)
+                    .tooltip("Previous File (⌥⌘↑)")
+                    .on_click(cx.listener(|this, _, window, cx| this.step_file(false, window, cx))),
+            )
+            .child(
+                Button::new("next-file")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronDown)
+                    .disabled(selections.len() < 2)
+                    .tooltip("Next File (⌥⌘↓)")
+                    .on_click(cx.listener(|this, _, window, cx| this.step_file(true, window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The strip above the main pane: what is shown, and what can be done
+    /// with it.
+    fn render_file_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open_externally = |path: PathBuf| {
+            Button::new("open-externally")
+                .ghost()
+                .xsmall()
+                .icon(IconName::ExternalLink)
+                .tooltip("Open with Default App")
+                .on_click(move |_, _, cx| cx.open_with_system(&path))
+        };
+        let status_chip = |staged: bool, cx: &App| {
+            let theme = cx.theme();
+            if staged {
+                chip("Staged", theme.green)
+            } else {
+                chip("Unstaged", theme.yellow)
+            }
+        };
+        let bar = toolbar(cx);
         match &self.shown {
             Some(shown) if self.media.is_some() => {
                 let path = self.media.as_ref()?.path(cx);
-                let label = match shown {
-                    Shown::Change(selection) if selection.staged => {
-                        "Staged changes · showing the working-tree file".to_string()
-                    }
-                    Shown::Change(_) => "Working tree changes".to_string(),
-                    _ => self
-                        .project
-                        .as_deref()
-                        .and_then(|project| path.strip_prefix(project).ok())
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string(),
+                let staged = match shown {
+                    Shown::Change(selection) => Some(selection.staged),
+                    _ => None,
                 };
                 Some(
-                    bar.child(div().min_w_0().truncate().child(label))
+                    bar.child(self.render_path(&path, cx))
+                        .children(staged.map(|staged| status_chip(staged, cx)))
                         .child(div().flex_1())
-                        .child(
-                            Button::new("open-externally")
-                                .ghost()
-                                .xsmall()
-                                .label("Open Externally")
-                                .tooltip("Open in the default app")
-                                .on_click(move |_, _, cx| cx.open_with_system(&path)),
-                        )
+                        .child(open_externally(path))
                         .into_any_element(),
                 )
             }
             Some(shown) if self.preview.is_some() => {
                 let preview = self.preview.as_ref()?;
-                let label = match shown {
-                    Shown::File(path) => self
-                        .project
-                        .as_deref()
-                        .and_then(|project| path.strip_prefix(project).ok())
-                        .unwrap_or(path)
-                        .display()
-                        .to_string(),
-                    Shown::Change(selection) if selection.staged => "Staged changes".into(),
-                    _ => "Working tree changes".into(),
-                };
+                let theme = cx.theme();
                 let info = (!preview.compare)
                     .then(|| preview.after.as_ref().map(|side| side.info()))
                     .flatten();
+                let (path, staged) = match shown {
+                    Shown::File(path) => (path.clone(), None),
+                    Shown::Change(selection) => {
+                        (selection.repo.join(&selection.path), Some(selection.staged))
+                    }
+                    Shown::Commit { .. } => return None,
+                };
                 let changed = matches!(shown, Shown::File(path) if self.change_for(path).is_some());
+                let compare = preview.compare;
                 let external = self.preview_path();
                 Some(
-                    bar.child(div().min_w_0().truncate().child(label))
+                    bar.child(self.render_path(&path, cx))
+                        .children(staged.map(|staged| status_chip(staged, cx)))
                         .children(info.map(|info| {
                             div()
                                 .flex_none()
@@ -1525,19 +1748,37 @@ impl Workspace {
                             Button::new("actual-size")
                                 .ghost()
                                 .xsmall()
-                                .label("Actual Size")
+                                .icon(IconName::Maximize)
                                 .selected(self.actual_size)
-                                .tooltip("Show pictures at their own size instead of fitted")
+                                .tooltip("Actual Size")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.actual_size = !this.actual_size;
                                     cx.notify();
                                 })),
                         )
-                        .when(changed, |this| {
+                        .when(compare, |this| {
                             this.child(
+                                Button::new("diff-mode")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if self.split {
+                                        Icons::Columns2
+                                    } else {
+                                        Icons::Rows2
+                                    })
+                                    .tooltip("Side by Side or Stacked (⌘\\)")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.toggle_diff_mode(cx)),
+                                    ),
+                            )
+                        })
+                        .when_some(external, |this, path| this.child(open_externally(path)))
+                        .when(changed, |this| {
+                            this.child(divider(cx)).child(
                                 Button::new("show-diff")
                                     .ghost()
                                     .xsmall()
+                                    .icon(Icons::GitCompare)
                                     .label("Show Changes")
                                     .tooltip("Before and after (⌘E)")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1545,45 +1786,31 @@ impl Workspace {
                                     })),
                             )
                         })
-                        .when_some(external, |this, path| {
-                            this.child(
-                                Button::new("open-externally")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Open Externally")
-                                    .tooltip("Open in the default app")
-                                    .on_click(move |_, _, cx| cx.open_with_system(&path)),
-                            )
-                        })
                         .into_any_element(),
                 )
             }
             Some(Shown::File(path)) => {
                 let editing = self.editing.as_ref()?;
-                let label = self
-                    .project
-                    .as_deref()
-                    .and_then(|project| path.strip_prefix(project).ok())
-                    .unwrap_or(path)
-                    .display()
-                    .to_string();
+                let theme = cx.theme();
                 let state = match (editing.stale, editing.dirty) {
-                    (true, _) => Some(("Changed on disk — saving overwrites it", theme.danger)),
-                    (false, true) => Some(("● Unsaved", theme.yellow)),
+                    (true, _) => Some(chip("Changed on disk", theme.danger)),
+                    (false, true) => Some(chip("Unsaved", theme.yellow)),
                     (false, false) => None,
                 };
                 let changed = self.change_for(path).is_some();
+                let dirty = editing.dirty;
                 Some(
-                    bar.child(div().min_w_0().truncate().child(label))
-                        .children(state.map(|(text, color)| {
-                            div().flex_none().text_xs().text_color(color).child(text)
-                        }))
+                    bar.child(self.render_path(path, cx))
+                        .children(state)
                         .child(div().flex_1())
+                        .children(self.render_view_toggles(false, cx))
+                        .child(divider(cx))
                         .when(changed, |this| {
                             this.child(
                                 Button::new("show-diff")
                                     .ghost()
                                     .xsmall()
+                                    .icon(Icons::GitCompare)
                                     .label("Show Diff")
                                     .tooltip("Back to this file's changes (⌘E)")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1591,21 +1818,24 @@ impl Workspace {
                                     })),
                             )
                         })
-                        .child(
-                            Button::new("revert-file")
-                                .ghost()
-                                .xsmall()
-                                .label("Revert")
-                                .disabled(!editing.dirty)
-                                .tooltip("Drop unsaved edits")
-                                .on_click(cx.listener(|this, _, _, cx| this.revert_file(cx))),
-                        )
+                        .when(dirty, |this| {
+                            this.child(
+                                Button::new("revert-file")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icons::RotateCcw)
+                                    .label("Revert")
+                                    .tooltip("Drop unsaved edits")
+                                    .on_click(cx.listener(|this, _, _, cx| this.revert_file(cx))),
+                            )
+                        })
                         .child(
                             Button::new("save-file")
                                 .primary()
                                 .xsmall()
+                                .icon(Icons::Save)
                                 .label("Save")
-                                .disabled(!editing.dirty)
+                                .disabled(!dirty)
                                 .tooltip("Save (⌘S)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_file(cx);
@@ -1615,8 +1845,12 @@ impl Workspace {
                 )
             }
             Some(Shown::Commit { .. }) if self.diff_error.is_none() => {
-                let count = self.diff.read(cx).files().len();
-                let label = match count {
+                let theme = cx.theme();
+                let files = self.diff.read(cx).files();
+                let (additions, deletions) = files.iter().fold((0, 0), |(add, del), file| {
+                    (add + file.additions(), del + file.deletions())
+                });
+                let label = match files.len() {
                     1 => "1 file changed".to_string(),
                     count => format!("{count} files changed"),
                 };
@@ -1627,13 +1861,27 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .child(label),
                     )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.green)
+                            .child(format!("+{additions}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.red)
+                            .child(format!("−{deletions}")),
+                    )
                     .child(div().flex_1())
                     .child(
                         Button::new("collapse-all")
                             .ghost()
                             .xsmall()
-                            .label("Collapse All")
-                            .tooltip("Fold every file to its name (⌘[)")
+                            .icon(Icons::ChevronsDownUp)
+                            .tooltip("Collapse All Files (⌘[)")
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.set_all_collapsed(true, cx)),
                             ),
@@ -1642,115 +1890,234 @@ impl Workspace {
                         Button::new("expand-all")
                             .ghost()
                             .xsmall()
-                            .label("Expand All")
-                            .tooltip("Open every file (⌘])")
+                            .icon(IconName::ChevronsUpDown)
+                            .tooltip("Expand All Files (⌘])")
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.set_all_collapsed(false, cx)),
                             ),
                     )
-                    .child(whole_file)
+                    .child(divider(cx))
+                    .children(self.render_view_toggles(true, cx))
                     .into_any_element(),
                 )
             }
             Some(Shown::Change(selection)) if self.diff_error.is_none() => {
                 let exists = selection.repo.join(&selection.path).is_file();
+                let stepper = self.render_file_stepper(selection, cx);
                 Some(
-                    bar.child(div().text_xs().text_color(theme.muted_foreground).child(
-                        if selection.staged {
-                            "Staged changes"
-                        } else {
-                            "Working tree changes"
-                        },
-                    ))
-                    .child(div().flex_1())
-                    .child(whole_file)
-                    .when(exists, |this| {
-                        this.child(
-                            Button::new("edit-file")
-                                .ghost()
-                                .xsmall()
-                                .label("Edit File")
-                                .tooltip("Open the working-tree file in the editor (⌘E)")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.edit_shown(window, cx)),
-                                ),
-                        )
-                    })
-                    .into_any_element(),
+                    bar.child(status_chip(selection.staged, cx))
+                        .child(stepper)
+                        .child(div().flex_1())
+                        .children(self.render_view_toggles(true, cx))
+                        .when(exists, |this| {
+                            this.child(divider(cx)).child(
+                                Button::new("edit-file")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icons::Pencil)
+                                    .label("Edit File")
+                                    .tooltip("Open the working-tree file in the editor (⌘E)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.edit_shown(window, cx)
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
                 )
             }
             _ => None,
         }
     }
 
+    /// Git's message from the last failed action, until dismissed.
+    fn render_error_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let error = self.error.clone()?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .flex_none()
+                .m_2()
+                .mb_0()
+                .pl_3()
+                .pr_1()
+                .py_1p5()
+                .gap_2()
+                .items_start()
+                .rounded(theme.radius)
+                .bg(theme.danger.opacity(0.1))
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .text_sm()
+                .child(
+                    div().pt(px(2.)).child(
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(theme.danger),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("error-text")
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .py(px(1.))
+                        .child(error),
+                )
+                .child(
+                    Button::new("dismiss-error")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.error = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// What the main pane shows before anything is picked.
+    fn render_placeholder(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        if self.project.is_none() {
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .child(empty_block(
+                    Icons::FolderGit2,
+                    "Open a project to get started",
+                    Some(
+                        "Pick any folder: every git repository inside it is listed, with its \
+                         changes, files and history."
+                            .into(),
+                    ),
+                    cx,
+                ))
+                .child(
+                    Button::new("welcome-add-project")
+                        .primary()
+                        .icon(IconName::FolderOpen)
+                        .label("Add Project…")
+                        .tooltip("⌘O")
+                        .on_click(cx.listener(|this, _, _, cx| this.add_project(cx))),
+                )
+                .child(div().h_16())
+                .into_any_element();
+        }
+        let shortcut = |keys: &'static str, what: &'static str| {
+            h_flex()
+                .w(px(300.))
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(what),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted)
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.foreground)
+                        .child(keys),
+                )
+        };
+        let (title, detail) = match self.tab {
+            SidebarTab::Changes => (
+                "Select a change to review it",
+                "Diffs open here, side by side or unified.",
+            ),
+            SidebarTab::Files => ("Select a file to open it", "Text files open in the editor."),
+            SidebarTab::History => (
+                "Select a commit to see what it changed",
+                "Right-click a commit to check it out, branch from it or reset to it.",
+            ),
+        };
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_5()
+            .child(empty_block(
+                Icons::GitCompare,
+                title,
+                Some(detail.into()),
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(shortcut("⌘1 ⌘2 ⌘3", "Changes, Files, History"))
+                    .child(shortcut("⌥⌘↓", "Next changed file"))
+                    .child(shortcut("F7", "Next change in the file"))
+                    .child(shortcut("⌘E", "Edit file / back to diff"))
+                    .child(shortcut("⌘↵", "Commit"))
+                    .child(shortcut("⌃`", "Terminal")),
+            )
+            .child(div().h_16())
+            .into_any_element()
+    }
+
     fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let error_banner = self.render_error_banner(cx);
         let new_branch_bar = self.render_branch_prompt_bar(cx);
         let commit_bar = self.render_commit_bar(cx);
         let file_bar = self.render_file_bar(cx);
-        let theme = cx.theme();
+        let content = match (&self.shown, &self.diff_error) {
+            (None, _) => self.render_placeholder(cx),
+            (Some(_), None) if self.media.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .child(self.media.as_ref().unwrap().element())
+                .into_any_element(),
+            (Some(_), None) if self.preview.is_some() => {
+                self.render_preview(self.preview.as_ref().unwrap(), cx)
+            }
+            (Some(_), Some(error)) => empty_state(
+                IconName::TriangleAlert,
+                "Can't show this file",
+                Some(error.clone()),
+                cx,
+            ),
+            (Some(Shown::File(_)), None) => div()
+                .flex_1()
+                .min_h_0()
+                .when(self.editing.is_some(), |this| {
+                    this.child(
+                        Editor::new(&self.editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .size_full(),
+                    )
+                })
+                .into_any_element(),
+            (Some(_), None) => div()
+                .flex_1()
+                .min_h_0()
+                .child(Diff::new(&self.diff).soft_wrap(self.soft_wrap).size_full())
+                .into_any_element(),
+        };
         v_flex()
             .size_full()
-            .bg(theme.background)
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    h_flex()
-                        .px_3()
-                        .py_1()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(div().flex_1().min_w_0().child(error))
-                        .child(
-                            Button::new("dismiss-error")
-                                .ghost()
-                                .xsmall()
-                                .label("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .bg(cx.theme().background)
+            .children(error_banner)
             .children(new_branch_bar)
             .children(commit_bar)
             .children(file_bar)
-            .child(match (&self.shown, &self.diff_error) {
-                (None, _) => hint("Select a file to see it here.", cx),
-                (Some(_), None) if self.media.is_some() => div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.media.as_ref().unwrap().element())
-                    .into_any_element(),
-                (Some(_), None) if self.preview.is_some() => {
-                    self.render_preview(self.preview.as_ref().unwrap(), cx)
-                }
-                (Some(_), Some(error)) => div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(error.clone())
-                    .into_any_element(),
-                (Some(Shown::File(_)), None) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .when(self.editing.is_some(), |this| {
-                        this.child(
-                            Editor::new(&self.editor)
-                                .appearance(false)
-                                .bordered(false)
-                                .size_full(),
-                        )
-                    })
-                    .into_any_element(),
-                (Some(_), None) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Diff::new(&self.diff).soft_wrap(self.soft_wrap).size_full())
-                    .into_any_element(),
-            })
+            .child(content)
     }
 }
 

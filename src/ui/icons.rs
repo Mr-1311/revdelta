@@ -6,7 +6,41 @@ use gpui_kit::{AssetSource, Result, SharedString};
 
 pub use gpui_kit::assets::IconName as Icons;
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Trash]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        ArrowDownToLine,
+        ArrowUpFromLine,
+        ChevronsDownUp,
+        CloudDownload,
+        CloudOff,
+        CloudUpload,
+        Columns2,
+        FileArchive,
+        FileBraces,
+        FileCode,
+        FileCog,
+        FileImage,
+        FileMusic,
+        FileTerminal,
+        FileType,
+        FileVideoCamera,
+        Files,
+        FolderGit2,
+        GitBranch,
+        GitBranchPlus,
+        GitCommitHorizontal,
+        GitCommitVertical,
+        GitCompare,
+        Pencil,
+        RotateCcw,
+        Rows2,
+        Save,
+        TextWrap,
+        Trash,
+        UnfoldVertical,
+    ]
+);
 
 /// The kit's default icons plus `ExtraIcons`.
 pub struct Assets;

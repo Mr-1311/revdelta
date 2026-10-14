@@ -28,6 +28,7 @@ fn main() {
     application().with_assets(ui::icons::Assets).run(move |cx| {
         init(cx);
         ui::actions::init(cx);
+        ui::theme::init(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,

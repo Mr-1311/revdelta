@@ -1,0 +1,807 @@
+//! The window, driven as a user would: headless (`nsh_testing`), with real
+//! repositories in temporary folders. Steps press, type and send keys to
+//! what the window shows; what they did is read back from the window's
+//! state on the engine's thread, from git and from disk.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nsh_base::DiffViewApi;
+use nsh_core::keymap::Modifiers;
+use nsh_core::platform::Os;
+use nsh_core::prelude::*;
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::{DialogAnswer, Headless};
+
+use super::state::{Dialog, RemoteFormKind, Tab, Ws};
+use super::workspace::{App, AppProps, test_hook};
+use crate::app::{Selection, Shown};
+use crate::git;
+use crate::git::status::ChangeKind;
+use crate::git::testing::{commit_all, repo, write};
+use crate::store::{Appearance, Store};
+
+/// How long a step waits for the window (git runs off the engine's thread).
+const PATIENCE: Duration = Duration::from_secs(10);
+
+struct Ui {
+    app: Headless,
+    store: PathBuf,
+    _config: tempfile::TempDir,
+}
+
+/// Opens `project` in a window of its own, with a store of its own.
+fn open(project: &Path) -> Ui {
+    let config = tempfile::tempdir().unwrap();
+    let store = config.path().join("projects.json");
+    let (project_arg, store_arg) = (project.display().to_string(), store.display().to_string());
+    let theme = nsh_base::Theme::from_json(crate::THEME).unwrap();
+    let root = Root::new::<App>(move || AppProps {
+        project: Some(SharedString::from(project_arg.clone())).into(),
+        store: Some(SharedString::from(store_arg.clone())).into(),
+        no_watch: true.into(),
+    })
+    .tokens(theme.into_tokens());
+    let mut engine = EngineConfig::new(root);
+    engine.viewport = size(px(1280.0), px(800.0));
+    engine.ui_sets = vec![nsh_base::registry(), crate::registry()];
+    engine.environment.os = Os::MacOs;
+    engine.environment.apple_keyboard = true;
+    let mut app = Headless::start(engine).unwrap();
+    app.first_render().unwrap();
+    let mut ui = Ui {
+        app,
+        store,
+        _config: config,
+    };
+    // The project's repositories are read off the engine's thread.
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    ui
+}
+
+impl Ui {
+    /// Runs `f` with the window's state on the engine's thread.
+    fn ws<R: Send + 'static>(&mut self, f: impl FnOnce(Ws) -> R + Send + 'static) -> R {
+        let deadline = Instant::now() + PATIENCE;
+        let sender = loop {
+            if let Some(sender) = test_hook::JOBS.lock().unwrap().get(&self.store).cloned() {
+                break sender;
+            }
+            assert!(Instant::now() < deadline, "the window never served jobs");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        sender
+            .send_blocking(Box::new(move |ws| {
+                tx.send(f(ws)).ok();
+            }))
+            .unwrap();
+        let answer = rx.recv_timeout(PATIENCE).expect("the job ran");
+        self.app.idle(Duration::from_millis(30)).ok();
+        answer
+    }
+
+    /// Waits until `check` holds.
+    fn until(&mut self, what: &str, check: impl Fn(Ws) -> bool + Send + Clone + 'static) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let check = check.clone();
+            if self.ws(move |ws| untracked(|| check(ws))) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Presses what `selector` names once it shows.
+    fn press(&mut self, selector: &str) {
+        self.app.wait_for(selector).unwrap();
+        self.app.press(selector).unwrap();
+    }
+
+    fn key(&mut self, keys: &str) {
+        self.app.press_key(keys).unwrap();
+    }
+
+    fn type_into(&mut self, selector: &str, text: &str) {
+        self.app.wait_for(selector).unwrap();
+        self.app.type_text(selector, text).unwrap();
+    }
+
+    fn shown(&mut self) -> Option<Shown> {
+        self.ws(|ws| ws.shown.get_untracked())
+    }
+
+    fn shown_path(&mut self) -> Option<String> {
+        match self.shown() {
+            Some(Shown::Change(selection)) => Some(selection.path),
+            _ => None,
+        }
+    }
+
+    /// The working tree's entries of the first repository: path, staged
+    /// and unstaged change.
+    fn entries(&mut self) -> Vec<(String, Option<ChangeKind>, Option<ChangeKind>)> {
+        self.ws(|ws| {
+            ws.repos.with_untracked(|repos| {
+                repos[0]
+                    .status
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.path.clone(), entry.staged, entry.unstaged))
+                    .collect()
+            })
+        })
+    }
+
+    fn picked(&mut self) -> Vec<String> {
+        self.ws(|ws| {
+            ws.picked
+                .with_untracked(|picked| picked.iter().map(|s| s.path.clone()).collect())
+        })
+    }
+
+    fn diff_files(&mut self) -> Vec<(String, u32, u32, bool)> {
+        self.ws(|ws| {
+            ws.diff_view
+                .api::<DiffViewApi>()
+                .map(|api| {
+                    api.files()
+                        .into_iter()
+                        .map(|file| {
+                            (
+                                file.path.to_string(),
+                                file.added,
+                                file.deleted,
+                                file.collapsed,
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn error(&mut self) -> Option<String> {
+        self.ws(|ws| ws.error.get_untracked().map(|e| e.to_string()))
+    }
+
+    fn history(&mut self) -> Vec<String> {
+        self.ws(|ws| {
+            ws.history
+                .with_untracked(|h| h.iter().map(|c| c.subject.clone()).collect())
+        })
+    }
+
+    fn branch(&mut self) -> Option<String> {
+        self.ws(|ws| {
+            ws.repos
+                .with_untracked(|repos| repos[0].status.branch.clone())
+        })
+    }
+}
+
+fn read(root: &Path, path: &str) -> String {
+    std::fs::read_to_string(root.join(path)).unwrap()
+}
+
+fn change(root: &Path, path: &str, staged: bool) -> Selection {
+    Selection {
+        repo: root.to_path_buf(),
+        path: path.to_string(),
+        staged,
+    }
+}
+
+#[test]
+fn shift_and_cmd_click_pick_several_changes() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        write(&root, name, "one\n");
+    }
+    commit_all(&root, "init");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        write(&root, name, "two\n");
+    }
+    let mut ui = open(&root);
+    ui.press("id:change-u-a.txt");
+    // Headless presses carry no keys held: these clicks go in as the row
+    // hears them.
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let cmd = Modifiers {
+        cmd: true,
+        ..Modifiers::default()
+    };
+    let (c, b) = (change(&root, "c.txt", false), change(&root, "b.txt", false));
+    ui.ws(move |ws| {
+        ws.click_change(c, shift);
+        ws.click_change(b, cmd);
+    });
+    assert_eq!(ui.picked(), ["a.txt", "c.txt"]);
+    // Picking more does not change what is shown.
+    assert_eq!(ui.shown_path().as_deref(), Some("a.txt"));
+
+    // The pick bar stages them all.
+    ui.press("text:Stage");
+    ui.until("the picked rows are staged", |ws| {
+        ws.repos.with(|repos| {
+            repos[0]
+                .status
+                .entries
+                .iter()
+                .filter(|e| e.staged.is_some())
+                .count()
+                == 2
+        })
+    });
+    let staged: Vec<String> = ui
+        .entries()
+        .into_iter()
+        .filter(|(_, staged, _)| staged.is_some())
+        .map(|(path, _, _)| path)
+        .collect();
+    assert_eq!(staged, ["a.txt", "c.txt"]);
+    assert!(ui.picked().len() <= 1);
+}
+
+#[test]
+fn picked_tree_rows_move_to_the_trash() {
+    // Not a repository: only the file tree matters here.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        std::fs::write(root.join(name), "x\n").unwrap();
+    }
+    let mut ui = open(&root);
+    ui.press("id:tab-files");
+    ui.press("id:tree-one.txt");
+    let two = root.join("two.txt");
+    ui.ws(move |ws| {
+        ws.click_tree(
+            two,
+            false,
+            Modifiers {
+                cmd: true,
+                ..Modifiers::default()
+            },
+        )
+    });
+    let picked = ui.ws(|ws| ws.tree_picked.get_untracked());
+    assert_eq!(picked, [root.join("one.txt"), root.join("two.txt")]);
+    ui.app
+        .on_dialog(|_| DialogAnswer::Press("Move to Trash".into()));
+    ui.press("text:Move to Trash");
+    let gone = root.join("two.txt");
+    let deadline = Instant::now() + PATIENCE;
+    while gone.exists() {
+        assert!(Instant::now() < deadline, "the files were not trashed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!root.join("one.txt").exists());
+    assert!(root.join("three.txt").exists());
+}
+
+#[test]
+fn adding_a_remote_through_its_dialog() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    let mut ui = open(&root);
+    assert!(ui.ws(|ws| ws.repos.with_untracked(|r| r[0].remotes.is_empty())));
+    ui.ws(|ws| ws.dialog.set(Some(Dialog::Remote(RemoteFormKind::Add))));
+    ui.type_into("id:remote-url", "https://example.com/me/app.git");
+    ui.press("role:button[Add Remote]");
+    ui.until("the remote is added", |ws| {
+        ws.repos.with(|r| r[0].remotes.len() == 1)
+    });
+    let (name, url) = ui.ws(|ws| {
+        ws.repos
+            .with_untracked(|r| (r[0].remotes[0].name.clone(), r[0].remotes[0].url.clone()))
+    });
+    assert_eq!(name, "origin");
+    assert_eq!(url, "https://example.com/me/app.git");
+    assert!(ui.ws(|ws| ws.dialog.get_untracked().is_none()));
+}
+
+#[test]
+fn changed_images_show_before_and_after() {
+    use image::ImageEncoder as _;
+    let png = |size: u32| {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &vec![255; (size * size * 4) as usize],
+                size,
+                size,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        bytes
+    };
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("logo.png"), png(4)).unwrap();
+    commit_all(&root, "init");
+    std::fs::write(root.join("logo.png"), png(8)).unwrap();
+    let mut ui = open(&root);
+    ui.press("id:change-u-logo.png");
+    ui.until("the picture shows", |ws| ws.preview.with(Option::is_some));
+    let (compare, before, after) = ui.ws(|ws| {
+        let preview = ws.preview.get_untracked().unwrap();
+        (
+            preview.compare,
+            preview.before.map(|side| side.info()),
+            preview.after.map(|side| side.info()),
+        )
+    });
+    assert!(compare);
+    assert!(before.unwrap().starts_with("4 × 4"));
+    assert!(after.unwrap().starts_with("8 × 8"));
+    ui.app.wait_for("text:Before").unwrap();
+    ui.app.wait_for("text:After").unwrap();
+
+    // The same file from the tree is one picture.
+    let logo = root.join("logo.png");
+    ui.ws(move |ws| ws.open(Shown::File(logo)));
+    ui.until("one picture shows", |ws| {
+        ws.preview
+            .with(|p| p.as_ref().is_some_and(|p| !p.compare && p.before.is_none()))
+    });
+    assert!(ui.ws(|ws| ws.editing.get_untracked().is_none()));
+}
+
+#[test]
+fn terminal_toggles_and_opens_in_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut ui = open(&root);
+    ui.press("label:Terminal");
+    ui.app.wait_for("id:terminal").unwrap();
+    ui.app.wait_for("text:Terminal").unwrap();
+    assert_eq!(
+        ui.ws(|ws| ws.terminal_cwd.get_untracked()),
+        Some(root.clone())
+    );
+    assert!(ui.ws(|ws| ws.terminal_open.get_untracked()));
+    assert!(Store::load(&ui.store).terminal_open);
+
+    ui.press("id:terminal-hide");
+    assert!(!ui.ws(|ws| ws.terminal_open.get_untracked()));
+    // Hidden, the shell keeps running for next time.
+    assert_eq!(
+        ui.ws(|ws| ws.terminal_cwd.get_untracked()),
+        Some(root.clone())
+    );
+    assert!(!Store::load(&ui.store).terminal_open);
+}
+
+#[test]
+fn appearance_is_chosen_and_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut ui = open(&root);
+    for appearance in [Appearance::Dark, Appearance::Light, Appearance::System] {
+        ui.ws(move |ws| ws.set_appearance(appearance));
+        assert_eq!(ui.ws(|ws| ws.appearance.get_untracked()), appearance);
+        assert_eq!(Store::load(&ui.store).appearance, appearance);
+    }
+}
+
+#[test]
+fn pdf_files_open_as_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("doc.pdf"), crate::pdf::tests::tiny_pdf()).unwrap();
+    let mut ui = open(&root);
+    let pdf = root.join("doc.pdf");
+    ui.ws(move |ws| ws.open(Shown::File(pdf)));
+    // The PDF is parsed on another thread.
+    ui.app
+        .wait_for_within("text:Page 1 of 1", PATIENCE)
+        .unwrap();
+    ui.app.wait_for("id:pdf-pages").unwrap();
+}
+
+#[test]
+fn clicking_a_changed_file_shows_its_diff() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    write(&root, "new.txt", "fresh\n");
+    let mut ui = open(&root);
+    assert_eq!(ui.entries().len(), 2);
+    assert_eq!(ui.shown(), None);
+    for (path, additions, deletions) in [("a.txt", 1, 1), ("new.txt", 1, 0)] {
+        ui.press(&format!("id:change-u-{path}"));
+        let path_ = path.to_string();
+        ui.until("the diff loads", move |ws| {
+            ws.diff.with(|diff| diff.is_some())
+                && matches!(ws.shown.get(), Some(Shown::Change(s)) if s.path == path_)
+        });
+        assert_eq!(ui.ws(|ws| ws.diff_error.get_untracked()), None);
+        let files = ui.diff_files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, path);
+        assert_eq!((files[0].1, files[0].2), (additions, deletions));
+        // The bar names the file.
+        ui.app.wait_for(&format!("text:{path}")).unwrap();
+    }
+}
+
+#[test]
+fn folder_of_repos_lists_each_and_remembers_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["proj-1", "nested/proj-2"] {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        git::run(&path, &["init", "-q", "-b", "main"]).unwrap();
+    }
+    let mut ui = open(&root);
+    let names = ui.ws(|ws| {
+        ws.repos
+            .with_untracked(|r| r.iter().map(|r| r.name.clone()).collect::<Vec<_>>())
+    });
+    assert_eq!(names, ["nested/proj-2", "proj-1"]);
+    ui.app.wait_for("text:/nested\\/proj-2/").unwrap();
+    let store = Store::load(&ui.store);
+    assert_eq!(store.last_project.as_deref(), Some(root.as_path()));
+}
+
+#[test]
+fn stage_then_commit_from_the_sidebar() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    let mut ui = open(&root);
+    ui.press("id:change-u-a.txt >> label:Stage");
+    ui.until("the file is staged", |ws| {
+        ws.repos.with(|r| r[0].status.entries[0].staged.is_some())
+    });
+    assert_eq!(
+        ui.entries(),
+        [("a.txt".to_string(), Some(ChangeKind::Modified), None)]
+    );
+    // The button must not also select the row under it.
+    assert_eq!(ui.shown(), None);
+
+    // An empty message is refused before git is asked.
+    ui.press("text:Commit 1 File");
+    ui.until("the refusal shows", |ws| ws.error.with(Option::is_some));
+
+    ui.type_into("id:commit-message", "second");
+    ui.press("text:Commit 1 File");
+    ui.until("the commit is made", |ws| {
+        ws.repos.with(|r| r[0].status.entries.is_empty())
+    });
+    assert_eq!(ui.error(), None);
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
+    assert_eq!(git::commit::last_message(&root).unwrap(), "second");
+}
+
+#[test]
+fn file_browser_opens_any_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "docs/guide.md", "# Guide\n");
+    std::fs::write(root.join("blob.bin"), [0xff, 0x00]).unwrap();
+    let mut ui = open(&root);
+    ui.press("id:tab-files");
+    ui.press("id:tree-docs");
+    ui.press("id:tree-docs/guide.md");
+    let guide = root.join("docs/guide.md");
+    ui.until("the file opens", move |ws| {
+        ws.shown.get() == Some(Shown::File(guide.clone())) && ws.editing.with(Option::is_some)
+    });
+    assert_eq!(ui.ws(|ws| ws.editor_value()), "# Guide\n");
+    assert!(!ui.ws(|ws| ws.is_dirty()));
+
+    ui.press("id:tree-blob.bin");
+    ui.until("binary files are refused", |ws| {
+        ws.diff_error
+            .with(|e| e.as_ref().is_some_and(|e| e.contains("Binary")))
+    });
+}
+
+#[test]
+fn editing_a_changed_file_and_saving_it() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    let mut ui = open(&root);
+    ui.press("id:change-u-a.txt");
+    ui.press("text:Edit File");
+    let a = root.join("a.txt");
+    ui.until("the editor opens", move |ws| {
+        ws.shown.get() == Some(Shown::File(a.clone())) && ws.editing.with(Option::is_some)
+    });
+    assert_eq!(ui.ws(|ws| ws.editor_value()), "two\n");
+
+    // Typing (the editor reports its text) marks the file unsaved; nothing
+    // reaches disk before a save.
+    ui.ws(|ws| ws.editor_changed(&"zero\ntwo\n".into()));
+    assert!(ui.ws(|ws| ws.is_dirty()));
+    ui.app.wait_for("text:Unsaved").unwrap();
+    assert_eq!(read(&root, "a.txt"), "two\n");
+
+    // A change on disk must not clobber unsaved edits.
+    write(&root, "a.txt", "elsewhere\n");
+    ui.ws(|ws| ws.refresh());
+    ui.until("the file is marked stale", |ws| {
+        ws.editing.with(|e| e.as_ref().is_some_and(|e| e.stale))
+    });
+    assert_eq!(ui.ws(|ws| ws.editor_value()), "zero\ntwo\n");
+
+    ui.press("text:Save");
+    ui.until("the file is saved", |ws| !ws.is_dirty());
+    assert_eq!(read(&root, "a.txt"), "zero\ntwo\n");
+    assert!(!ui.ws(|ws| ws.editing.with_untracked(|e| e.as_ref().unwrap().stale)));
+
+    // Clean again, so the editor follows the file on disk.
+    write(&root, "a.txt", "three\n");
+    ui.ws(|ws| ws.refresh());
+    ui.until("the editor follows the disk", |ws| {
+        ws.editor_value() == "three\n"
+    });
+}
+
+#[test]
+fn commit_diff_folds_and_shows_whole_files() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    let text = |last: &str| {
+        let mut text: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        text.push_str(last);
+        text
+    };
+    write(&root, "a.txt", &text("old\n"));
+    write(&root, "b.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", &text("new\n"));
+    write(&root, "b.txt", "two\n");
+    commit_all(&root, "second");
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.press("id:commit-0");
+    ui.until("the commit's diff shows", |ws| {
+        ws.diff.with(|d| d.as_ref().is_some_and(|d| d.files == 2))
+    });
+    ui.app.wait_for("text:2 files changed").unwrap();
+    for (label, collapsed) in [
+        ("Collapse All Files (⌘[)", true),
+        ("Expand All Files (⌘])", false),
+    ] {
+        ui.press(&format!("label:{label}"));
+        let files = ui.diff_files();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|f| f.3 == collapsed), "{files:?}");
+    }
+    ui.press("label:Show Whole File (⌘⇧W)");
+    assert!(ui.ws(|ws| ws.whole_file.get_untracked()));
+    ui.until("the whole files load", |ws| ws.diff.with(Option::is_some));
+    assert_eq!(ui.ws(|ws| ws.diff_error.get_untracked()), None);
+    assert_eq!(ui.diff_files().len(), 2);
+}
+
+#[test]
+fn history_shows_commits_and_goes_back_in_time() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    for n in 1..=3 {
+        write(&root, "a.txt", &format!("{n}\n"));
+        commit_all(&root, &format!("commit {n}"));
+    }
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.until("the history loads", |ws| ws.history.with(|h| h.len() == 3));
+    assert_eq!(ui.history(), ["commit 3", "commit 2", "commit 1"]);
+    assert!(!ui.ws(|ws| ws.history_more.get_untracked()));
+
+    // Open the middle commit: its patch fills the diff pane.
+    ui.press("id:commit-1");
+    ui.until("the commit shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { subject, .. }) if subject == "commit 2")
+            && ws.diff.with(Option::is_some)
+    });
+    let files = ui.diff_files();
+    assert_eq!(files.len(), 1);
+    assert_eq!((files[0].1, files[0].2), (1, 1));
+
+    // Soft reset: the branch moves back, commit 3's change stays staged.
+    ui.press("text:Soft Reset");
+    ui.until("the branch moves back", |ws| {
+        ws.history.with(|h| h.len() == 2)
+    });
+    assert_eq!(ui.error(), None);
+    assert_eq!(ui.branch().as_deref(), Some("main"));
+    assert_eq!(ui.entries()[0].1, Some(ChangeKind::Modified));
+    assert_eq!(read(&root, "a.txt"), "3\n");
+
+    // A dirty tree makes git refuse the checkout; its message is shown.
+    ui.press("id:commit-1");
+    ui.press("text:Check Out");
+    ui.until("git refuses", |ws| ws.error.with(Option::is_some));
+    assert_eq!(ui.branch().as_deref(), Some("main"));
+
+    // Commit the staged change, then the checkout goes through.
+    git::commit::commit(&root, "commit 3 again", false).unwrap();
+    ui.ws(|ws| ws.error.set(None));
+    ui.press("text:Check Out");
+    ui.until("the checkout goes through", |ws| {
+        ws.repos.with(|r| r[0].status.branch.is_none())
+    });
+    assert_eq!(ui.error(), None);
+    assert_eq!(read(&root, "a.txt"), "1\n");
+}
+
+#[test]
+fn new_branch_from_a_commit() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    for n in 1..=2 {
+        write(&root, "a.txt", &format!("{n}\n"));
+        commit_all(&root, &format!("commit {n}"));
+    }
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.press("id:commit-1");
+    ui.press("text:New Branch…");
+    assert!(ui.ws(|ws| ws.branch_prompt.get_untracked().is_some()));
+    ui.type_into("id:branch-name", "from-first");
+    ui.press("text:Create Branch");
+    ui.until("the branch is made", |ws| {
+        ws.repos
+            .with(|r| r[0].status.branch.as_deref() == Some("from-first"))
+    });
+    assert_eq!(ui.error(), None);
+    assert!(ui.ws(|ws| ws.branch_prompt.get_untracked().is_none()));
+    assert_eq!(
+        ui.ws(|ws| ws.repos.with_untracked(|r| r[0].branches.len())),
+        2
+    );
+    ui.until("the history follows", |ws| {
+        ws.history.with(|h| h.len() == 1)
+    });
+    assert_eq!(read(&root, "a.txt"), "1\n");
+}
+
+#[test]
+fn searching_names_and_text_and_stepping_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "notes.md", "say hello\n");
+    write(&root, "src/greet.rs", "fn main() {}\n\npub fn hello() {}\n");
+    write(&root, "src/hello_page.rs", "");
+    let mut ui = open(&root);
+    // ⌘F outside the editor searches the project.
+    ui.key("mod+f");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Search);
+    ui.type_into("id:search-field", "hello");
+    ui.until("the results come", |ws| {
+        ws.search.results.with(|r| r.files.len() == 2)
+    });
+    let (names, files) = ui.ws(|ws| {
+        ws.search.results.with_untracked(|r| {
+            (
+                r.names.iter().map(|n| n.rel.clone()).collect::<Vec<_>>(),
+                r.files.iter().map(|f| f.rel.clone()).collect::<Vec<_>>(),
+            )
+        })
+    });
+    assert_eq!(names, ["src/hello_page.rs"]);
+    assert_eq!(files, ["notes.md", "src/greet.rs"]);
+
+    // ↓ shows each result in turn: the file name first, then the lines.
+    for expected in ["src/hello_page.rs", "notes.md", "src/greet.rs"] {
+        ui.key("down");
+        let path = root.join(expected);
+        ui.until("the result shows", move |ws| {
+            ws.shown.get() == Some(Shown::File(path.clone()))
+        });
+    }
+    // ↵ goes on into the editor, on the match.
+    ui.key("enter");
+    ui.until("the editor opens", |ws| ws.editing.with(Option::is_some));
+
+    // A query nothing parses says so; the results clear.
+    ui.ws(|ws| {
+        ws.search.options.update(|o| o.regex = true);
+        ws.search.query.set("(".into());
+        ws.schedule_search(false);
+    });
+    ui.until("the error shows", |ws| {
+        ws.search.error.with(Option::is_some)
+    });
+    assert!(ui.ws(|ws| ws.search.results.with_untracked(|r| r.files.is_empty())));
+}
+
+#[test]
+fn shortcuts_switch_tabs_and_step_through_files() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    write(&root, "b.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    write(&root, "b.txt", "two\n");
+    let mut ui = open(&root);
+    for (key, expected) in [
+        ("mod+alt+down", "a.txt"),
+        ("mod+alt+down", "b.txt"),
+        ("mod+alt+down", "a.txt"),
+        ("mod+alt+up", "b.txt"),
+    ] {
+        ui.key(key);
+        assert_eq!(ui.shown_path().as_deref(), Some(expected), "after {key}");
+    }
+    ui.key("mod+3");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::History);
+    ui.until("the history loads", |ws| ws.history.with(|h| h.len() == 1));
+    ui.key("mod+1");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Changes);
+    // ⌘A picks every row of the section; Escape lets them go.
+    ui.key("mod+a");
+    assert_eq!(ui.picked().len(), 2);
+    ui.key("escape");
+    assert!(ui.picked().len() <= 1);
+}
+
+#[test]
+fn many_changed_files_stay_clickable() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    for n in 0..500 {
+        write(&root, &format!("f{n:03}.txt"), "x\n");
+    }
+    let mut ui = open(&root);
+    assert_eq!(ui.entries().len(), 500);
+    ui.app.wait_for("id:change-u-f000.txt").unwrap();
+    // Only the rows in view are built.
+    assert!(!ui.app.shows("id:change-u-f499.txt"));
+    ui.press("id:change-u-f003.txt");
+    assert_eq!(ui.shown_path().as_deref(), Some("f003.txt"));
+}
+
+#[test]
+fn right_click_menus_act_on_their_row() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    write(&root, "b.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    write(&root, "b.txt", "two\n");
+    let mut ui = open(&root);
+    ui.app.wait_for("id:change-u-b.txt").unwrap();
+    ui.app.right_click("id:change-u-b.txt").unwrap();
+    ui.app.wait_for("text:Copy Path").unwrap();
+    ui.press("text:Stage");
+    ui.until("the row is staged", |ws| {
+        ws.repos.with(|r| {
+            r[0].status
+                .entries
+                .iter()
+                .any(|e| e.path == "b.txt" && e.staged.is_some())
+        })
+    });
+    // Only the row clicked on.
+    let staged: Vec<String> = ui
+        .entries()
+        .into_iter()
+        .filter(|(_, staged, _)| staged.is_some())
+        .map(|(path, _, _)| path)
+        .collect();
+    assert_eq!(staged, ["b.txt"]);
+}

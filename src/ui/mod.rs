@@ -22,6 +22,9 @@ pub mod state;
 pub mod terminal_view;
 pub mod workspace;
 
+#[cfg(test)]
+mod ui_tests;
+
 
 use std::path::Path;
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds a release binary and wraps it in dist/RevDelta.app.
+# Builds a release binary (AppKit, through NSH) and wraps it in
+# dist/RevDelta.app. NSH's AppKit host needs macOS 14 or later.
 #
 #   script/bundle-macos.sh            # build and bundle
 #   script/bundle-macos.sh --install  # also copy to /Applications
@@ -44,7 +45,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key>
     <string>${version}</string>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>14.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key>

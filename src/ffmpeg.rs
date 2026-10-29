@@ -1,11 +1,14 @@
-//! Video through the system's `ffmpeg`, when there is one: frames come out
-//! of a pipe as raw pixels and the sound as raw samples. Nothing here is
-//! bundled; without ffmpeg these files open in another app instead.
+//! Videos the system player cannot open (WebM, MKV, AVI, Ogg), turned into
+//! an MP4 by the system's `ffmpeg` when there is one: rewrapped as they are
+//! when their streams fit an MP4, otherwise encoded again. The MP4 is
+//! cached, so a video converts once. Nothing here is bundled; without
+//! ffmpeg these files open in another app instead.
 
-use std::io::Read;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::find_program;
 
@@ -21,18 +24,22 @@ pub struct Probe {
     pub fps: f64,
     pub duration: Option<f64>,
     pub has_audio: bool,
+    /// The first video stream's codec, e.g. `h264`, `vp9`.
+    pub video_codec: String,
+    /// The first sound stream's codec, e.g. `aac`, `opus`.
+    pub audio_codec: Option<String>,
 }
 
 impl Probe {
-    /// The size frames are decoded at: the video's own, at most 1280 wide,
-    /// in even numbers as encoders like.
-    pub fn frame_size(&self) -> (u32, u32) {
-        let scale = (1280. / f64::from(self.width)).min(1.);
-        let even = |n: f64| ((n / 2.).round() as u32 * 2).max(2);
-        (
-            even(f64::from(self.width) * scale),
-            even(f64::from(self.height) * scale),
-        )
+    /// The streams can move into an MP4 as they are, and the system's
+    /// player plays them there.
+    pub fn fits_mp4(&self) -> bool {
+        let video = matches!(self.video_codec.as_str(), "h264" | "hevc" | "mpeg4");
+        let audio = self
+            .audio_codec
+            .as_deref()
+            .is_none_or(|codec| matches!(codec, "aac" | "mp3" | "alac"));
+        video && audio
     }
 }
 
@@ -40,7 +47,7 @@ pub fn probe(file: &Path) -> Result<Probe, String> {
     let ffprobe = find_program("ffprobe").ok_or("ffprobe was not found next to ffmpeg.")?;
     let out = Command::new(ffprobe)
         .args(["-v", "error", "-show_entries"])
-        .arg("stream=codec_type,width,height,avg_frame_rate:format=duration")
+        .arg("stream=codec_type,codec_name,width,height,avg_frame_rate:format=duration")
         .args(["-of", "default=noprint_wrappers=1"])
         .arg(file)
         .stdin(Stdio::null())
@@ -59,16 +66,26 @@ fn parse_probe(text: &str) -> Result<Probe, String> {
         fps: 30.,
         duration: None,
         has_audio: false,
+        video_codec: String::new(),
+        audio_codec: None,
     };
+    // `codec_name` comes before `codec_type` in ffprobe's output.
+    let mut codec = String::new();
     let mut in_video = false;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         match key {
+            "codec_name" => codec = value.to_string(),
             "codec_type" => {
                 in_video = value == "video" && probe.width == 0;
-                probe.has_audio |= value == "audio";
+                if in_video {
+                    probe.video_codec = std::mem::take(&mut codec);
+                } else if value == "audio" && !probe.has_audio {
+                    probe.has_audio = true;
+                    probe.audio_codec = Some(std::mem::take(&mut codec)).filter(|c| !c.is_empty());
+                }
             }
             "width" if in_video => probe.width = value.parse().unwrap_or(0),
             "height" if in_video => probe.height = value.parse().unwrap_or(0),
@@ -91,164 +108,111 @@ fn parse_probe(text: &str) -> Result<Probe, String> {
     Ok(probe)
 }
 
-/// Samples per second and channels of the decoded sound.
-pub const SAMPLE_RATE: u32 = 48_000;
-pub const CHANNELS: u16 = 2;
-
-/// Decoding from one point in the file. Dropping it stops ffmpeg.
-pub struct Session {
-    children: Vec<Child>,
-    /// Frames in order, `frame_size` BGRA pixels each.
-    pub frames: mpsc::Receiver<Vec<u8>>,
-    /// Interleaved stereo samples, when the file has sound.
-    pub samples: Option<mpsc::Receiver<Vec<f32>>>,
+/// Where the MP4 of `file` is kept: named after the file and when it last
+/// changed, so an edited video converts again.
+pub fn cached_mp4(file: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash as _, Hasher as _};
+    let meta = std::fs::metadata(file).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    file.hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    meta.modified().ok()?.hash(&mut hasher);
+    let dir = dirs::cache_dir()?.join("RevDelta").join("video");
+    Some(dir.join(format!("{:016x}.mp4", hasher.finish())))
 }
 
-impl Session {
-    pub fn start(file: &Path, at: f64, probe: &Probe) -> Result<Self, String> {
-        let ffmpeg = ffmpeg().ok_or("ffmpeg is not installed.")?;
-        let (width, height) = probe.frame_size();
-        let spawn = |output: &[&str]| -> Result<Child, String> {
-            Command::new(&ffmpeg)
-                .args(["-nostdin", "-v", "error", "-ss", &format!("{at:.3}"), "-i"])
-                .arg(file)
-                .args(output)
-                .arg("-")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|err| format!("could not run ffmpeg: {err}"))
-        };
-        let scale = format!("scale={width}:{height}:flags=bilinear");
-        let mut video = spawn(&["-an", "-vf", &scale, "-pix_fmt", "bgra", "-f", "rawvideo"])?;
-        let mut children = Vec::new();
+/// How a conversion goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    /// The streams are being copied into an MP4.
+    Rewrapping,
+    /// Encoding again: how far along, from 0 to 1 (`None` when the length
+    /// is unknown).
+    Encoding(Option<f32>),
+}
 
-        // A few frames ahead at most: ffmpeg waits on the pipe meanwhile.
-        let (send_frame, frames) = mpsc::sync_channel(4);
-        let frame_len = (width * height * 4) as usize;
-        let mut stdout = video.stdout.take().expect("piped");
-        std::thread::spawn(move || {
-            loop {
-                let mut frame = vec![0; frame_len];
-                if stdout.read_exact(&mut frame).is_err() || send_frame.send(frame).is_err() {
-                    break;
-                }
+/// Writes `file` as the MP4 `out`: rewrapped when its streams fit, else
+/// encoded again, telling `progress` how it goes. `cancel` stops ffmpeg.
+pub fn to_mp4(
+    file: &Path,
+    out: &Path,
+    cancel: &Arc<AtomicBool>,
+    progress: impl Fn(Step),
+) -> Result<(), String> {
+    let ffmpeg = ffmpeg().ok_or("ffmpeg is not installed.")?;
+    let probe = probe(file)?;
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    // Written aside and moved in place, so a stopped run leaves no half file.
+    let partial = out.with_extension("partial.mp4");
+    let run = |args: &[&str], step: &dyn Fn(Option<f32>)| -> Result<(), String> {
+        let mut child = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(file)
+            .args(args)
+            .args(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"])
+            .arg(&partial)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("could not run ffmpeg: {err}"))?;
+        let stdout = child.stdout.take().expect("piped");
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if cancel.load(Ordering::Relaxed) {
+                child.kill().ok();
+                child.wait().ok();
+                std::fs::remove_file(&partial).ok();
+                return Err("Stopped.".into());
             }
-        });
-        children.push(video);
-
-        let samples = if probe.has_audio {
-            let mut audio = spawn(&[
-                "-vn",
-                "-ac",
-                &CHANNELS.to_string(),
-                "-ar",
-                &SAMPLE_RATE.to_string(),
-                "-f",
-                "f32le",
-            ])?;
-            let (send, samples) = mpsc::sync_channel(32);
-            let mut stdout = audio.stdout.take().expect("piped");
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 8192];
-                // Reads can end inside a sample; the rest waits for the next.
-                let mut pending = Vec::new();
-                loop {
-                    let n = match stdout.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    pending.extend_from_slice(&buf[..n]);
-                    let whole = pending.len() - pending.len() % 4;
-                    let chunk: Vec<f32> = pending[..whole]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|bytes| f32::from_le_bytes(*bytes))
-                        .collect();
-                    pending.drain(..whole);
-                    if send.send(chunk).is_err() {
-                        break;
-                    }
-                }
-            });
-            children.push(audio);
-            Some(samples)
+            if let Some(micros) = line.strip_prefix("out_time_us=")
+                && let (Ok(micros), Some(duration)) = (micros.parse::<f64>(), probe.duration)
+            {
+                step(Some((micros / 1e6 / duration).clamp(0., 1.) as f32));
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|err| format!("ffmpeg stopped: {err}"))?;
+        if output.status.success() {
+            Ok(())
         } else {
-            None
+            std::fs::remove_file(&partial).ok();
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        }
+    };
+    let rewrapped = probe.fits_mp4() && {
+        progress(Step::Rewrapping);
+        run(&["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"], &|_| {}).is_ok()
+    };
+    if !rewrapped {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped.".into());
+        }
+        progress(Step::Encoding(probe.duration.map(|_| 0.)));
+        // The Mac's own encoder is fast; others get the usual software one.
+        let encoders: &[&[&str]] = if cfg!(target_os = "macos") {
+            &[
+                &["-c:v", "h264_videotoolbox", "-b:v", "8M"],
+                &["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"],
+            ]
+        } else {
+            &[&["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]]
         };
-        Ok(Self {
-            children,
-            frames,
-            samples,
-        })
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        for child in &mut self.children {
-            child.kill().ok();
-            child.wait().ok();
-        }
-    }
-}
-
-/// The session's sound as a rodio source. A short gap in decoding plays as
-/// silence instead of stopping the sound.
-pub struct Sound {
-    samples: mpsc::Receiver<Vec<f32>>,
-    chunk: std::vec::IntoIter<f32>,
-    done: bool,
-}
-
-impl Sound {
-    pub fn new(samples: mpsc::Receiver<Vec<f32>>) -> Self {
-        Self {
-            samples,
-            chunk: Vec::new().into_iter(),
-            done: false,
-        }
-    }
-}
-
-impl Iterator for Sound {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        loop {
-            if let Some(sample) = self.chunk.next() {
-                return Some(sample);
-            }
-            if self.done {
-                return None;
-            }
-            match self.samples.try_recv() {
-                Ok(chunk) => self.chunk = chunk.into_iter(),
-                Err(mpsc::TryRecvError::Empty) => return Some(0.),
-                Err(mpsc::TryRecvError::Disconnected) => self.done = true,
+        let mut result = Err("ffmpeg has no H.264 encoder.".to_string());
+        for encoder in encoders {
+            let mut args = vec!["-map", "0:v:0", "-map", "0:a:0?", "-pix_fmt", "yuv420p"];
+            args.extend_from_slice(encoder);
+            args.extend_from_slice(&["-c:a", "aac", "-b:a", "192k"]);
+            result = run(&args, &|done| progress(Step::Encoding(done)));
+            if result.is_ok() || cancel.load(Ordering::Relaxed) {
+                break;
             }
         }
+        result?;
     }
-}
-
-impl rodio::Source for Sound {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> rodio::ChannelCount {
-        rodio::ChannelCount::new(CHANNELS).expect("not zero")
-    }
-
-    fn sample_rate(&self) -> rodio::SampleRate {
-        rodio::SampleRate::new(SAMPLE_RATE).expect("not zero")
-    }
-
-    fn total_duration(&self) -> Option<std::time::Duration> {
-        None
-    }
+    std::fs::rename(&partial, out).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -257,14 +221,25 @@ mod tests {
 
     #[test]
     fn reads_ffprobe_output() {
-        let text = "codec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30000/1001\n\
-                    codec_type=audio\nwidth=N/A\nheight=N/A\navg_frame_rate=0/0\nduration=12.5\n";
+        let text = "codec_name=vp9\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30000/1001\n\
+                    codec_name=opus\ncodec_type=audio\nwidth=N/A\nheight=N/A\navg_frame_rate=0/0\nduration=12.5\n";
         let probe = parse_probe(text).unwrap();
         assert_eq!((probe.width, probe.height), (1920, 1080));
         assert!((probe.fps - 29.97).abs() < 0.01);
         assert_eq!(probe.duration, Some(12.5));
         assert!(probe.has_audio);
-        assert_eq!(probe.frame_size(), (1280, 720));
+        assert_eq!(probe.video_codec, "vp9");
+        assert_eq!(probe.audio_codec.as_deref(), Some("opus"));
+        assert!(!probe.fits_mp4());
         assert!(parse_probe("codec_type=audio\n").is_err());
+    }
+
+    #[test]
+    fn h264_with_aac_is_rewrapped() {
+        let text = "codec_name=h264\ncodec_type=video\nwidth=640\nheight=360\n\
+                    codec_name=aac\ncodec_type=audio\n";
+        assert!(parse_probe(text).unwrap().fits_mp4());
+        let silent = "codec_name=hevc\ncodec_type=video\nwidth=640\nheight=360\n";
+        assert!(parse_probe(silent).unwrap().fits_mp4());
     }
 }

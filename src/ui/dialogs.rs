@@ -1,0 +1,650 @@
+//! Dialogs for the active repository's remotes: adding, changing and
+//! renaming one, and creating a GitHub repository to push to. Also the
+//! title bar's menu of remotes, which opens them.
+
+use std::path::PathBuf;
+
+use nsh_core::prelude::*;
+
+use super::icons::Icon;
+use super::kit::{
+    Entry, Size, Toggled as _, Tone, btn, c, checkbox_row, dropdown, field, icon, item, line,
+    modal, sub,
+};
+use super::state::{Dialog, RemoteFormKind, Ws};
+use super::workspace::{menu_button, open_externally};
+use crate::app::display_name;
+use crate::git;
+use crate::github::{self, Cli, License, NewRepo};
+
+const DIALOG_WIDTH: f32 = 520.0;
+
+/// The dialog shown over the window, if any.
+pub fn overlay(ws: Ws) -> AnyElement {
+    dynamic(move || {
+        let dialog = ws.dialog.get()?;
+        let repo = untracked(|| ws.active())?;
+        let close = move || ws.dialog.set(None);
+        Some(match dialog {
+            Dialog::Remote(kind) => {
+                let title = match &kind {
+                    RemoteFormKind::Add => format!("Add a Remote to {}", repo.name),
+                    RemoteFormKind::ChangeUrl { name } => format!("Change the URL of “{name}”"),
+                    RemoteFormKind::Rename { name } => format!("Rename “{name}”"),
+                };
+                let current_url = match &kind {
+                    RemoteFormKind::ChangeUrl { name } => repo
+                        .remotes
+                        .iter()
+                        .find(|remote| remote.name == *name)
+                        .map(|remote| remote.url.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let taken = ws.active_remote_names();
+                modal(
+                    title,
+                    DIALOG_WIDTH,
+                    close,
+                    remote_form(ws, repo.path.clone(), kind, current_url, taken),
+                )
+                .into_element()
+            }
+            Dialog::Github => {
+                let taken = ws.active_remote_names();
+                modal(
+                    format!("Create a GitHub Repository for {}", repo.name),
+                    DIALOG_WIDTH,
+                    close,
+                    github_form(ws, repo.path.clone(), taken),
+                )
+                .into_element()
+            }
+        })
+    })
+}
+
+/// A label above a field, with an optional hint below it.
+fn labeled(label: &'static str, input_: impl IntoElement, hint: Option<SharedString>) -> View {
+    view()
+        .gap_1()
+        .child(
+            text(label)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c("foreground")),
+        )
+        .child(input_)
+        .child(hint.map(|hint| text(hint).text_xs().text_color(c("muted-foreground"))))
+}
+
+fn error_line(error: Signal<Option<SharedString>>) -> AnyElement {
+    dynamic(move || {
+        error.get().map(|error| {
+            text(error)
+                .text_sm()
+                .selectable(true)
+                .text_color(c("danger"))
+        })
+    })
+}
+
+/// The Cancel and confirm buttons at the bottom of a dialog.
+fn buttons(
+    close: impl Fn() + 'static,
+    action: &'static str,
+    busy: Signal<bool>,
+    disabled: impl Fn() -> bool + 'static,
+    submit: impl Fn() + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .justify_end()
+        .gap_2()
+        .pt_2()
+        .child(btn(
+            Tone::Ghost,
+            Size::Medium,
+            None,
+            Some("Cancel".into()),
+            close,
+        ))
+        .child(
+            btn(Tone::Primary, Size::Medium, None, None, submit)
+                .disabled(move || busy.get() || disabled())
+                .px(px(14.0))
+                .w(auto())
+                .label(action)
+                .child(
+                    text(move || if busy.get() { "Working…" } else { action })
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c("primary-foreground")),
+                ),
+        )
+}
+
+/// Adds a remote, or changes one's URL or name.
+fn remote_form(
+    ws: Ws,
+    repo: PathBuf,
+    kind: RemoteFormKind,
+    current_url: String,
+    taken: Vec<String>,
+) -> View {
+    let initial_name = match &kind {
+        // The usual name, unless the repository already has it.
+        RemoteFormKind::Add if !taken.iter().any(|name| name == "origin") => "origin".into(),
+        RemoteFormKind::Add => String::new(),
+        RemoteFormKind::ChangeUrl { name } | RemoteFormKind::Rename { name } => name.clone(),
+    };
+    let name = signal(initial_name);
+    let url = signal(current_url);
+    let error = signal(None::<SharedString>);
+    let busy = signal(false);
+    let (show_name, show_url, action) = match kind {
+        RemoteFormKind::Add => (true, true, "Add Remote"),
+        RemoteFormKind::ChangeUrl { .. } => (false, true, "Change URL"),
+        RemoteFormKind::Rename { .. } => (true, false, "Rename"),
+    };
+    let submit = std::rc::Rc::new(move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let name = name.get_untracked().trim().to_string();
+        let url = url.get_untracked().trim().to_string();
+        let needs_url = !matches!(kind, RemoteFormKind::Rename { .. });
+        if name.is_empty() || (needs_url && url.is_empty()) {
+            error.set(Some("Fill in every field.".into()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let (repo, kind) = (repo.clone(), kind.clone());
+        ws.task(async move {
+            let result = blocking(move || match kind {
+                RemoteFormKind::Add => git::remote::add(&repo, &name, &url),
+                RemoteFormKind::ChangeUrl { name: old } => git::remote::set_url(&repo, &old, &url),
+                RemoteFormKind::Rename { name: old } => git::remote::rename(&repo, &old, &name),
+            })
+            .await
+            .expect("git ran");
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    ws.dialog.set(None);
+                    ws.refresh();
+                }
+                Err(err) => error.set(Some(err.message.into())),
+            }
+        });
+    });
+    let first = element_ref();
+    set_timeout(std::time::Duration::from_millis(50), move || first.focus());
+    let (on_name, on_url, on_button) = (submit.clone(), submit.clone(), submit);
+    view()
+        .gap_3()
+        .child(show_name.then(|| {
+            labeled(
+                "Name",
+                field(name, "origin")
+                    .element_ref(&first)
+                    .test_id("remote-name")
+                    .label("Name")
+                    .on_submit(move |_: &str| on_name()),
+                None,
+            )
+        }))
+        .child(show_url.then(|| {
+            let url_field = field(url, "https://github.com/owner/repository.git")
+                .test_id("remote-url")
+                .label("URL")
+                .on_submit(move |_: &str| on_url());
+            let url_field = if show_name {
+                url_field
+            } else {
+                url_field.element_ref(&first)
+            };
+            labeled(
+                "URL",
+                url_field,
+                Some("HTTPS or SSH, e.g. git@github.com:owner/repository.git".into()),
+            )
+        }))
+        .child(error_line(error))
+        .child(buttons(
+            move || ws.dialog.set(None),
+            action,
+            busy,
+            || false,
+            move || on_button(),
+        ))
+}
+
+const NONE: &str = "None";
+
+/// What the GitHub CLI made of the attempt to sign in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Account {
+    Checking,
+    Missing,
+    SignedOut,
+    Ready,
+}
+
+/// A button showing the choice made, opening the list to choose from.
+fn chooser(
+    choices: Signal<Vec<String>>,
+    chosen: Signal<String>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    test_id: &'static str,
+) -> AnyElement {
+    let trigger = view()
+        .flex_row()
+        .items_center()
+        .h(px(30.0))
+        .px_2p5()
+        .gap_2()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(c("input"))
+        .bg(c("background"))
+        .opacity(move || if disabled() { 0.5_f32 } else { 1.0 })
+        .cursor(Cursor::Pointer)
+        .test_id(test_id)
+        .child(
+            line(move || SharedString::from(chosen.get()))
+                .flex_1()
+                .text_size(px(13.0))
+                .text_color(c("foreground")),
+        )
+        .child(icon(Icon::ChevronsUpDown, 13.0, c("muted-foreground")));
+    dropdown(trigger, move || {
+        if disabled() {
+            return Vec::new();
+        }
+        let current = chosen.get_untracked();
+        choices
+            .get_untracked()
+            .into_iter()
+            .map(|choice| {
+                let picked = choice.clone();
+                item(choice.clone(), move || chosen.set(picked.clone())).checked(choice == current)
+            })
+            .collect()
+    })
+    .into_element()
+}
+
+/// GitHub's "Create a new repository" form, for the active repository.
+fn github_form(ws: Ws, repo: PathBuf, taken: Vec<String>) -> View {
+    let account = signal(Account::Checking);
+    let owners = signal(Vec::<String>::new());
+    let owner = signal(String::new());
+    let name = signal(github::repo_name(&display_name(&repo)));
+    let description = signal(String::new());
+    let private = signal(true);
+    let readme = signal(false);
+    let templates = signal(vec![NONE.to_string()]);
+    let gitignore = signal(NONE.to_string());
+    let license_names = signal(vec![NONE.to_string()]);
+    let license = signal(NONE.to_string());
+    let licenses = stored(Vec::<License>::new());
+    let remote = signal(
+        if taken.iter().any(|name| name == "origin") {
+            "github"
+        } else {
+            "origin"
+        }
+        .to_string(),
+    );
+    let push = signal(true);
+    let has = |file: &str| repo.join(file).exists();
+    let has_readme = has("README.md") || has("README");
+    let has_gitignore = has(".gitignore");
+    let has_license = has("LICENSE") || has("LICENSE.md") || has("LICENSE.txt");
+    let error = signal(None::<SharedString>);
+    let busy = signal(false);
+
+    // Asks `gh` who is signed in, then for the lists the form offers.
+    let load = move || {
+        account.set(Account::Checking);
+        ws.task(async move {
+            let loaded = blocking(move || match github::probe() {
+                Cli::Ready { login } => Ok((
+                    github::owners(&login),
+                    github::gitignore_templates(),
+                    github::licenses(),
+                )),
+                other => Err(other),
+            })
+            .await
+            .expect("gh ran");
+            match loaded {
+                Ok((found_owners, found_templates, found_licenses)) => batch(|| {
+                    account.set(Account::Ready);
+                    owner.set(found_owners.first().cloned().unwrap_or_default());
+                    owners.set(found_owners);
+                    templates.set(
+                        std::iter::once(NONE.to_string())
+                            .chain(found_templates)
+                            .collect(),
+                    );
+                    license_names.set(
+                        std::iter::once(NONE.to_string())
+                            .chain(found_licenses.iter().map(|license| license.name.clone()))
+                            .collect(),
+                    );
+                    licenses.with(|slot| *slot = found_licenses);
+                }),
+                Err(Cli::Missing) => account.set(Account::Missing),
+                Err(_) => account.set(Account::SignedOut),
+            }
+        });
+    };
+    load();
+    let ready = move || account.get() == Account::Ready;
+    let chosen =
+        |value: Signal<String>| Some(value.get_untracked()).filter(|v| v != NONE && !v.is_empty());
+    let submit = move || {
+        if busy.get_untracked() || !untracked(ready) {
+            return;
+        }
+        let Some(owner) = chosen(owner) else {
+            error.set(Some("Choose an owner.".into()));
+            return;
+        };
+        let name = name.get_untracked().trim().to_string();
+        let remote = remote.get_untracked().trim().to_string();
+        if name.is_empty() || remote.is_empty() {
+            error.set(Some(
+                "A repository name and a remote name are needed.".into(),
+            ));
+            return;
+        }
+        let license = chosen(license).and_then(|picked| {
+            licenses.with(|licenses| {
+                licenses
+                    .iter()
+                    .find(|license| license.name == picked)
+                    .map(|license| license.key.clone())
+            })
+        });
+        let new = NewRepo {
+            owner,
+            name,
+            description: description.get_untracked().trim().to_string(),
+            private: private.get_untracked(),
+            readme: readme.get_untracked() && !has_readme,
+            gitignore: chosen(gitignore).filter(|_| !has_gitignore),
+            license: license.filter(|_| !has_license),
+            remote,
+            push: push.get_untracked(),
+        };
+        busy.set(true);
+        error.set(None);
+        let repo = repo.clone();
+        ws.task(async move {
+            let result = blocking(move || github::create(&repo, &new))
+                .await
+                .expect("gh ran");
+            busy.set(false);
+            match result {
+                Ok(_) => {
+                    ws.dialog.set(None);
+                    ws.refresh();
+                }
+                Err(err) => {
+                    error.set(Some(err.message.into()));
+                    // Starter files may have been committed before gh failed.
+                    ws.refresh();
+                }
+            }
+        });
+    };
+    let problem = dynamic(move || {
+        let (message, link): (&str, Option<&'static str>) = match account.get() {
+            Account::Ready => return None,
+            Account::Checking => ("Checking your GitHub account…", None),
+            Account::Missing => (
+                "Creating repositories needs the GitHub CLI. Install it, then sign in by running \
+                 `gh auth login` in a terminal.",
+                Some("https://cli.github.com"),
+            ),
+            Account::SignedOut => (
+                "The GitHub CLI is not signed in. Run `gh auth login` in a terminal, then try \
+                 again.",
+                None,
+            ),
+        };
+        let signed_out = account.get() == Account::SignedOut;
+        Some(
+            view()
+                .gap_2()
+                .p_3()
+                .rounded(px(7.0))
+                .bg(c("muted"))
+                .child(text(message).text_sm().text_color(c("foreground")))
+                .child(link.map(|link| {
+                    view().flex_row().child(btn(
+                        Tone::Secondary,
+                        Size::Small,
+                        None,
+                        Some("Get the GitHub CLI".into()),
+                        move || {
+                            open_url(link);
+                        },
+                    ))
+                }))
+                .child(signed_out.then(|| {
+                    view().flex_row().child(btn(
+                        Tone::Secondary,
+                        Size::Small,
+                        None,
+                        Some("Check Again".into()),
+                        load,
+                    ))
+                })),
+        )
+    });
+    let exists = |has: bool| has.then(|| SharedString::from("The repository already has one."));
+    let visibility = |label: &'static str, value: bool| {
+        btn(
+            Tone::Ghost,
+            Size::Small,
+            None,
+            Some(label.into()),
+            move || private.set(value),
+        )
+        .toggled(move || private.get() == value)
+        .flex_1()
+    };
+    view()
+        .gap_3()
+        .child(problem)
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .items_start()
+                .child(view().w(px(180.0)).child(labeled(
+                    "Owner",
+                    chooser(owners, owner, move || !ready(), "github-owner"),
+                    None,
+                )))
+                .child(text("/").pt(px(28.0)).text_color(c("muted-foreground")))
+                .child(view().flex_1().child(labeled(
+                    "Repository name",
+                    field(name, "repository").label("Repository name"),
+                    None,
+                ))),
+        )
+        .child(labeled(
+            "Description",
+            field(description, "Optional").label("Description"),
+            None,
+        ))
+        .child(labeled(
+            "Visibility",
+            view()
+                .flex_row()
+                .gap_1()
+                .p(px(2.0))
+                .rounded(px(7.0))
+                .bg(c("segmented"))
+                .child(visibility("Public", false))
+                .child(visibility("Private", true)),
+            None,
+        ))
+        .child(dynamic(move || {
+            text(if private.get() {
+                "You choose who can see and commit to this repository."
+            } else {
+                "Anyone on the internet can see this repository."
+            })
+            .text_xs()
+            .mt(px(-8.0))
+            .text_color(c("muted-foreground"))
+        }))
+        .child(checkbox_row(
+            "Add a README file",
+            move || readme.get() && !has_readme,
+            move || has_readme,
+            move |on| readme.set(on),
+        ))
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .items_start()
+                .child(view().flex_1().child(labeled(
+                    "Add .gitignore",
+                    chooser(
+                        templates,
+                        gitignore,
+                        move || !ready() || has_gitignore,
+                        "github-gitignore",
+                    ),
+                    exists(has_gitignore),
+                )))
+                .child(view().flex_1().child(labeled(
+                    "Choose a license",
+                    chooser(
+                        license_names,
+                        license,
+                        move || !ready() || has_license,
+                        "github-license",
+                    ),
+                    exists(has_license),
+                ))),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_3()
+                .items_end()
+                .child(view().w(px(180.0)).child(labeled(
+                    "Remote name",
+                    field(remote, "origin").label("Remote name"),
+                    None,
+                )))
+                .child(view().pb_1p5().child(checkbox_row(
+                    "Push the current branch",
+                    move || push.get(),
+                    || false,
+                    move |on| push.set(on),
+                ))),
+        )
+        .child(
+            text("A README, .gitignore or license is committed here before pushing.")
+                .text_xs()
+                .text_color(c("muted-foreground")),
+        )
+        .child(error_line(error))
+        .child(buttons(
+            move || ws.dialog.set(None),
+            "Create Repository",
+            busy,
+            move || !ready(),
+            submit,
+        ))
+}
+
+/// The menu of the active repository's remotes, left of Fetch. Without
+/// one it offers to publish the repository.
+pub fn remote_menu(ws: Ws) -> Option<AnyElement> {
+    let repo = ws.active()?;
+    let remotes = repo.remotes.clone();
+    let (label, which): (String, Icon) = match repo.push_remote() {
+        Some(remote) => (remote.name.clone(), Icon::Globe),
+        None => ("Publish".into(), Icon::CloudUpload),
+    };
+    let hint = if remotes.is_empty() {
+        "Add a remote or create a GitHub repository"
+    } else {
+        "Remotes"
+    };
+    Some(menu_button(which, label, hint, move || {
+        let mut entries = Vec::new();
+        if !remotes.is_empty() {
+            entries.push(Entry::Label("Remotes".into()));
+        }
+        for remote in &remotes {
+            let name = remote.name.clone();
+            let mut items = vec![Entry::Label(remote.url.clone().into())];
+            if let Some(web) = remote.web_url() {
+                items.push(
+                    item("Open in Browser", move || {
+                        open_url(web.clone());
+                    })
+                    .icon(Icon::ExternalLink),
+                );
+            }
+            let copied = remote.url.clone();
+            items.push(item("Copy URL", move || set_clipboard(copied.clone())).icon(Icon::Copy));
+            items.push(Entry::Separator);
+            let changed = name.clone();
+            items.push(
+                item("Change URL…", move || {
+                    ws.dialog
+                        .set(Some(Dialog::Remote(RemoteFormKind::ChangeUrl {
+                            name: changed.clone(),
+                        })))
+                })
+                .icon(Icon::Pencil),
+            );
+            let renamed = name.clone();
+            items.push(item("Rename…", move || {
+                ws.dialog.set(Some(Dialog::Remote(RemoteFormKind::Rename {
+                    name: renamed.clone(),
+                })))
+            }));
+            let removed = name.clone();
+            items
+                .push(item("Remove…", move || ws.remove_remote(removed.clone())).icon(Icon::Trash));
+            entries.push(sub(remote.name.clone(), items).icon(Icon::Globe));
+        }
+        if !remotes.is_empty() {
+            entries.push(Entry::Separator);
+        }
+        entries.push(
+            item("Add Remote…", move || {
+                ws.dialog.set(Some(Dialog::Remote(RemoteFormKind::Add)))
+            })
+            .icon(Icon::Plus),
+        );
+        entries.push(
+            item("Create GitHub Repository…", move || {
+                ws.dialog.set(Some(Dialog::Github))
+            })
+            .icon(Icon::Github),
+        );
+        entries
+    }))
+}
+
+/// Opens a web page in the browser.
+fn open_url(url: impl Into<String>) {
+    let url = url.into();
+    open_externally(std::path::Path::new(&url));
+}

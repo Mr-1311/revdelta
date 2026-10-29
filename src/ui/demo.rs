@@ -6,189 +6,107 @@
 
 use std::time::Duration;
 
-use gpui_kit::InputEvent as _;
-use gpui_kit::*;
+use nsh_core::prelude::*;
 
-use super::remote_dialogs::RemoteFormKind;
-use super::workspace::{BranchPromptKind, SidebarTab, Workspace};
+use super::state::{BranchPromptKind, Dialog, RemoteFormKind, Tab, Ws};
 use crate::app::Shown;
+use crate::store::Appearance;
 
 const STEP_DELAY: Duration = Duration::from_millis(600);
 
-pub(super) fn run(window: &mut Window, cx: &mut Context<Workspace>) {
+pub fn run(ws: Ws) {
     let Ok(script) = std::env::var("REVDELTA_DEMO") else {
         return;
     };
-    cx.spawn_in(window, async move |this, cx| {
+    ws.task(async move {
         for step in script.split(';') {
-            cx.background_executor().timer(STEP_DELAY).await;
-            let step = step.trim().to_string();
-            this.update_in(cx, |this, window, cx| this.demo_step(&step, window, cx))
-                .ok();
+            timer(STEP_DELAY).await;
+            step_once(ws, step.trim());
         }
-    })
-    .detach();
+    });
 }
 
-fn mouse(
-    window: &mut Window,
-    position: Point<Pixels>,
-    button: MouseButton,
-    hover: bool,
-    cx: &mut App,
-) {
-    window.dispatch_event(
-        MouseMoveEvent {
-            position,
-            pressed_button: None,
-            modifiers: Modifiers::none(),
+fn step_once(ws: Ws, step: &str) {
+    let (name, argument) = step.split_once(' ').unwrap_or((step, ""));
+    let project = ws.project.get_untracked();
+    match name {
+        "changes" => ws.set_tab(Tab::Changes),
+        "files" => ws.set_tab(Tab::Files),
+        "history" => ws.set_tab(Tab::History),
+        "change" => {
+            let index = argument.parse().unwrap_or(0);
+            if let Some(selection) = ws.change_selections().into_iter().nth(index) {
+                ws.open(Shown::Change(selection));
+            }
         }
-        .to_platform_input(),
-        cx,
-    );
-    if hover {
-        return;
-    }
-    window.dispatch_event(
-        MouseDownEvent {
-            button,
-            position,
-            modifiers: Modifiers::none(),
-            click_count: 1,
-            first_mouse: false,
-        }
-        .to_platform_input(),
-        cx,
-    );
-    window.dispatch_event(
-        MouseUpEvent {
-            button,
-            position,
-            modifiers: Modifiers::none(),
-            click_count: 1,
-        }
-        .to_platform_input(),
-        cx,
-    );
-}
-
-impl Workspace {
-    fn demo_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, argument) = step.split_once(' ').unwrap_or((step, ""));
-        match name {
-            "changes" => self.set_tab(SidebarTab::Changes, cx),
-            "files" => self.set_tab(SidebarTab::Files, cx),
-            "history" => self.set_tab(SidebarTab::History, cx),
-            "change" => {
-                let index = argument.parse().unwrap_or(0);
-                if let Some(selection) = self.change_selections().into_iter().nth(index) {
-                    self.open(Shown::Change(selection), window, cx);
-                }
-            }
-            // Adds change N to the picked rows, as ⌘-click does.
-            "pick" => {
-                let index = argument.parse().unwrap_or(0);
-                if let Some(selection) = self.change_selections().into_iter().nth(index)
-                    && !self.picked.contains(&selection)
-                {
-                    self.picked.push(selection);
-                    cx.notify();
-                }
-            }
-            // Adds a project-relative path to the picked tree rows.
-            "pick-file" => {
-                if let Some(project) = &self.project {
-                    self.tree_picked.push(project.join(argument));
-                    cx.notify();
-                }
-            }
-            "add-remote" => self.open_remote_form(RemoteFormKind::Add, window, cx),
-            "github" => self.open_github_form(window, cx),
-            "terminal" => self.toggle_terminal(window, cx),
-            // Runs a command in the open terminal.
-            "term" => {
-                if let Some(terminal) = &self.terminal {
-                    terminal.read(cx).run_command(argument);
-                }
-            }
-            // Plays or pauses the open sound or video.
-            "play" => {
-                if let Some(super::media_panel::MediaPanel::Player(player)) = &self.media {
-                    player.update(cx, |player, cx| player.toggle_play(window, cx));
-                }
-            }
-            "file" => {
-                if let Some(project) = &self.project {
-                    self.open(Shown::File(project.join(argument)), window, cx);
-                }
-            }
-            "expand" => {
-                if let Some(project) = &self.project {
-                    self.tree.toggle(&project.join(argument));
-                }
-            }
-            "commit" => {
-                let index: usize = argument.parse().unwrap_or(0);
-                let repo = self.active_repo().map(|repo| repo.path.clone());
-                if let (Some(repo), Some(commit)) = (repo, self.history.get(index)) {
-                    let shown = Shown::Commit {
-                        repo,
-                        hash: commit.hash.clone(),
-                        subject: commit.subject.clone(),
-                    };
-                    self.open(shown, window, cx);
-                }
-            }
-            "edit" => self.edit_shown(window, cx),
-            "type" => {
-                let text = argument.replace("\\n", "\n");
-                self.editor.update(cx, |editor, cx| {
-                    editor.focus(window, cx);
-                    editor.insert(text, window, cx);
+        // Adds change N to the picked rows, as ⌘-click does.
+        "pick" => {
+            let index = argument.parse().unwrap_or(0);
+            if let Some(selection) = ws.change_selections().into_iter().nth(index) {
+                ws.picked.update(|picked| {
+                    if !picked.contains(&selection) {
+                        picked.push(selection);
+                    }
                 });
             }
-            "save" => {
-                self.save_file(cx);
-            }
-            // Types a query into the Search tab.
-            "search" => {
-                self.focus_search(window, cx);
-                self.search.input.update(cx, |input, cx| {
-                    input.set_value(argument.to_string(), window, cx)
-                });
-                self.schedule_search(false, cx);
-            }
-            "search-next" => self.step_search(true, window, cx),
-            "wrap" => self.toggle_soft_wrap(window, cx),
-            "mode" => self.toggle_diff_mode(cx),
-            "whole" => self.toggle_whole_file(cx),
-            "collapse" => self.set_all_collapsed(true, cx),
-            "expand-all" => self.set_all_collapsed(false, cx),
-            "branch" => {
-                self.begin_branch_prompt(BranchPromptKind::Create { start: None }, window, cx)
-            }
-            // Clicks (or right-clicks, or points at) window coordinates,
-            // e.g. "click 120 16", to open a menu for a capture.
-            "click" | "rclick" | "hover" => {
-                let mut numbers = argument.split_whitespace().filter_map(|n| n.parse().ok());
-                if let (Some(x), Some(y)) = (numbers.next(), numbers.next()) {
-                    let button = if name == "rclick" {
-                        MouseButton::Right
-                    } else {
-                        MouseButton::Left
-                    };
-                    mouse(window, point(px(x), px(y)), button, name == "hover", cx);
-                }
-            }
-            // Overrides the system appearance until it next changes.
-            "light" => {
-                gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Light, None, cx)
-            }
-            "dark" => {
-                gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx)
-            }
-            _ => eprintln!("unknown demo step: {step}"),
         }
-        cx.notify();
+        // Adds a project-relative path to the picked tree rows.
+        "pick-file" => {
+            if let Some(project) = project {
+                ws.tree_picked
+                    .update(|picked| picked.push(project.join(argument)));
+            }
+        }
+        "add-remote" => ws.dialog.set(Some(Dialog::Remote(RemoteFormKind::Add))),
+        "github" => ws.dialog.set(Some(Dialog::Github)),
+        "terminal" => ws.toggle_terminal(),
+        // Runs a command in the open terminal.
+        "term" => super::terminal_view::run_command(argument),
+        "file" => {
+            if let Some(project) = project {
+                ws.open(Shown::File(project.join(argument)));
+            }
+        }
+        "expand" => {
+            if let Some(project) = project {
+                ws.tree.update(|tree| tree.toggle(&project.join(argument)));
+            }
+        }
+        "commit" => {
+            let index: usize = argument.parse().unwrap_or(0);
+            let repo = ws.active().map(|repo| repo.path.clone());
+            let commit = ws
+                .history
+                .with_untracked(|history| history.get(index).cloned());
+            if let (Some(repo), Some(commit)) = (repo, commit) {
+                ws.open(Shown::Commit {
+                    repo,
+                    hash: commit.hash,
+                    subject: commit.subject,
+                });
+            }
+        }
+        "edit" => ws.edit_shown(),
+        "save" => {
+            ws.save_file();
+        }
+        // Types a query into the Search tab.
+        "search" => {
+            ws.focus_search();
+            ws.search.query.set(argument.to_string());
+            ws.schedule_search(false);
+        }
+        "search-next" => ws.step_search(true),
+        "wrap" => ws.toggle_soft_wrap(),
+        "mode" => ws.toggle_diff_mode(),
+        "whole" => ws.toggle_whole_file(),
+        "collapse" => ws.set_all_collapsed(true),
+        "expand-all" => ws.set_all_collapsed(false),
+        "branch" => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
+        "message" => ws.commit_message.set(argument.replace("\\n", "\n")),
+        "light" => ws.set_appearance(Appearance::Light),
+        "dark" => ws.set_appearance(Appearance::Dark),
+        "system" => ws.set_appearance(Appearance::System),
+        _ => log::warn!("unknown demo step: {step}"),
     }
 }

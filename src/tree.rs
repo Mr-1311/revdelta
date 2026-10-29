@@ -21,7 +21,7 @@ pub struct TreeRow {
     pub expanded: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileTree {
     expanded: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Entry>>,

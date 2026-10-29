@@ -1,13 +1,42 @@
 //! Files shown as pictures rather than text, and where their bytes come
-//! from. No UI types beyond GPUI's image format.
+//! from. No UI types.
 
 use std::path::Path;
 
-use gpui_kit::ImageFormat;
-
 use crate::git;
 
-/// The image format of a file, by its name, for formats GPUI can draw.
+/// A picture format RevDelta shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Svg,
+    Bmp,
+    Tiff,
+    Ico,
+    Pnm,
+}
+
+impl ImageFormat {
+    /// The MIME type of a `data:` URI holding the picture.
+    pub fn mime(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Webp => "image/webp",
+            ImageFormat::Gif => "image/gif",
+            ImageFormat::Svg => "image/svg+xml",
+            ImageFormat::Bmp => "image/bmp",
+            ImageFormat::Tiff => "image/tiff",
+            ImageFormat::Ico => "image/x-icon",
+            ImageFormat::Pnm => "image/x-portable-anymap",
+        }
+    }
+}
+
+/// The image format of a file, by its name.
 pub fn image_format(path: &Path) -> Option<ImageFormat> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match extension.as_str() {

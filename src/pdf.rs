@@ -9,12 +9,12 @@ use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
-/// One rendered page, as BGRA pixels (what GPUI images hold).
+/// One rendered page, as a PNG (what an image view shows).
 pub struct Page {
     pub index: usize,
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub png: Vec<u8>,
 }
 
 /// An open PDF. Pages are rendered on request and arrive on `rendered`.
@@ -69,16 +69,16 @@ impl Document {
                     );
                     let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
                     // Opaque white underneath, so premultiplied is plain RGBA.
-                    let bgra = pixmap
+                    let rgba: Vec<u8> = pixmap
                         .data()
                         .iter()
-                        .flat_map(|pixel| [pixel.b, pixel.g, pixel.r, pixel.a])
+                        .flat_map(|pixel| [pixel.r, pixel.g, pixel.b, pixel.a])
                         .collect();
                     let page = Page {
                         index,
                         width,
                         height,
-                        bgra,
+                        png: encode_png(&rgba, width, height),
                     };
                     if send_page.send_blocking(page).is_err() {
                         break;
@@ -100,6 +100,17 @@ impl Document {
     pub fn request(&self, index: usize, scale: f32) {
         self.requests.send((index, scale)).ok();
     }
+}
+
+/// `rgba` as a PNG, quickly: pages are shown once and let go.
+fn encode_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok();
+    png
 }
 
 #[cfg(test)]
@@ -147,9 +158,11 @@ pub(crate) mod tests {
         let page = document.rendered.recv_blocking().unwrap();
         assert_eq!((page.width, page.height), (100, 80));
         // The left edge is white paper; the square spans x 20–80, y 0–60.
-        assert_eq!(&page.bgra[..4], &[255, 255, 255, 255]);
-        let row = 30 * 100 * 4 + 40 * 4;
-        assert_eq!(&page.bgra[row..row + 3], &[0, 0, 0]);
+        let pixels = image::load_from_memory_with_format(&page.png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(&pixels.get_pixel(40, 30).0[..3], &[0, 0, 0]);
         assert!(Document::open(b"not a pdf".to_vec()).is_err());
     }
 }

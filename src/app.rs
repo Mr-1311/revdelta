@@ -8,7 +8,7 @@ use crate::git::remote::{self, Remote};
 use crate::git::status::{RepoStatus, status};
 
 /// One repository of the open project and its last known status.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
     pub path: PathBuf,
     /// Path relative to the project folder; the folder's own name when the

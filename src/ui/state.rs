@@ -1,0 +1,1984 @@
+//! The window's state and what can be done with it. Every field is a
+//! signal (or a stored value the UI does not draw), so the state is one
+//! `Copy` handle the views and handlers share; the views bind what they
+//! show to the signals they read.
+//!
+//! Git, the file system and searches run off the engine thread (`blocking`)
+//! in tasks made under the root, so a row that goes away while its action
+//! runs does not take the action with it.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use nsh_base::{DiffView, DiffViewApi, Editor, EditorApi, EditorPosition, EditorSelection};
+use nsh_core::prelude::*;
+
+use super::kit::{Toasts, choose, confirm};
+use crate::app::{Repo, Selection, Shown, display_name, load_repos};
+use crate::git;
+use crate::git::branch::ResetMode;
+use crate::git::log::Commit;
+use crate::git::status::ChangeKind;
+use crate::media::{self, MediaKind};
+use crate::search::{self, Options, Results};
+use crate::store::{Appearance, Store};
+use crate::tree::{FileTree, read_text};
+use crate::watcher::ProjectWatcher;
+
+/// How often file-system changes are folded into one refresh.
+const WATCH_INTERVAL: Duration = Duration::from_millis(300);
+/// Commits fetched per page of history.
+pub const HISTORY_PAGE: usize = 200;
+/// Typing settles for this long before a search starts.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Changes,
+    Files,
+    History,
+    Search,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    Fetch,
+    Pull,
+    Push,
+}
+
+/// A branch operation waiting for the user to type a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPrompt {
+    pub repo: PathBuf,
+    pub kind: BranchPromptKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchPromptKind {
+    /// Create a branch at this commit; at HEAD when `None`.
+    Create {
+        start: Option<String>,
+    },
+    Rename {
+        old: String,
+    },
+}
+
+/// The file open in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editing {
+    pub path: PathBuf,
+    /// The text last read from or written to disk.
+    pub saved: SharedString,
+    pub dirty: bool,
+    /// The file changed on disk while it had unsaved edits.
+    pub stale: bool,
+    /// Bumped when the editor should start over with `saved`.
+    pub load: u64,
+}
+
+/// The diff the main pane shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffShown {
+    pub patch: SharedString,
+    pub files: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    /// Bumped per load, so the view starts at the top of a new diff.
+    pub load: u64,
+}
+
+impl DiffShown {
+    fn new(patch: String, load: u64) -> Self {
+        let (mut files, mut additions, mut deletions) = (0, 0, 0);
+        for line in patch.lines() {
+            if line.starts_with("diff --git ") {
+                files += 1;
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                additions += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                deletions += 1;
+            }
+        }
+        Self {
+            patch: patch.into(),
+            files,
+            additions,
+            deletions,
+            load,
+        }
+    }
+}
+
+/// A picture, or a changed picture as before and after.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    pub before: Option<PreviewSide>,
+    pub after: Option<PreviewSide>,
+    /// A change, shown as before and after; otherwise one file.
+    pub compare: bool,
+}
+
+/// One picture: what the image view loads, and what to say about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewSide {
+    pub uri: SharedString,
+    pub size: Option<(u32, u32)>,
+    pub bytes: usize,
+}
+
+impl PreviewSide {
+    fn new(format: media::ImageFormat, bytes: Vec<u8>) -> Self {
+        use base64::Engine as _;
+        let size = media::image_size(format, &bytes);
+        let len = bytes.len();
+        // Formats the system cannot draw are turned into PNG.
+        let (mime, bytes) = match format {
+            media::ImageFormat::Pnm => match image::load_from_memory(&bytes) {
+                Ok(picture) => {
+                    let mut png = Vec::new();
+                    picture
+                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                        .ok();
+                    ("image/png", png)
+                }
+                Err(_) => (format.mime(), bytes),
+            },
+            _ => (format.mime(), bytes),
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Self {
+            uri: format!("data:{mime};base64,{encoded}").into(),
+            size,
+            bytes: len,
+        }
+    }
+
+    /// e.g. "1920 × 1080 · 240 KB".
+    pub fn info(&self) -> String {
+        let bytes = human_bytes(self.bytes);
+        match self.size {
+            Some((width, height)) => format!("{width} × {height} · {bytes}"),
+            None => bytes,
+        }
+    }
+}
+
+pub fn human_bytes(bytes: usize) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.0} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+/// A search result that can be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hit {
+    Name(PathBuf),
+    Line {
+        path: PathBuf,
+        /// 0-based line number.
+        line: usize,
+        /// Byte range of the match within that line.
+        first: std::ops::Range<usize>,
+    },
+}
+
+/// Where to put the editor's selection once a file has loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reveal {
+    pub path: PathBuf,
+    pub line: usize,
+    pub first: std::ops::Range<usize>,
+    /// Move focus into the editor, to start editing there.
+    pub focus: bool,
+}
+
+/// The Search tab's state.
+#[derive(Clone, Copy)]
+pub struct SearchState {
+    pub query: Signal<String>,
+    pub options: Signal<Options>,
+    pub results: Signal<Results>,
+    /// The query and options `results` answer.
+    pub searched: Signal<Option<(String, Options)>>,
+    pub error: Signal<Option<SharedString>>,
+    pub running: Signal<bool>,
+    /// The result the keyboard is on; shown in the main pane.
+    pub active: Signal<Option<Hit>>,
+    /// Files whose matching lines are hidden.
+    pub collapsed: Signal<HashSet<PathBuf>>,
+    /// Every kept file name is listed, not only the first few.
+    pub all_names: Signal<bool>,
+    /// Bumped to scroll the results back to the top.
+    pub scroll_top: Signal<u64>,
+    cancel: Stored<Arc<AtomicBool>>,
+    generation: Stored<u64>,
+}
+
+/// A dialog over the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    Remote(RemoteFormKind),
+    Github,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteFormKind {
+    Add,
+    ChangeUrl { name: String },
+    Rename { name: String },
+}
+
+/// Counters that tell a slow, superseded result to drop itself.
+#[derive(Default)]
+struct Generations {
+    repos: u64,
+    diff: u64,
+    history: u64,
+    load: u64,
+}
+
+/// The window's state.
+#[derive(Clone, Copy)]
+pub struct Ws {
+    store: Stored<Store>,
+    store_path: Stored<Option<PathBuf>>,
+    root: Stored<Owner>,
+    gens: Stored<Generations>,
+    /// The ticker that polls the project's watcher.
+    watcher: Stored<Option<Spawned<()>>>,
+    /// Watch the project for changes (tests refresh by hand).
+    watch: Stored<bool>,
+    pub project: Signal<Option<PathBuf>>,
+    pub projects: Signal<Vec<PathBuf>>,
+    pub appearance: Signal<Appearance>,
+    pub repos: Signal<Vec<Repo>>,
+    pub loading: Signal<bool>,
+    pub tab: Signal<Tab>,
+    pub shown: Signal<Option<Shown>>,
+    /// Changed files picked for a bulk action, all from one section of one
+    /// repository. The anchor is where a shift-click range starts.
+    pub picked: Signal<Vec<Selection>>,
+    picked_anchor: Stored<Option<Selection>>,
+    /// Files and folders picked in the file tree.
+    pub tree_picked: Signal<Vec<PathBuf>>,
+    tree_anchor: Stored<Option<PathBuf>>,
+    pub tree: Signal<FileTree>,
+    pub diff: Signal<Option<DiffShown>>,
+    pub diff_view: ComponentRef<DiffView>,
+    pub editing: Signal<Option<Editing>>,
+    /// What the editor holds now.
+    editor_text: Stored<SharedString>,
+    pub editor: ComponentRef<Editor>,
+    /// The search the editor marks (a file opened from the Search tab).
+    pub editor_search: Signal<Option<nsh_base::EditorSearch>>,
+    pub preview: Signal<Option<Preview>>,
+    /// A PDF, sound or video file shown instead of text.
+    pub media: Signal<Option<(PathBuf, MediaKind)>>,
+    /// Pictures at their own size instead of fitted to the pane.
+    pub actual_size: Signal<bool>,
+    /// Long lines wrap instead of scrolling sideways.
+    pub soft_wrap: Signal<bool>,
+    /// The user's choice of split over unified diffs.
+    pub split: Signal<bool>,
+    /// The diff shows every line of its files, not only the changed parts.
+    pub whole_file: Signal<bool>,
+    /// Why the shown file could not be displayed.
+    pub diff_error: Signal<Option<SharedString>>,
+    /// Git's message from the last failed action.
+    pub error: Signal<Option<SharedString>>,
+    /// The repository the commit box targets; the first one when unset.
+    pub active_repo: Signal<Option<PathBuf>>,
+    pub commit_message: Signal<String>,
+    pub amend: Signal<bool>,
+    /// History of the active repository, newest first.
+    pub history: Signal<Vec<Commit>>,
+    /// Whether older commits remain to be loaded.
+    pub history_more: Signal<bool>,
+    pub branch_prompt: Signal<Option<BranchPrompt>>,
+    pub branch_name: Signal<String>,
+    /// The remote operation in flight, if any.
+    pub syncing: Signal<Option<SyncKind>>,
+    pub terminal_open: Signal<bool>,
+    pub terminal_height: Signal<f32>,
+    /// The folder the terminal's shell runs in; a new project starts a new one.
+    pub terminal_cwd: Signal<Option<PathBuf>>,
+    pub search: SearchState,
+    reveal: Stored<Option<Reveal>>,
+    pub dialog: Signal<Option<Dialog>>,
+    pub toasts: Toasts,
+}
+
+impl Ws {
+    /// The state of a new window. `store_path` is where the project list
+    /// lives; `open` is a project to open right away (else the last one).
+    pub fn new(store_path: Option<PathBuf>, open: Option<PathBuf>, watch: bool) -> Self {
+        let store = store_path.as_deref().map(Store::load).unwrap_or_default();
+        let last = open
+            .or_else(|| store.last_project.clone())
+            .filter(|path| path.is_dir());
+        let ws = Self {
+            projects: signal(store.projects.clone()),
+            appearance: signal(store.appearance),
+            soft_wrap: signal(store.soft_wrap),
+            terminal_open: signal(store.terminal_open),
+            terminal_height: signal(store.terminal_height),
+            store: stored(store),
+            store_path: stored(store_path),
+            root: stored(Owner::current()),
+            gens: stored(Generations::default()),
+            watcher: stored(None),
+            watch: stored(watch),
+            project: signal(None),
+            repos: signal(Vec::new()),
+            loading: signal(false),
+            tab: signal(Tab::Changes),
+            shown: signal(None),
+            picked: signal(Vec::new()),
+            picked_anchor: stored(None),
+            tree_picked: signal(Vec::new()),
+            tree_anchor: stored(None),
+            tree: signal(FileTree::default()),
+            diff: signal(None),
+            diff_view: component_ref::<DiffView>(),
+            editing: signal(None),
+            editor_text: stored(SharedString::default()),
+            editor: component_ref::<Editor>(),
+            editor_search: signal(None),
+            preview: signal(None),
+            media: signal(None),
+            actual_size: signal(false),
+            split: signal(true),
+            whole_file: signal(false),
+            diff_error: signal(None),
+            error: signal(None),
+            active_repo: signal(None),
+            commit_message: signal(String::new()),
+            amend: signal(false),
+            history: signal(Vec::new()),
+            history_more: signal(false),
+            branch_prompt: signal(None),
+            branch_name: signal(String::new()),
+            syncing: signal(None),
+            terminal_cwd: signal(None),
+            search: SearchState {
+                query: signal(String::new()),
+                options: signal(Options::default()),
+                results: signal(Results::default()),
+                searched: signal(None),
+                error: signal(None),
+                running: signal(false),
+                active: signal(None),
+                collapsed: signal(HashSet::new()),
+                all_names: signal(false),
+                scroll_top: signal(0),
+                cancel: stored(Arc::new(AtomicBool::new(false))),
+                generation: stored(0),
+            },
+            reveal: stored(None),
+            dialog: signal(None),
+            toasts: Toasts::new(),
+        };
+        if let Some(project) = last {
+            ws.open_project(project);
+        }
+        ws
+    }
+
+    /// Runs `future` as a task of the window, not of whatever started it.
+    pub fn task(self, future: impl Future<Output = ()> + 'static) {
+        let root = self.root.with(|root| *root);
+        root.run(move || {
+            spawn(future);
+        });
+    }
+
+    /// `work` off the engine thread; its result.
+    async fn off<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+        blocking(work).await.expect("background work panicked")
+    }
+
+    fn save_store(self) {
+        let path = self.store_path.with(|path| path.clone());
+        if let Some(path) = path
+            && let Err(err) = self.store.with(|store| store.save(&path))
+        {
+            self.error
+                .set(Some(format!("Could not save project list: {err}").into()));
+        }
+        self.projects
+            .set(self.store.with(|store| store.projects.clone()));
+    }
+
+    // --- Projects ------------------------------------------------------------
+
+    /// Asks for a folder and opens it as the project.
+    pub fn add_project(self) {
+        self.task(async move {
+            let picked = Self::off(|| {
+                rfd::FileDialog::new()
+                    .set_title("Add Project")
+                    .pick_folder()
+            })
+            .await;
+            if let Some(path) = picked {
+                self.open_project(path);
+            }
+        });
+    }
+
+    /// Forgets everything about the open project's contents.
+    fn clear_project_state(self) {
+        batch(|| {
+            self.repos.set(Vec::new());
+            self.shown.set(None);
+            self.editing.set(None);
+            self.preview.set(None);
+            self.media.set(None);
+            self.diff.set(None);
+            self.clear_picks();
+            self.active_repo.set(None);
+            self.amend.set(false);
+            self.error.set(None);
+            self.diff_error.set(None);
+            self.history.set(Vec::new());
+            self.history_more.set(false);
+            self.branch_prompt.set(None);
+        });
+        self.gens.with(|gens| {
+            gens.repos += 1;
+            gens.diff += 1;
+            gens.history += 1;
+        });
+    }
+
+    pub fn open_project(self, project: PathBuf) {
+        self.store.with(|store| store.remember(&project));
+        self.save_store();
+        self.clear_project_state();
+        self.tree.update(|tree| tree.reset(&project));
+        self.watch_project(&project);
+        // A shell belongs to its project; the next one starts in the new folder.
+        if self.terminal_open.get_untracked() {
+            self.terminal_cwd.set(Some(project.clone()));
+        } else if self
+            .terminal_cwd
+            .get_untracked()
+            .is_some_and(|cwd| cwd != project)
+        {
+            self.terminal_cwd.set(None);
+        }
+        self.project.set(Some(project));
+        self.loading.set(true);
+        self.refresh();
+        self.schedule_search(false);
+    }
+
+    pub fn remove_project(self, project: PathBuf) {
+        self.store.with(|store| store.forget(&project));
+        self.save_store();
+        if self.project.get_untracked().as_ref() == Some(&project) {
+            self.project.set(None);
+            self.stop_watching();
+            self.tree.update(FileTree::clear);
+            self.clear_project_state();
+            self.schedule_search(false);
+        }
+    }
+
+    /// Refreshes whenever files under `project` change. Without a watcher
+    /// (it can fail on exotic file systems) the app still refreshes on
+    /// demand.
+    fn watch_project(self, project: &Path) {
+        self.stop_watching();
+        if !self.watch.with(|watch| *watch) {
+            return;
+        }
+        let Ok(watcher) = ProjectWatcher::new(project) else {
+            return;
+        };
+        let root = self.root.with(|root| *root);
+        let ticker = root.run(|| {
+            set_interval(WATCH_INTERVAL, move || {
+                if watcher.take_dirty() {
+                    self.refresh();
+                }
+            })
+        });
+        self.watcher.with(|slot| *slot = Some(ticker));
+    }
+
+    fn stop_watching(self) {
+        if let Some(ticker) = self.watcher.with(Option::take) {
+            ticker.cancel();
+        }
+    }
+
+    /// Re-reads repositories, status and the file tree, then the shown file.
+    pub fn refresh(self) {
+        let Some(project) = self.project.get_untracked() else {
+            return;
+        };
+        self.tree.update(FileTree::reload);
+        // Saved edits and new files show up in the results.
+        if self.tab.get_untracked() == Tab::Search
+            && self.search.searched.with_untracked(Option::is_some)
+        {
+            self.schedule_search(false);
+        }
+        let generation = self.gens.with(|gens| {
+            gens.repos += 1;
+            gens.repos
+        });
+        self.task(async move {
+            let repos = Self::off(move || load_repos(&project)).await;
+            if self.gens.with(|gens| gens.repos) != generation {
+                return;
+            }
+            batch(|| {
+                self.repos.set(repos);
+                self.loading.set(false);
+                self.reconcile_shown();
+                self.reconcile_picks();
+            });
+            self.load_shown();
+            if self.tab.get_untracked() == Tab::History {
+                self.load_history(false);
+            }
+        });
+    }
+
+    /// Stops showing a change that no longer exists or a file that is gone.
+    fn reconcile_shown(self) {
+        let still_there = match self.shown.get_untracked() {
+            None => return,
+            // Unsaved edits outlive the file; saving writes it again.
+            Some(Shown::File(path)) => path.is_file() || self.is_dirty(),
+            // A commit stays valid whatever the worktree does.
+            Some(Shown::Commit { .. }) => return,
+            Some(Shown::Change(selection)) => self.repos.with_untracked(|repos| {
+                repos
+                    .iter()
+                    .filter(|repo| repo.path == selection.repo)
+                    .flat_map(|repo| &repo.status.entries)
+                    .any(|entry| {
+                        entry.path == selection.path
+                            && if selection.staged {
+                                entry.staged.is_some()
+                            } else {
+                                entry.unstaged.is_some()
+                            }
+                    })
+            }),
+        };
+        if !still_there {
+            self.shown.set(None);
+            self.editing.set(None);
+        }
+    }
+
+    /// Forgets picked rows whose change or file is gone.
+    fn reconcile_picks(self) {
+        let changes = self.change_selections();
+        self.picked
+            .update(|picked| picked.retain(|selection| changes.contains(selection)));
+        self.picked_anchor.with(|anchor| {
+            if anchor
+                .as_ref()
+                .is_some_and(|anchor| !changes.contains(anchor))
+            {
+                *anchor = None;
+            }
+        });
+        self.tree_picked
+            .update(|picked| picked.retain(|path| path.exists()));
+        self.tree_anchor.with(|anchor| {
+            if anchor.as_ref().is_some_and(|path| !path.exists()) {
+                *anchor = None;
+            }
+        });
+    }
+
+    /// Narrows the picks back to what is shown (Esc).
+    pub fn clear_extra_picks(self) {
+        let shown = self.shown.get_untracked();
+        self.picked.update(|picked| {
+            picked.retain(
+                |selection| matches!(&shown, Some(Shown::Change(open)) if open == selection),
+            )
+        });
+        self.tree_picked.update(|picked| {
+            picked.retain(|path| matches!(&shown, Some(Shown::File(open)) if open == path))
+        });
+    }
+
+    pub fn clear_picks(self) {
+        self.picked.set(Vec::new());
+        self.picked_anchor.with(|anchor| *anchor = None);
+        self.tree_picked.set(Vec::new());
+        self.tree_anchor.with(|anchor| *anchor = None);
+    }
+
+    /// The active repository (tracked): the chosen one, else the first.
+    pub fn active(self) -> Option<Repo> {
+        let active = self.active_repo.get();
+        self.repos.with(|repos| {
+            active
+                .as_ref()
+                .and_then(|path| repos.iter().find(|repo| repo.path == *path))
+                .or_else(|| repos.first())
+                .cloned()
+        })
+    }
+
+    fn active_untracked(self) -> Option<Repo> {
+        untracked(|| self.active())
+    }
+
+    /// What the editor holds now.
+    #[cfg(test)]
+    pub fn editor_value(self) -> SharedString {
+        self.editor_text.with(|text| text.clone())
+    }
+
+    pub fn is_dirty(self) -> bool {
+        self.editing
+            .with_untracked(|editing| editing.as_ref().is_some_and(|editing| editing.dirty))
+    }
+
+    /// Settles unsaved edits: true when it is fine to go on (saved,
+    /// dropped, or none), false when the user cancelled or saving failed.
+    pub async fn settle_unsaved(self) -> bool {
+        let Some(path) = self
+            .editing
+            .with_untracked(|editing| editing.as_ref().filter(|e| e.dirty).map(|e| e.path.clone()))
+        else {
+            return true;
+        };
+        let answer = choose(
+            format!("Save changes to “{}”?", display_name(&path)),
+            "Your edits are lost if you don't save them.".into(),
+            &["Save", "Don't Save"],
+        )
+        .await;
+        match answer.as_deref() {
+            Some("Save") => self.save_file(),
+            Some(_) => {
+                self.editing.set(None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Shows `shown`, first settling any unsaved edits.
+    pub fn open(self, shown: Shown) {
+        if self.shown.get_untracked().as_ref() == Some(&shown) {
+            return;
+        }
+        if !self.is_dirty() {
+            self.show(shown);
+            return;
+        }
+        self.task(async move {
+            if self.settle_unsaved().await {
+                self.show(shown);
+            }
+        });
+    }
+
+    /// Updates the dirty mark from the editor's text.
+    pub fn editor_changed(self, value: &SharedString) {
+        self.editor_text.with(|text| *text = value.clone());
+        let flips = self.editing.with_untracked(|editing| {
+            editing
+                .as_ref()
+                .is_some_and(|editing| (*value != editing.saved) != editing.dirty)
+        });
+        if flips {
+            self.editing.update(|editing| {
+                if let Some(editing) = editing {
+                    editing.dirty = !editing.dirty;
+                }
+            });
+        }
+    }
+
+    /// Writes the editor's text to its file. False when that failed.
+    pub fn save_file(self) -> bool {
+        let Some(path) = self
+            .editing
+            .with_untracked(|editing| editing.as_ref().map(|e| e.path.clone()))
+        else {
+            return true;
+        };
+        let text = self.editor_text.with(|text| text.clone());
+        if let Err(err) = std::fs::write(&path, text.as_bytes()) {
+            self.error.set(Some(
+                format!("Could not save {}: {err}", path.display()).into(),
+            ));
+            return false;
+        }
+        self.editing.update(|editing| {
+            if let Some(editing) = editing {
+                editing.saved = text;
+                editing.dirty = false;
+                editing.stale = false;
+            }
+        });
+        self.refresh();
+        true
+    }
+
+    /// Drops unsaved edits and loads the file from disk again.
+    pub fn revert_file(self) {
+        if let Some(editing) = self.editing.get_untracked() {
+            self.editing.set(None);
+            self.shown.set(Some(Shown::File(editing.path)));
+            self.load_shown();
+        }
+    }
+
+    /// The change, if any, that the file at `path` has; unstaged first.
+    pub fn change_for(self, path: &Path) -> Option<Selection> {
+        let mut selections = self.change_selections();
+        selections.sort_by_key(|selection| selection.staged);
+        selections
+            .into_iter()
+            .find(|selection| selection.repo.join(&selection.path) == path)
+    }
+
+    /// Switches between a change's diff and its working-tree file in the
+    /// editor.
+    pub fn edit_shown(self) {
+        let target = match self.shown.get_untracked() {
+            Some(Shown::Change(selection)) => {
+                let path = selection.repo.join(&selection.path);
+                path.is_file().then_some(Shown::File(path))
+            }
+            Some(Shown::File(path)) => self.change_for(&path).map(Shown::Change),
+            _ => None,
+        };
+        if let Some(target) = target {
+            self.open(target);
+        }
+    }
+
+    /// Opens the working-tree file of the shown change at `line` (from 0).
+    pub fn edit_at_line(self, line: usize) {
+        let Some(Shown::Change(selection)) = self.shown.get_untracked() else {
+            return;
+        };
+        let path = selection.repo.join(&selection.path);
+        if !path.is_file() {
+            return;
+        }
+        self.reveal.with(|reveal| {
+            *reveal = Some(Reveal {
+                path: path.clone(),
+                line,
+                first: 0..0,
+                focus: true,
+            })
+        });
+        self.open(Shown::File(path));
+    }
+
+    /// Shows the terminal (starting a shell in the project folder), or
+    /// hides it.
+    pub fn toggle_terminal(self) {
+        let Some(project) = self.project.get_untracked() else {
+            self.error.set(Some(
+                "Add a project first: the terminal opens in its folder.".into(),
+            ));
+            return;
+        };
+        let open = !self.terminal_open.get_untracked();
+        if open && self.terminal_cwd.get_untracked().is_none() {
+            self.terminal_cwd.set(Some(project));
+        }
+        self.terminal_open.set(open);
+        self.store.with(|store| store.terminal_open = open);
+        self.save_store();
+    }
+
+    /// Remembers a dragged terminal height.
+    pub fn terminal_resized(self, height: f32) {
+        if (height - self.terminal_height.get_untracked()).abs() < 1.0 {
+            return;
+        }
+        self.terminal_height.set(height);
+        self.store.with(|store| store.terminal_height = height);
+        self.save_store();
+    }
+
+    /// Uses the light or dark theme, or follows the system, and remembers
+    /// the choice.
+    pub fn set_appearance(self, appearance: Appearance) {
+        self.appearance.set(appearance);
+        set_color_scheme(match appearance {
+            Appearance::System => nsh_core::element::Appearance::System,
+            Appearance::Light => nsh_core::element::Appearance::Light,
+            Appearance::Dark => nsh_core::element::Appearance::Dark,
+        });
+        self.store.with(|store| store.appearance = appearance);
+        self.save_store();
+    }
+
+    pub fn toggle_soft_wrap(self) {
+        let wrap = !self.soft_wrap.get_untracked();
+        self.soft_wrap.set(wrap);
+        self.store.with(|store| store.soft_wrap = wrap);
+        self.save_store();
+    }
+
+    fn show(self, shown: Shown) {
+        batch(|| {
+            self.whole_file.set(false);
+            // The old picture would linger until the new one is read.
+            self.preview.set(None);
+            if !matches!(&shown, Shown::File(path) if self.editing.with_untracked(|e| e.as_ref().is_some_and(|e| e.path == *path)))
+            {
+                self.editing.set(None);
+            }
+            // What is shown counts as picked, so ⌘ and shift extend from it.
+            if let Shown::Change(selection) = &shown {
+                if !self
+                    .picked
+                    .with_untracked(|picked| picked.contains(selection))
+                {
+                    self.picked.set(vec![selection.clone()]);
+                    self.picked_anchor
+                        .with(|anchor| *anchor = Some(selection.clone()));
+                }
+            } else {
+                self.picked.set(Vec::new());
+            }
+            if let Shown::File(path) = &shown {
+                if !self
+                    .tree_picked
+                    .with_untracked(|picked| picked.contains(path))
+                {
+                    self.tree_picked.set(vec![path.clone()]);
+                    self.tree_anchor.with(|anchor| *anchor = Some(path.clone()));
+                }
+            } else {
+                self.tree_picked.set(Vec::new());
+            }
+            match &shown {
+                Shown::Change(selection) => self.active_repo.set(Some(selection.repo.clone())),
+                Shown::File(path) => {
+                    // The deepest repository wins when they nest.
+                    let owner = self.repos.with_untracked(|repos| {
+                        repos
+                            .iter()
+                            .filter(|repo| path.starts_with(&repo.path))
+                            .max_by_key(|repo| repo.path.as_os_str().len())
+                            .map(|repo| repo.path.clone())
+                    });
+                    if let Some(repo) = owner {
+                        self.active_repo.set(Some(repo));
+                    }
+                }
+                Shown::Commit { .. } => {}
+            }
+            self.shown.set(Some(shown));
+        });
+        self.load_shown();
+    }
+
+    /// The file to open in a viewer, for what `shown` is about: the file
+    /// itself, or the working-tree copy of a changed one. A deleted file has
+    /// none and falls back to its diff.
+    fn shown_media(shown: &Shown) -> Option<(PathBuf, MediaKind)> {
+        let path = match shown {
+            Shown::File(path) => path.clone(),
+            Shown::Change(selection) => selection.repo.join(&selection.path),
+            Shown::Commit { .. } => return None,
+        };
+        let kind = media::media_kind(&path).filter(|kind| !matches!(kind, MediaKind::Image(_)))?;
+        path.is_file().then_some((path, kind))
+    }
+
+    /// The picture format of what `shown` is about, if it is a picture.
+    fn shown_image(shown: &Shown) -> Option<media::ImageFormat> {
+        match shown {
+            Shown::File(path) => media::image_format(path),
+            Shown::Change(selection) => media::image_format(Path::new(&selection.path)),
+            Shown::Commit { .. } => None,
+        }
+    }
+
+    /// Loads what `shown` names into the main pane, off the engine thread.
+    pub fn load_shown(self) {
+        let (generation, load) = self.gens.with(|gens| {
+            gens.diff += 1;
+            gens.load += 1;
+            (gens.diff, gens.load)
+        });
+        let Some(shown) = self.shown.get_untracked() else {
+            batch(|| {
+                self.diff_error.set(None);
+                self.preview.set(None);
+                self.media.set(None);
+                self.diff.set(None);
+            });
+            return;
+        };
+        if let Some(media) = Self::shown_media(&shown) {
+            // A refresh keeps what is open (and playing).
+            if self
+                .media
+                .with_untracked(|open| open.as_ref() != Some(&media))
+            {
+                self.media.set(Some(media));
+            }
+            self.diff_error.set(None);
+            self.preview.set(None);
+            return;
+        }
+        self.media.set(None);
+        if let Some(format) = Self::shown_image(&shown) {
+            self.load_preview(shown, format, generation);
+            return;
+        }
+        self.preview.set(None);
+        let untracked_file = matches!(&shown, Shown::Change(selection) if self.repos.with_untracked(|repos| repos
+        .iter()
+        .filter(|repo| repo.path == selection.repo)
+        .flat_map(|repo| &repo.status.entries)
+        .any(|entry| {
+            entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
+        })));
+        if let Shown::File(path) = shown {
+            self.load_file(path, generation);
+            return;
+        }
+        // One file is cheap to fetch whole, which lets its hidden parts be
+        // revealed in place. A commit can span many files, so it is fetched
+        // whole only on request.
+        let context = match &shown {
+            Shown::Commit { .. } if !self.whole_file.get_untracked() => git::diff::Context::Hunks,
+            _ => git::diff::Context::WholeFile,
+        };
+        self.task(async move {
+            let result: Result<String, String> = Self::off(move || match shown {
+                Shown::Change(selection) => if selection.staged {
+                    git::diff::staged(&selection.repo, &selection.path, context)
+                } else if untracked_file {
+                    git::diff::untracked(&selection.repo, &selection.path)
+                } else {
+                    git::diff::unstaged(&selection.repo, &selection.path, context)
+                }
+                .map_err(|err| err.message),
+                Shown::Commit { repo, hash, .. } => {
+                    git::diff::commit(&repo, &hash, context).map_err(|err| err.message)
+                }
+                Shown::File(_) => Ok(String::new()),
+            })
+            .await;
+            if self.gens.with(|gens| gens.diff) != generation {
+                return;
+            }
+            batch(|| match result {
+                Ok(patch) => {
+                    self.diff_error.set(None);
+                    // A refresh with the same diff keeps the view where it is.
+                    let same = self.diff.with_untracked(|diff| {
+                        diff.as_ref().is_some_and(|d| d.patch == patch.as_str())
+                    });
+                    if !same {
+                        self.diff.set(Some(DiffShown::new(patch, load)));
+                    }
+                }
+                Err(message) => {
+                    self.diff.set(None);
+                    self.diff_error.set(Some(message.into()));
+                }
+            });
+        });
+    }
+
+    /// Loads the picture(s) for `shown` in the background.
+    fn load_preview(self, shown: Shown, format: media::ImageFormat, generation: u64) {
+        let compare = matches!(shown, Shown::Change(_));
+        self.task(async move {
+            let loaded = Self::off(
+                move || -> Result<(Option<PreviewSide>, Option<PreviewSide>), String> {
+                    let (before, after) = match &shown {
+                        Shown::File(path) => (
+                            None,
+                            Some(std::fs::read(path).map_err(|err| {
+                                format!("Could not read {}: {err}", path.display())
+                            })?),
+                        ),
+                        Shown::Change(selection) => {
+                            let (repo, path) = (&selection.repo, selection.path.as_str());
+                            let (before, after) = if selection.staged {
+                                (media::Version::Commit("HEAD"), media::Version::Index)
+                            } else {
+                                (media::Version::Index, media::Version::WorkTree)
+                            };
+                            (
+                                media::read_version(repo, path, before)?,
+                                media::read_version(repo, path, after)?,
+                            )
+                        }
+                        Shown::Commit { .. } => (None, None),
+                    };
+                    Ok((
+                        before.map(|bytes| PreviewSide::new(format, bytes)),
+                        after.map(|bytes| PreviewSide::new(format, bytes)),
+                    ))
+                },
+            )
+            .await;
+            if self.gens.with(|gens| gens.diff) != generation {
+                return;
+            }
+            batch(|| match loaded {
+                Ok((before, after)) => {
+                    self.diff_error.set(None);
+                    self.preview.set(Some(Preview {
+                        before,
+                        after,
+                        compare,
+                    }));
+                }
+                Err(message) => {
+                    self.preview.set(None);
+                    self.diff_error.set(Some(message.into()));
+                }
+            });
+        });
+    }
+
+    /// Reads `path` into the editor. A file already open keeps its unsaved
+    /// edits; without any, it follows what is on disk.
+    fn load_file(self, path: PathBuf, generation: u64) {
+        self.task(async move {
+            let read = path.clone();
+            let result = Self::off(move || read_text(&read)).await;
+            if self.gens.with(|gens| gens.diff) != generation {
+                return;
+            }
+            let text: SharedString = match result {
+                Ok(text) => text.into(),
+                Err(message) => {
+                    if !self.is_dirty() {
+                        self.editing.set(None);
+                        self.diff_error.set(Some(message.into()));
+                    }
+                    self.reveal.with(|reveal| *reveal = None);
+                    return;
+                }
+            };
+            self.diff_error.set(None);
+            let load = self.gens.with(|gens| {
+                gens.load += 1;
+                gens.load
+            });
+            let current = self.editing.get_untracked();
+            match current {
+                Some(editing) if editing.path == path => {
+                    if editing.dirty {
+                        if editing.saved != text {
+                            self.editing.update(|e| {
+                                if let Some(e) = e {
+                                    e.stale = true;
+                                }
+                            });
+                        }
+                    } else if editing.saved != text {
+                        self.editor_text.with(|t| *t = text.clone());
+                        self.editing.update(|e| {
+                            if let Some(e) = e {
+                                e.saved = text.clone();
+                            }
+                        });
+                        if let Some(api) = self.editor.api::<EditorApi>() {
+                            api.set_value(text.to_string());
+                        }
+                    }
+                }
+                _ => {
+                    // Matches stay marked only for a file opened from the
+                    // search.
+                    let from_search = self.reveal.with(|reveal| {
+                        reveal
+                            .as_ref()
+                            .is_some_and(|r| r.path == path && !r.first.is_empty())
+                    });
+                    if !from_search {
+                        self.editor_search.set(None);
+                    }
+                    self.editor_text.with(|t| *t = text.clone());
+                    self.editing.set(Some(Editing {
+                        path: path.clone(),
+                        saved: text,
+                        dirty: false,
+                        stale: false,
+                        load,
+                    }));
+                }
+            }
+            if self
+                .reveal
+                .with(|reveal| reveal.as_ref().is_some_and(|r| r.path == path))
+            {
+                // The editor mounts with the new text in the next frame.
+                timer(Duration::from_millis(30)).await;
+                self.apply_reveal();
+            }
+        });
+    }
+
+    /// Runs a git action in the background, then refreshes. A failure shows
+    /// git's own message.
+    pub fn run_git(self, action: impl FnOnce() -> git::Result<()> + Send + 'static) {
+        self.task(async move {
+            let result = Self::off(action).await;
+            self.error.set(result.err().map(|err| err.message.into()));
+            self.refresh();
+        });
+    }
+
+    /// Throws away the worktree changes of `files` (path, untracked) after
+    /// the user confirms. Untracked files are deleted.
+    pub fn discard(self, repo: PathBuf, files: Vec<(String, bool)>) {
+        let untracked_count = files.iter().filter(|(_, untracked)| *untracked).count();
+        let (message, detail, confirm_label) = match files.as_slice() {
+            [] => return,
+            [(path, true)] => (
+                format!("Delete “{path}”?"),
+                "This cannot be undone.".to_string(),
+                "Delete File",
+            ),
+            [(path, false)] => (
+                format!("Discard changes to “{path}”?"),
+                "This cannot be undone.".to_string(),
+                "Discard Changes",
+            ),
+            _ if untracked_count > 0 => (
+                format!("Discard changes to {} files?", files.len()),
+                format!(
+                    "{untracked_count} untracked {} deleted. This cannot be undone.",
+                    if untracked_count == 1 {
+                        "file is"
+                    } else {
+                        "files are"
+                    }
+                ),
+                "Discard Changes",
+            ),
+            _ => (
+                format!("Discard changes to {} files?", files.len()),
+                "This cannot be undone.".to_string(),
+                "Discard Changes",
+            ),
+        };
+        self.task(async move {
+            if !confirm(message, detail, confirm_label, true).await {
+                return;
+            }
+            self.picked.set(Vec::new());
+            self.run_git(move || {
+                let (untracked, tracked): (Vec<_>, Vec<_>) =
+                    files.into_iter().partition(|(_, untracked)| *untracked);
+                let paths = |files: Vec<(String, bool)>| -> Vec<String> {
+                    files.into_iter().map(|(path, _)| path).collect()
+                };
+                git::commit::discard(&repo, &paths(tracked))?;
+                git::commit::discard_untracked(&repo, &paths(untracked))
+            });
+        });
+    }
+
+    /// Each row's path, and whether it is an untracked file.
+    pub fn discard_list(self, rows: &[Selection]) -> Vec<(String, bool)> {
+        self.repos.with_untracked(|repos| {
+            rows.iter()
+                .map(|row| {
+                    let untracked = repos
+                        .iter()
+                        .filter(|repo| repo.path == row.repo)
+                        .flat_map(|repo| &repo.status.entries)
+                        .any(|entry| {
+                            entry.path == row.path && entry.unstaged == Some(ChangeKind::Untracked)
+                        });
+                    (row.path.clone(), untracked)
+                })
+                .collect()
+        })
+    }
+
+    pub fn discard_rows(self, rows: Vec<Selection>) {
+        let Some(repo) = rows.first().map(|row| row.repo.clone()) else {
+            return;
+        };
+        let files = self.discard_list(&rows);
+        self.discard(repo, files);
+    }
+
+    /// Stages (or unstages) `rows`, which all belong to one repository.
+    pub fn set_staged(self, rows: Vec<Selection>, stage: bool) {
+        let Some(repo) = rows.first().map(|row| row.repo.clone()) else {
+            return;
+        };
+        let paths: Vec<String> = rows.into_iter().map(|row| row.path).collect();
+        self.picked.set(Vec::new());
+        self.run_git(move || {
+            if stage {
+                git::commit::stage(&repo, &paths)
+            } else {
+                git::commit::unstage(&repo, &paths)
+            }
+        });
+    }
+
+    /// The rows an action on `clicked` applies to: the whole selection
+    /// when the row is part of one, otherwise the row alone.
+    pub fn acted_on(self, clicked: &Selection) -> Vec<Selection> {
+        let picked = self.picked.get_untracked();
+        if picked.len() > 1 && picked.contains(clicked) {
+            picked
+        } else {
+            vec![clicked.clone()]
+        }
+    }
+
+    /// A click on a change row: plain opens it, shift and ⌘ pick several
+    /// rows of the same section.
+    pub fn click_change(self, selection: Selection, modifiers: nsh_core::keymap::Modifiers) {
+        let section: Vec<Selection> = self
+            .change_selections()
+            .into_iter()
+            .filter(|row| row.repo == selection.repo && row.staged == selection.staged)
+            .collect();
+        let mut picked = self.picked.get_untracked();
+        let picked_now = self.picked_anchor.with(|anchor| {
+            super::pick(&mut picked, anchor, &section, selection.clone(), modifiers)
+        });
+        self.picked.set(picked);
+        if picked_now == super::Picked::One {
+            self.open(Shown::Change(selection));
+        }
+    }
+
+    /// Picks every row of the section the selection is in.
+    pub fn pick_whole_section(self) {
+        let Some(first) = self
+            .picked_anchor
+            .with(|anchor| anchor.clone())
+            .or_else(|| self.picked.get_untracked().first().cloned())
+        else {
+            return;
+        };
+        self.picked.set(
+            self.change_selections()
+                .into_iter()
+                .filter(|row| row.repo == first.repo && row.staged == first.staged)
+                .collect(),
+        );
+    }
+
+    /// A click on a tree row: plain opens a file or folder, shift and ⌘
+    /// pick several rows.
+    pub fn click_tree(self, path: PathBuf, is_dir: bool, modifiers: nsh_core::keymap::Modifiers) {
+        let Some(project) = self.project.get_untracked() else {
+            return;
+        };
+        let order: Vec<PathBuf> = self.tree.with_untracked(|tree| {
+            tree.rows(&project)
+                .into_iter()
+                .map(|row| row.path)
+                .collect()
+        });
+        let mut picked = self.tree_picked.get_untracked();
+        let result = self
+            .tree_anchor
+            .with(|anchor| super::pick(&mut picked, anchor, &order, path.clone(), modifiers));
+        self.tree_picked.set(picked);
+        if result == super::Picked::One {
+            if is_dir {
+                self.tree.update(|tree| tree.toggle(&path));
+            } else {
+                self.open(Shown::File(path));
+            }
+        }
+    }
+
+    /// Picks every visible row of the tree.
+    pub fn pick_whole_tree(self) {
+        if let Some(project) = self.project.get_untracked() {
+            self.tree_picked.set(self.tree.with_untracked(|tree| {
+                tree.rows(&project)
+                    .into_iter()
+                    .map(|row| row.path)
+                    .collect()
+            }));
+        }
+    }
+
+    /// The rows an action on `clicked` applies to: every picked row when the
+    /// clicked one is among them, otherwise it alone.
+    pub fn tree_acted_on(self, clicked: &Path) -> Vec<PathBuf> {
+        let picked = self.tree_picked.get_untracked();
+        if picked.len() > 1 && picked.iter().any(|path| path == clicked) {
+            picked
+        } else {
+            vec![clicked.to_path_buf()]
+        }
+    }
+
+    /// Moves `paths` to the Trash (Recycle Bin on Windows) after the user
+    /// confirms.
+    pub fn move_to_trash(self, mut paths: Vec<PathBuf>) {
+        // A folder takes its picked contents with it.
+        let all = paths.clone();
+        paths.retain(|path| {
+            !all.iter()
+                .any(|other| other != path && path.starts_with(other))
+        });
+        let message = match paths.as_slice() {
+            [] => return,
+            [path] => format!("Move “{}” to the Trash?", display_name(path)),
+            _ => format!("Move {} items to the Trash?", paths.len()),
+        };
+        let loses_edits = self.editing.with_untracked(|editing| {
+            editing.as_ref().is_some_and(|editing| {
+                editing.dirty && paths.iter().any(|path| editing.path.starts_with(path))
+            })
+        });
+        let detail = if loses_edits {
+            "Unsaved edits to the open file are lost."
+        } else {
+            "You can put them back from the Trash."
+        };
+        self.task(async move {
+            if !confirm(message, detail.into(), "Move to Trash", true).await {
+                return;
+            }
+            let trashed = paths.clone();
+            let result = Self::off(move || trash_all(&trashed)).await;
+            if matches!(self.shown.get_untracked(), Some(Shown::File(open)) if paths.iter().any(|path| open.starts_with(path)))
+            {
+                self.shown.set(None);
+                self.editing.set(None);
+            }
+            self.tree_picked.set(Vec::new());
+            self.error.set(
+                result
+                    .err()
+                    .map(|err| format!("Could not move to the Trash: {err}").into()),
+            );
+            self.refresh();
+        });
+    }
+
+    pub fn commit(self) {
+        let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
+            return;
+        };
+        let message = self.commit_message.get_untracked().trim().to_string();
+        if message.is_empty() {
+            self.error.set(Some("Enter a commit message first.".into()));
+            return;
+        }
+        let amend = self.amend.get_untracked();
+        self.task(async move {
+            let result = Self::off(move || git::commit::commit(&repo, &message, amend)).await;
+            match result {
+                Ok(()) => {
+                    self.error.set(None);
+                    self.toasts.push(if amend {
+                        "Amended the last commit"
+                    } else {
+                        "Committed"
+                    });
+                    self.amend.set(false);
+                    self.commit_message.set(String::new());
+                }
+                Err(err) => self.error.set(Some(err.message.into())),
+            }
+            self.refresh();
+        });
+    }
+
+    /// Turning amend on with an empty box pre-fills the last commit's message.
+    pub fn toggle_amend(self) {
+        let amend = !self.amend.get_untracked();
+        self.amend.set(amend);
+        let empty = self.commit_message.get_untracked().trim().is_empty();
+        let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
+            return;
+        };
+        if !amend || !empty {
+            return;
+        }
+        self.task(async move {
+            let message = Self::off(move || git::commit::last_message(&repo)).await;
+            match message {
+                Ok(message) if self.amend.get_untracked() => self.commit_message.set(message),
+                Ok(_) => {}
+                Err(err) => {
+                    self.amend.set(false);
+                    self.error.set(Some(err.message.into()));
+                }
+            }
+        });
+    }
+
+    /// Makes `repo` the target of the commit box, branch menu and history.
+    pub fn set_active_repo(self, repo: PathBuf) {
+        if self
+            .active_untracked()
+            .is_some_and(|active| active.path == repo)
+        {
+            return;
+        }
+        self.active_repo.set(Some(repo));
+        self.history.set(Vec::new());
+        self.history_more.set(false);
+        if self.tab.get_untracked() == Tab::History {
+            self.load_history(false);
+        }
+    }
+
+    pub fn set_tab(self, tab: Tab) {
+        let switched = self.tab.get_untracked() != tab;
+        self.tab.set(tab);
+        if tab == Tab::History {
+            self.load_history(false);
+        }
+        if switched && tab == Tab::Search && self.search.searched.with_untracked(Option::is_some) {
+            self.schedule_search(false);
+        }
+    }
+
+    /// Loads the active repository's history: the next page when `more`,
+    /// otherwise everything shown so far again.
+    pub fn load_history(self, more: bool) {
+        let generation = self.gens.with(|gens| {
+            gens.history += 1;
+            gens.history
+        });
+        let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
+            self.history.set(Vec::new());
+            self.history_more.set(false);
+            return;
+        };
+        let shown = self.history.with_untracked(Vec::len);
+        let (skip, limit) = if more {
+            (shown, HISTORY_PAGE)
+        } else {
+            (0, shown.max(HISTORY_PAGE))
+        };
+        self.task(async move {
+            let result = Self::off(move || git::log::log(&repo, skip, limit)).await;
+            if self.gens.with(|gens| gens.history) != generation {
+                return;
+            }
+            match result {
+                Ok(commits) => batch(|| {
+                    self.history_more.set(commits.len() == limit);
+                    if more {
+                        self.history.update(|history| history.extend(commits));
+                    } else if self.history.with_untracked(|history| *history != commits) {
+                        self.history.set(commits);
+                    }
+                }),
+                Err(err) => self.error.set(Some(err.message.into())),
+            }
+        });
+    }
+
+    /// Opens the name field for a branch operation on the active repository.
+    pub fn begin_branch_prompt(self, kind: BranchPromptKind) {
+        let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
+            return;
+        };
+        let initial = match &kind {
+            BranchPromptKind::Create { .. } => String::new(),
+            BranchPromptKind::Rename { old } => old.clone(),
+        };
+        self.branch_name.set(initial);
+        self.branch_prompt.set(Some(BranchPrompt { repo, kind }));
+    }
+
+    pub fn submit_branch_prompt(self) {
+        let Some(prompt) = self.branch_prompt.get_untracked() else {
+            return;
+        };
+        let name = self.branch_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.branch_prompt.set(None);
+        self.run_git(move || match &prompt.kind {
+            BranchPromptKind::Create { start } => {
+                git::branch::create(&prompt.repo, &name, start.as_deref())
+            }
+            BranchPromptKind::Rename { old } => git::branch::rename(&prompt.repo, old, &name),
+        });
+    }
+
+    pub fn checkout_commit(self, repo: PathBuf, hash: String) {
+        self.run_git(move || git::branch::checkout_detached(&repo, &hash));
+    }
+
+    pub fn branch_from_commit(self, repo: PathBuf, hash: String) {
+        self.set_active_repo(repo);
+        self.begin_branch_prompt(BranchPromptKind::Create { start: Some(hash) });
+    }
+
+    /// Every change row in sidebar order, for stepping through files.
+    pub fn change_selections(self) -> Vec<Selection> {
+        self.repos.with_untracked(|repos| change_selections(repos))
+    }
+
+    /// Shows the changed file after (or before) the current one, wrapping.
+    pub fn step_file(self, forward: bool) {
+        let selections = self.change_selections();
+        if selections.is_empty() {
+            return;
+        }
+        let current = match self.shown.get_untracked() {
+            Some(Shown::Change(shown)) => selections.iter().position(|s| *s == shown),
+            _ => None,
+        };
+        let count = selections.len();
+        let next = match (current, forward) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(ix), true) => (ix + 1) % count,
+            (Some(ix), false) => (ix + count - 1) % count,
+        };
+        self.open(Shown::Change(selections[next].clone()));
+    }
+
+    /// Moves the current branch to `hash`. A hard reset destroys uncommitted
+    /// work, so it asks first.
+    pub fn reset_to(self, repo: PathBuf, hash: String, mode: ResetMode) {
+        if mode == ResetMode::Soft {
+            self.run_git(move || git::branch::reset(&repo, mode, &hash));
+            return;
+        }
+        let short = super::short(&hash).to_string();
+        self.task(async move {
+            if confirm(
+                format!("Hard reset to {short}?"),
+                "The branch moves to this commit and every uncommitted change is discarded. \
+                 This cannot be undone."
+                    .into(),
+                "Hard Reset",
+                true,
+            )
+            .await
+            {
+                self.run_git(move || git::branch::reset(&repo, mode, &hash));
+            }
+        });
+    }
+
+    /// Fetches, pulls or pushes the active repository.
+    pub fn sync(self, kind: SyncKind) {
+        if self.syncing.get_untracked().is_some() {
+            return;
+        }
+        let Some(repo) = self.active_untracked() else {
+            return;
+        };
+        let path = repo.path.clone();
+        let branch = repo.status.branch.clone();
+        let has_upstream = repo.status.upstream.is_some();
+        let Some(remote) = repo.push_remote().map(|remote| remote.name.clone()) else {
+            self.error.set(Some(
+                "This repository has no remote. Add one from the remote menu.".into(),
+            ));
+            return;
+        };
+        let done = match (kind, &branch) {
+            (SyncKind::Fetch, _) => format!("Fetched from {remote}"),
+            (SyncKind::Pull, Some(branch)) => format!("Pulled {branch}"),
+            (SyncKind::Pull, None) => "Pulled".to_string(),
+            (SyncKind::Push, Some(branch)) => format!("Pushed {branch} to {remote}"),
+            (SyncKind::Push, None) => format!("Pushed to {remote}"),
+        };
+        self.syncing.set(Some(kind));
+        self.task(async move {
+            let result = Self::off(move || match kind {
+                SyncKind::Fetch => git::sync::fetch(&path),
+                SyncKind::Pull => git::sync::pull(&path),
+                SyncKind::Push => match branch {
+                    Some(branch) => {
+                        let upstream = if has_upstream {
+                            git::sync::Upstream::Tracking
+                        } else {
+                            git::sync::Upstream::Publish { remote: &remote }
+                        };
+                        git::sync::push(&path, &branch, upstream)
+                    }
+                    None => Err(git::GitError {
+                        message: "Check out a branch before pushing.".into(),
+                    }),
+                },
+            })
+            .await;
+            self.syncing.set(None);
+            match result {
+                Ok(()) => {
+                    self.error.set(None);
+                    self.toasts.push(done);
+                }
+                Err(err) => self.error.set(Some(err.message.into())),
+            }
+            self.refresh();
+        });
+    }
+
+    /// Shows every line of the diffed files, or only the changed parts again.
+    pub fn toggle_whole_file(self) {
+        self.whole_file.update(|whole| *whole = !*whole);
+        if matches!(self.shown.get_untracked(), Some(Shown::Commit { .. })) {
+            self.load_shown();
+        }
+    }
+
+    /// Folds every file of the diff to its header, or opens them all.
+    pub fn set_all_collapsed(self, collapsed: bool) {
+        if let Some(api) = self.diff_view.api::<DiffViewApi>() {
+            for file in api.files() {
+                if collapsed {
+                    api.collapse_file(file.path.to_string());
+                } else {
+                    api.expand_file(file.path.to_string());
+                }
+            }
+        }
+    }
+
+    /// The next (or previous) change in the shown diff.
+    pub fn step_hunk(self, forward: bool) {
+        if let Some(api) = self.diff_view.api::<DiffViewApi>() {
+            let next = if forward {
+                api.next_hunk()
+            } else {
+                api.previous_hunk()
+            };
+            if let Some(index) = next {
+                api.go_to_hunk(index);
+            }
+        }
+    }
+
+    pub fn toggle_diff_mode(self) {
+        self.split.update(|split| *split = !*split);
+    }
+
+    // --- Remotes --------------------------------------------------------------
+
+    pub fn active_remote_names(self) -> Vec<String> {
+        self.active_untracked()
+            .map(|repo| {
+                repo.remotes
+                    .iter()
+                    .map(|remote| remote.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Removes a remote after the user confirms.
+    pub fn remove_remote(self, name: String) {
+        let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
+            return;
+        };
+        self.task(async move {
+            if confirm(
+                format!("Remove the remote “{name}”?"),
+                "Only the local link goes; the repository on the server stays.".into(),
+                "Remove",
+                true,
+            )
+            .await
+            {
+                self.run_git(move || git::remote::remove(&repo, &name));
+            }
+        });
+    }
+
+    // --- Search ---------------------------------------------------------------
+
+    /// Shows the Search tab with its field focused.
+    pub fn focus_search(self) {
+        self.set_tab(Tab::Search);
+    }
+
+    /// Runs the search for what the field holds, after a pause while the
+    /// user is still typing.
+    pub fn schedule_search(self, debounce: bool) {
+        let search = self.search;
+        let generation = search.generation.with(|g| {
+            *g += 1;
+            *g
+        });
+        search
+            .cancel
+            .with(|cancel| cancel.store(true, Ordering::Relaxed));
+        let query = search.query.get_untracked().trim().to_string();
+        let (Some(project), false) = (self.project.get_untracked(), query.is_empty()) else {
+            batch(|| {
+                search.running.set(false);
+                search.results.set(Results::default());
+                search.searched.set(None);
+                search.error.set(None);
+                search.active.set(None);
+            });
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        search.cancel.with(|slot| *slot = cancel.clone());
+        search.running.set(true);
+        let options = search.options.get_untracked();
+        self.task(async move {
+            if debounce {
+                timer(SEARCH_DEBOUNCE).await;
+                if search.generation.with(|g| *g) != generation {
+                    return;
+                }
+            }
+            let asked = query.clone();
+            let result =
+                Self::off(move || search::search(&project, &asked, options, &cancel)).await;
+            if search.generation.with(|g| *g) != generation {
+                return;
+            }
+            batch(|| {
+                search.running.set(false);
+                let new_query = search
+                    .searched
+                    .with_untracked(|s| s.as_ref() != Some(&(query.clone(), options)));
+                match result {
+                    Ok(results) => {
+                        search.results.set(results);
+                        search.error.set(None);
+                    }
+                    Err(message) => {
+                        search.results.set(Results::default());
+                        search.error.set(Some(message.into()));
+                    }
+                }
+                search.searched.set(Some((query, options)));
+                if new_query {
+                    search.all_names.set(false);
+                    search.collapsed.set(HashSet::new());
+                    search.scroll_top.update(|n| *n += 1);
+                }
+                // The keyboard stays on its result while it is still there.
+                let hits = self.search_hits();
+                let keep = search.active.with_untracked(|active| {
+                    active.as_ref().is_some_and(|active| {
+                        !new_query && hits.iter().any(|(_, hit)| hit == active)
+                    })
+                });
+                if !keep {
+                    search.active.set(None);
+                }
+            });
+        });
+    }
+
+    pub fn toggle_search_option(self, toggle: fn(&mut Options)) {
+        self.search.options.update(toggle);
+        self.schedule_search(false);
+    }
+
+    /// Every result the keyboard can land on, top to bottom, with its row.
+    pub fn search_hits(self) -> Vec<(usize, Hit)> {
+        super::search_panel::rows(self)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ix, row)| Some((ix, super::search_panel::hit(self, row)?)))
+            .collect()
+    }
+
+    /// Moves the keyboard to the next or previous result and shows it.
+    pub fn step_search(self, forward: bool) {
+        let hits = untracked(|| self.search_hits());
+        if hits.is_empty() {
+            return;
+        }
+        let current = self.search.active.with_untracked(|active| {
+            active
+                .as_ref()
+                .and_then(|active| hits.iter().position(|(_, hit)| hit == active))
+        });
+        let next = match (current, forward) {
+            (None, true) => 0,
+            (None, false) => hits.len() - 1,
+            (Some(ix), true) => (ix + 1).min(hits.len() - 1),
+            (Some(ix), false) => ix.saturating_sub(1),
+        };
+        let (_, hit) = hits[next].clone();
+        self.open_hit(hit, false);
+    }
+
+    /// Opens the result the keyboard is on (or the first), into the editor.
+    pub fn submit_search(self) {
+        let hit = self.search.active.get_untracked().or_else(|| {
+            untracked(|| self.search_hits())
+                .into_iter()
+                .next()
+                .map(|(_, hit)| hit)
+        });
+        if let Some(hit) = hit {
+            self.open_hit(hit, true);
+        }
+    }
+
+    /// Empties the field.
+    pub fn clear_search(self) {
+        self.search.query.set(String::new());
+        self.schedule_search(false);
+    }
+
+    /// Shows a result: a file, or a file with the match selected.
+    pub fn open_hit(self, hit: Hit, focus: bool) {
+        self.search.active.set(Some(hit.clone()));
+        match hit {
+            Hit::Name(path) => {
+                self.reveal.with(|reveal| *reveal = None);
+                let shown = Shown::File(path);
+                if self.shown.get_untracked().as_ref() == Some(&shown) {
+                    if focus && let Some(api) = self.editor.api::<EditorApi>() {
+                        api.focus();
+                    }
+                } else {
+                    self.open(shown);
+                }
+            }
+            Hit::Line { path, line, first } => {
+                let loaded = self
+                    .editing
+                    .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.path == path));
+                self.reveal.with(|reveal| {
+                    *reveal = Some(Reveal {
+                        path: path.clone(),
+                        line,
+                        first,
+                        focus,
+                    })
+                });
+                if loaded {
+                    self.apply_reveal();
+                } else {
+                    self.open(Shown::File(path));
+                }
+            }
+        }
+    }
+
+    /// Selects the match a result pointed at, now that its file is in the
+    /// editor, and marks every other match of the query there.
+    pub fn apply_reveal(self) {
+        let Some(reveal) = self.reveal.with(|reveal| reveal.take()) else {
+            return;
+        };
+        let Some(api) = self.editor.api::<EditorApi>() else {
+            return;
+        };
+        let text = self.editor_text.with(|text| text.clone());
+        let Some(line_text) = text.lines().nth(reveal.line) else {
+            return;
+        };
+        let utf16 = |bytes: usize| -> u32 {
+            line_text
+                .get(..bytes.min(line_text.len()))
+                .map_or(0, |s| s.encode_utf16().count() as u32)
+        };
+        let line = reveal.line as u32;
+        let (start, end) = (utf16(reveal.first.start), utf16(reveal.first.end));
+        if !reveal.first.is_empty() {
+            let options = self.search.options.get_untracked();
+            let mut search = nsh_base::EditorSearch::new(self.search.query.get_untracked());
+            search.case_sensitive = options.case_sensitive;
+            search.whole_word = options.whole_word;
+            search.regex = options.regex;
+            self.editor_search.set(Some(search));
+        }
+        api.set_selections(vec![EditorSelection::new(
+            EditorPosition::new(line, start),
+            EditorPosition::new(line, end),
+        )]);
+        api.reveal_position(EditorPosition::new(line, start), true);
+        if reveal.focus {
+            api.focus();
+        }
+    }
+}
+
+/// Every change row of `repos` in sidebar order.
+pub fn change_selections(repos: &[Repo]) -> Vec<Selection> {
+    let mut selections = Vec::new();
+    for repo in repos {
+        for staged in [true, false] {
+            selections.extend(
+                repo.status
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        if staged {
+                            entry.staged.is_some()
+                        } else {
+                            entry.unstaged.is_some()
+                        }
+                    })
+                    .map(|entry| Selection {
+                        repo: repo.path.clone(),
+                        path: entry.path.clone(),
+                        staged,
+                    }),
+            );
+        }
+    }
+    selections
+}
+
+#[cfg(not(test))]
+fn trash_all(paths: &[PathBuf]) -> Result<(), String> {
+    trash::delete_all(paths).map_err(|err| err.to_string())
+}
+
+/// Tests delete outright instead of filling the real Trash.
+#[cfg(test)]
+fn trash_all(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        removed.map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_bytes;
+
+    #[test]
+    fn byte_counts_read_well() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(240_400), "240 KB");
+        assert_eq!(human_bytes(3_260_000), "3.3 MB");
+    }
+}

@@ -4,41 +4,34 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use nsh_core::prelude::*;
 
-use super::icons::Icons;
-use super::workspace::{BranchPromptKind, SyncKind, Workspace};
-use super::{chip, copy_text, divider, empty_state};
+use super::icons::Icon;
+use super::kit::{
+    Entry, Size, Tone, btn, c, chip, divider, empty_state, field, icon, item, line, list_row, mono,
+    sub, tip, tok, with_menu,
+};
+use super::short;
+use super::state::{BranchPromptKind, SyncKind, Ws};
+use super::workspace::menu_button;
 use crate::app::{Shown, relative_time};
 use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::Commit;
 
-fn short(hash: &str) -> &str {
-    &hash[..hash.len().min(7)]
-}
-
 /// How a decoration from `git log` reads: its name, and the color that
 /// says what it is.
-fn ref_style(name: &str, cx: &App) -> (String, Hsla) {
-    let theme = cx.theme();
+fn ref_style(name: &str) -> (String, &'static str) {
     if let Some(branch) = name.strip_prefix("HEAD -> ") {
-        (branch.to_string(), theme.list_active_border)
+        (branch.to_string(), "row-active-border")
     } else if name == "HEAD" {
-        ("HEAD".to_string(), theme.list_active_border)
+        ("HEAD".to_string(), "row-active-border")
     } else if let Some(tag) = name.strip_prefix("tag: ") {
-        (tag.to_string(), theme.yellow)
+        (tag.to_string(), "yellow")
     } else if name.contains('/') {
-        (name.to_string(), theme.muted_foreground)
+        (name.to_string(), "muted-foreground")
     } else {
-        (name.to_string(), theme.cyan)
+        (name.to_string(), "cyan")
     }
 }
 
@@ -50,679 +43,575 @@ fn now() -> i64 {
 }
 
 /// Height of one commit in the history list.
-const COMMIT_ROW: Pixels = px(48.);
+const COMMIT_ROW: f32 = 48.0;
 
-impl Workspace {
-    pub(super) fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(repo) = self.active_repo() else {
+pub fn panel(ws: Ws) -> AnyElement {
+    dynamic(move || {
+        let Some(repo) = ws.active() else {
             return empty_state(
-                Icons::GitCommitVertical,
+                Icon::GitCommitVertical,
                 "No history to show",
                 Some("Open a folder that holds a git repository.".into()),
-                cx,
-            );
+            )
+            .into_element();
         };
-        let now = now();
+        let several = ws.repos.with(|repos| repos.len() > 1);
         let repo_path = repo.path.clone();
-
-        v_flex()
+        view()
             .flex_1()
-            .min_h_0()
+            .min_h(px(0.0))
             // With several repositories, say whose history this is and let
             // the user pick another.
-            .when(self.repos.len() > 1, |this| {
-                let workspace = cx.entity().downgrade();
-                let repos: Vec<_> = self
-                    .repos
-                    .iter()
-                    .map(|repo| (repo.name.clone(), repo.path.clone()))
-                    .collect();
+            .child(several.then(|| {
                 let active = repo_path.clone();
-                this.child(
-                    h_flex().px_2().pb_1().child(
-                        Button::new("history-repo")
-                            .ghost()
-                            .small()
-                            .icon(Icons::FolderGit2)
-                            .label(repo.name.clone())
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |mut menu, _, _| {
-                                menu = menu.label("Repositories");
-                                for (name, path) in &repos {
-                                    let (workspace, target) = (workspace.clone(), path.clone());
-                                    menu = menu.item(
-                                        PopupMenuItem::new(name.clone())
-                                            .checked(*path == active)
-                                            .on_click(move |_, _, cx| {
-                                                let target = target.clone();
-                                                workspace
-                                                    .update(cx, |this, cx| {
-                                                        this.set_active_repo(target, cx)
-                                                    })
-                                                    .ok();
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
-                )
-            })
-            .when(self.history.is_empty(), |this| {
-                this.child(empty_state(
-                    Icons::GitCommitVertical,
-                    "No commits yet",
-                    Some("Commits show up here once you make the first one.".into()),
-                    cx,
-                ))
-            })
-            .when(!self.history.is_empty(), |this| {
-                let count = self.history.len();
-                this.child(
-                    uniform_list(
-                        "history-list",
-                        count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .filter_map(|ix| {
-                                    let commit = this.history.get(ix)?;
-                                    let last = ix + 1 == this.history.len() && !this.history_more;
-                                    Some(this.render_commit_row(ix, commit, last, now, cx))
+                view().flex_row().px_2().pb_1().child(menu_button(
+                    Icon::FolderGit2,
+                    repo.name.clone(),
+                    "Repository",
+                    move || {
+                        let mut entries = vec![Entry::Label("Repositories".into())];
+                        for repo in ws.repos.get_untracked() {
+                            let target = repo.path.clone();
+                            entries.push(
+                                item(repo.name.clone(), move || {
+                                    ws.set_active_repo(target.clone())
                                 })
-                                .collect::<Vec<_>>()
-                        }),
+                                .checked(repo.path == active),
+                            );
+                        }
+                        entries
+                    },
+                ))
+            }))
+            .child(dynamic(move || {
+                if ws.history.with(Vec::is_empty) {
+                    return empty_state(
+                        Icon::GitCommitVertical,
+                        "No commits yet",
+                        Some("Commits show up here once you make the first one.".into()),
                     )
-                    .flex_1()
-                    .min_h_0(),
-                )
-            })
-            .when(self.history_more, |this| {
-                this.child(
-                    h_flex()
+                    .into_element();
+                }
+                list(ws, repo_path.clone()).into_element()
+            }))
+            .child(when(
+                move || ws.history_more.get(),
+                move || {
+                    view()
+                        .flex_row()
                         .flex_none()
                         .p_2()
                         .border_t_1()
-                        .border_color(cx.theme().sidebar_border)
+                        .border_color(c("sidebar-border"))
                         .justify_center()
+                        .child(btn(
+                            Tone::Ghost,
+                            Size::Small,
+                            Some(Icon::ChevronDown),
+                            Some("Load Older Commits".into()),
+                            move || ws.load_history(true),
+                        ))
+                },
+            ))
+            .into_element()
+    })
+}
+
+fn list(ws: Ws, repo: PathBuf) -> View {
+    let now = now();
+    let count = computed(move || ws.history.with(Vec::len));
+    view().flex_1().min_h(px(0.0)).child(
+        virtual_list(
+            move || count.get(),
+            move |at| {
+                let repo = repo.clone();
+                let commit =
+                    computed(move || ws.history.with(|history| history.get(at.index()).cloned()));
+                dynamic(move || {
+                    let commit = commit.get()?;
+                    let ix = at.index();
+                    let last =
+                        ix + 1 == ws.history.with_untracked(Vec::len) && !ws.history_more.get();
+                    Some(commit_row(ws, repo.clone(), ix, commit, last, now))
+                })
+            },
+        )
+        .estimated_item_size(px(COMMIT_ROW))
+        .flex_1()
+        .test_id("history-list"),
+    )
+}
+
+fn commit_row(
+    ws: Ws,
+    repo: PathBuf,
+    ix: usize,
+    commit: Commit,
+    last: bool,
+    now: i64,
+) -> AnyElement {
+    let (shown_repo, hash) = (repo.clone(), commit.hash.clone());
+    let selected = computed(move || {
+        matches!(
+            ws.shown.get(),
+            Some(Shown::Commit { repo: r, hash: h, .. }) if h == hash && r == shown_repo
+        )
+    });
+    let selected = move || selected.get();
+    let target = Shown::Commit {
+        repo: repo.clone(),
+        hash: commit.hash.clone(),
+        subject: commit.subject.clone(),
+    };
+    let head = commit
+        .refs
+        .iter()
+        .any(|name| name == "HEAD" || name.starts_with("HEAD -> "));
+    // The line through every dot, broken off past the first and last.
+    let rail = view()
+        .absolute()
+        .left(px(17.0))
+        .w(px(2.0))
+        .bg(c("border"))
+        .top(px(if ix == 0 { COMMIT_ROW / 2.0 } else { 0.0 }))
+        // Half a row at either end of the history; none for a lone commit.
+        .h(px(match (ix == 0, last) {
+            (true, true) => 0.0,
+            (true, false) | (false, true) => COMMIT_ROW / 2.0,
+            (false, false) => COMMIT_ROW,
+        }));
+    let dot = view()
+        .absolute()
+        .left(px(13.0))
+        .top(px(COMMIT_ROW / 2.0 - 5.0))
+        .size(px(10.0))
+        .rounded_full()
+        .border_2()
+        .border_color(c(if head {
+            "row-active-border"
+        } else {
+            "muted-foreground"
+        }))
+        .bg(c(if head { "row-active-border" } else { "sidebar" }));
+    let shown_refs = commit.refs.iter().take(2).map(|name| {
+        let (name, color) = ref_style(name);
+        chip(name, color)
+    });
+    let more_refs = (commit.refs.len() > 2)
+        .then(|| chip(format!("+{}", commit.refs.len() - 2), "muted-foreground"));
+    let row = list_row(selected)
+        .relative()
+        .h(px(COMMIT_ROW))
+        .pl(px(32.0))
+        .pr_3()
+        .test_id(&format!("commit-{ix}"))
+        .label(commit.subject.clone())
+        .on_press(move || ws.open(target.clone()))
+        .child(rail)
+        .child(dot)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .child(
-                            Button::new("history-more")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ChevronDown)
-                                .label("Load Older Commits")
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.load_history(true, cx)),
+                            line(commit.subject.clone())
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(FontWeight::NORMAL)
+                                .style_when(
+                                    move || selected() || head,
+                                    |s| s.font_weight(FontWeight::MEDIUM),
                                 ),
-                        ),
+                        )
+                        .children(shown_refs)
+                        .child(more_refs),
                 )
-            })
-            .into_any_element()
-    }
-
-    fn render_commit_row(
-        &self,
-        ix: usize,
-        commit: &Commit,
-        last: bool,
-        now: i64,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let workspace = cx.entity().downgrade();
-        let theme = cx.theme();
-        let repo = self.active_repo().map(|repo| repo.path.clone());
-        let selected = matches!(
-            &self.shown,
-            Some(Shown::Commit { repo: shown_repo, hash, .. })
-                if *hash == commit.hash && Some(shown_repo) == repo.as_ref()
-        );
-        let target = repo.clone().map(|repo| Shown::Commit {
-            repo,
-            hash: commit.hash.clone(),
-            subject: commit.subject.clone(),
-        });
-        let head = commit
-            .refs
-            .iter()
-            .any(|name| name == "HEAD" || name.starts_with("HEAD -> "));
-        let accent = theme.list_active_border;
-        // The line through every dot, broken off past the first and last.
-        let line = div()
-            .absolute()
-            .left(px(19.))
-            .w(px(2.))
-            .bg(theme.border)
-            .when(ix == 0, |this| this.top(COMMIT_ROW / 2.))
-            .when(ix > 0, |this| this.top_0())
-            .when(last, |this| this.h(COMMIT_ROW / 2.))
-            .when(!last, |this| this.bottom_0());
-        let dot = div()
-            .absolute()
-            .left(px(15.))
-            .top(COMMIT_ROW / 2. - px(5.))
-            .size(px(10.))
-            .rounded_full()
-            .border_2()
-            .border_color(if head { accent } else { theme.muted_foreground })
-            .bg(if head { accent } else { theme.sidebar });
-
-        let menu = repo.map(|repo| commit_menu(workspace, repo, commit.clone()));
-        let row = h_flex()
-            .id(("commit", ix))
-            .test_support()
-            .relative()
-            .h(COMMIT_ROW)
-            .w_full()
-            .pl(px(34.))
-            .pr_3()
-            .cursor_pointer()
-            .map(|this| super::selected_row(this, selected, cx))
-            .when(!selected, |this| {
-                this.hover(|this| this.bg(theme.list_hover))
-            })
-            .child(line)
-            .child(dot)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .when(selected || head, |this| {
-                                        this.font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .child(commit.subject.clone()),
-                            )
-                            .children(commit.refs.iter().take(2).map(|name| {
-                                let (name, color) = ref_style(name, cx);
-                                chip(name, color)
-                            }))
-                            .when(commit.refs.len() > 2, |this| {
-                                this.child(chip(
-                                    format!("+{}", commit.refs.len() - 2),
-                                    theme.muted_foreground,
-                                ))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .child(commit.short_hash.clone()),
-                            )
-                            .child(div().min_w_0().truncate().child(format!(
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(commit.short_hash.clone())
+                                .text_xs()
+                                .font_family(mono())
+                                .text_color(c("muted-foreground")),
+                        )
+                        .child(
+                            line(format!(
                                 "{} · {}",
                                 commit.author,
                                 relative_time(commit.timestamp, now)
-                            ))),
-                    ),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(target) = target.clone() {
-                    this.open(target, window, cx);
-                }
-            }));
-        match menu {
-            Some(menu) => row.context_menu(menu).into_any_element(),
-            None => row.into_any_element(),
-        }
-    }
+                            ))
+                            .text_xs()
+                            .text_color(c("muted-foreground")),
+                        ),
+                ),
+        );
+    with_menu(row, move || commit_menu(ws, repo.clone(), commit.clone())).into_element()
+}
 
-    pub(super) fn checkout_commit(&mut self, repo: PathBuf, hash: String, cx: &mut Context<Self>) {
-        self.run_git(cx, move || git::branch::checkout_detached(&repo, &hash));
-    }
+/// The right-click menu of a commit in the history.
+fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
+    let act = |f: fn(Ws, PathBuf, String)| {
+        let (repo, hash) = (repo.clone(), commit.hash.clone());
+        move || f(ws, repo.clone(), hash.clone())
+    };
+    let (hash, subject) = (commit.hash.clone(), commit.subject.clone());
+    vec![
+        item(
+            "Check Out",
+            act(|ws, repo, hash| ws.checkout_commit(repo, hash)),
+        )
+        .icon(Icon::GitCommitHorizontal),
+        item(
+            "New Branch from Here…",
+            act(|ws, repo, hash| ws.branch_from_commit(repo, hash)),
+        )
+        .icon(Icon::GitBranchPlus),
+        Entry::Separator,
+        item(
+            "Soft Reset to Here",
+            act(|ws, repo, hash| ws.reset_to(repo, hash, ResetMode::Soft)),
+        )
+        .icon(Icon::Undo2),
+        item(
+            "Hard Reset to Here…",
+            act(|ws, repo, hash| ws.reset_to(repo, hash, ResetMode::Hard)),
+        )
+        .icon(Icon::TriangleAlert),
+        Entry::Separator,
+        item("Copy Hash", move || set_clipboard(hash.clone())).icon(Icon::Copy),
+        item("Copy Message", move || set_clipboard(subject.clone())),
+    ]
+}
 
-    pub(super) fn branch_from_commit(
-        &mut self,
-        repo: PathBuf,
-        hash: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_active_repo(repo, cx);
-        self.begin_branch_prompt(BranchPromptKind::Create { start: Some(hash) }, window, cx);
-    }
-
-    /// The shown commit's message and actions, above its diff.
-    pub(super) fn render_commit_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Some(Shown::Commit {
-            repo,
-            hash,
-            subject,
-        }) = &self.shown
-        else {
-            return None;
-        };
-        let theme = cx.theme();
-        let details = self
-            .history
+/// The shown commit's message and actions, above its diff.
+pub fn commit_bar(ws: Ws) -> Option<View> {
+    let Some(Shown::Commit {
+        repo,
+        hash,
+        subject,
+    }) = ws.shown.get()
+    else {
+        return None;
+    };
+    let details = ws.history.with_untracked(|history| {
+        history
             .iter()
-            .find(|commit| commit.hash == *hash)
+            .find(|commit| commit.hash == hash)
             .map(|commit| {
                 format!(
                     "{} · {}",
                     commit.author,
                     relative_time(commit.timestamp, now())
                 )
-            });
-        let checkout = (repo.clone(), hash.clone());
-        let branch_from = (repo.clone(), hash.clone());
-        let soft = (repo.clone(), hash.clone());
-        let hard = (repo.clone(), hash.clone());
-        let copied = hash.clone();
-
-        Some(
-            h_flex()
-                .flex_none()
-                .px_3()
-                .py_2()
-                .gap_3()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.sidebar)
-                .child(
-                    div()
-                        .flex_none()
-                        .p_1p5()
-                        .rounded(theme.radius)
-                        .bg(theme.list_active)
-                        .child(
-                            Icon::new(Icons::GitCommitHorizontal)
-                                .small()
-                                .text_color(theme.list_active_border),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(subject.clone()),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(
-                                    Button::new("copy-hash")
-                                        .ghost()
-                                        .xsmall()
-                                        .compact()
-                                        .icon(IconName::Copy)
-                                        .label(short(hash).to_string())
-                                        .tooltip("Copy Full Hash")
-                                        .on_click(move |_, _, cx| copy_text(copied.clone(), cx)),
-                                )
-                                .children(
-                                    details
-                                        .map(|details| div().min_w_0().truncate().child(details)),
+            })
+    });
+    let checkout = (repo.clone(), hash.clone());
+    let branch_from = (repo.clone(), hash.clone());
+    let soft = (repo.clone(), hash.clone());
+    let hard = (repo, hash.clone());
+    let copied = hash.clone();
+    Some(
+        view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .border_b_1()
+            .border_color(c("border"))
+            .bg(c("sidebar"))
+            .child(
+                view()
+                    .flex_none()
+                    .p_1p5()
+                    .rounded(px(6.0))
+                    .bg(c("row-active"))
+                    .child(icon(
+                        Icon::GitCommitHorizontal,
+                        15.0,
+                        c("row-active-border"),
+                    )),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_0p5()
+                    .child(
+                        line(subject)
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .selectable(true),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(tip(
+                                btn(
+                                    Tone::Ghost,
+                                    Size::Tiny,
+                                    Some(Icon::Copy),
+                                    Some(short(&hash).to_string().into()),
+                                    move || set_clipboard(copied.clone()),
                                 ),
-                        ),
-                )
-                .child(
-                    Button::new("checkout-commit")
-                        .small()
-                        .outline()
-                        .label("Check Out")
-                        .tooltip("Put the files back to this commit, on no branch")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let (repo, hash) = checkout.clone();
-                            this.checkout_commit(repo, hash, cx);
-                        })),
-                )
-                .child(
-                    Button::new("branch-from-commit")
-                        .small()
-                        .outline()
-                        .icon(Icons::GitBranchPlus)
-                        .label("New Branch…")
-                        .tooltip("Start a branch at this commit")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let (repo, hash) = branch_from.clone();
-                            this.branch_from_commit(repo, hash, window, cx);
-                        })),
-                )
-                .child(divider(cx))
-                .child(
-                    Button::new("reset-soft")
-                        .small()
-                        .ghost()
-                        .label("Soft Reset")
-                        .tooltip("Move the branch here and keep later changes staged")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let (repo, hash) = soft.clone();
-                            this.reset_to(repo, hash, ResetMode::Soft, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("reset-hard")
-                        .small()
-                        .danger()
-                        .outline()
-                        .label("Hard Reset")
-                        .tooltip("Move the branch here and discard all later changes")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let (repo, hash) = hard.clone();
-                            this.reset_to(repo, hash, ResetMode::Hard, window, cx);
-                        })),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The name field shown while a branch is being created or renamed.
-    pub(super) fn render_branch_prompt_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let prompt = self.branch_prompt.as_ref()?;
-        let theme = cx.theme();
-        let (title, confirm) = match &prompt.kind {
-            BranchPromptKind::Create { start: Some(hash) } => {
-                (format!("New branch at {}", short(hash)), "Create Branch")
-            }
-            BranchPromptKind::Create { start: None } => ("New branch".to_string(), "Create Branch"),
-            BranchPromptKind::Rename { old } => (format!("Rename “{old}” to"), "Rename Branch"),
-        };
-        let icon = match prompt.kind {
-            BranchPromptKind::Create { .. } => Icons::GitBranchPlus,
-            BranchPromptKind::Rename { .. } => Icons::Pencil,
-        };
-        Some(
-            h_flex()
-                .flex_none()
-                .m_2()
-                .mb_0()
-                .pl_3()
-                .pr_1p5()
-                .py_1p5()
-                .gap_2()
-                .rounded(theme.radius)
-                .bg(theme.list_active)
-                .border_1()
-                .border_color(theme.list_active_border.opacity(0.45))
-                .child(Icon::new(icon).small().text_color(theme.list_active_border))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(div().flex_1().child(Input::new(&self.branch_input).small()))
-                .child(
-                    Button::new("cancel-branch")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.branch_prompt = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("submit-branch")
-                        .primary()
-                        .small()
-                        .label(confirm)
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_branch_prompt(cx))),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// The active repository's branch, opening the list of branches.
-    pub(super) fn render_branch_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let repo = self.active_repo()?;
-        let theme = cx.theme();
-        let status = &repo.status;
-        let label = match (&status.branch, &status.head) {
-            (Some(branch), _) => branch.clone(),
-            (None, Some(head)) => format!("detached {}", short(head)),
-            (None, None) => "no commits".to_string(),
-        };
-        let label = if self.repos.len() > 1 {
-            format!("{} · {label}", repo.name)
-        } else {
-            label
-        };
-        let branches = repo.branches.clone();
-        let path = repo.path.clone();
-        let workspace = cx.entity().downgrade();
-
-        Some(
-            Button::new("branch-menu")
-                .ghost()
-                .small()
-                .icon(Icon::new(Icons::GitBranch).text_color(theme.muted_foreground))
-                .label(label)
-                .dropdown_caret(true)
-                .tooltip("Switch Branch")
-                .dropdown_menu(move |mut menu, window, cx| {
-                    if !branches.is_empty() {
-                        menu = menu.label("Branches");
-                    }
-                    for branch in &branches {
-                        let (workspace, repo) = (workspace.clone(), path.clone());
-                        let name = branch.name.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(branch.name.clone())
-                                .checked(branch.current)
-                                .on_click(move |_, _, cx| {
-                                    let (repo, name) = (repo.clone(), name.clone());
-                                    workspace
-                                        .update(cx, |this, cx| {
-                                            this.run_git(cx, move || {
-                                                git::branch::switch(&repo, &name)
-                                            })
-                                        })
-                                        .ok();
-                                }),
-                        );
-                    }
-                    if !branches.is_empty() {
-                        menu = menu.separator();
-                    }
-                    let creator = workspace.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("New Branch…")
-                            .icon(Icons::GitBranchPlus)
-                            .on_click(move |_, window, cx| {
-                                creator
-                                    .update(cx, |this, cx| {
-                                        this.begin_branch_prompt(
-                                            BranchPromptKind::Create { start: None },
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .ok();
-                            }),
-                    );
-                    if let Some(current) = branches.iter().find(|branch| branch.current) {
-                        let (renamer, old) = (workspace.clone(), current.name.clone());
-                        menu = menu.item(
-                            PopupMenuItem::new("Rename Current Branch…")
-                                .icon(Icons::Pencil)
-                                .on_click(move |_, window, cx| {
-                                    let old = old.clone();
-                                    renamer
-                                        .update(cx, |this, cx| {
-                                            this.begin_branch_prompt(
-                                                BranchPromptKind::Rename { old },
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                        .ok();
-                                }),
-                        );
-                    }
-                    // The checked-out branch cannot be deleted, so it is not offered.
-                    let others: Vec<_> = branches
-                        .iter()
-                        .filter(|branch| !branch.current)
-                        .map(|branch| branch.name.clone())
-                        .collect();
-                    if !others.is_empty() {
-                        let (workspace, repo) = (workspace.clone(), path.clone());
-                        menu = menu.submenu_with_icon(
-                            Some(Icons::Trash.into()),
-                            "Delete Branch",
-                            window,
-                            cx,
-                            move |mut menu, _, _| {
-                                for name in &others {
-                                    let (workspace, repo) = (workspace.clone(), repo.clone());
-                                    let name = name.clone();
-                                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                                        move |_, _, cx| {
-                                            let (repo, name) = (repo.clone(), name.clone());
-                                            workspace
-                                                .update(cx, |this, cx| {
-                                                    this.run_git(cx, move || {
-                                                        git::branch::delete(&repo, &name)
-                                                    })
-                                                })
-                                                .ok();
-                                        },
-                                    ));
-                                }
-                                menu
-                            },
-                        );
-                    }
-                    menu
-                })
-                .into_any_element(),
-        )
-    }
-
-    /// Fetch, Pull and Push for the active repository; none without a
-    /// remote. Pull and Push stand out when there is something to move.
-    pub(super) fn render_sync_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(repo) = self.active_repo() else {
-            return Vec::new();
-        };
-        if repo.remotes.is_empty() {
-            return Vec::new();
-        }
-        let status = &repo.status;
-        let busy = self.syncing.is_some();
-        let button = |kind: SyncKind, id: &'static str, icon: Icons, count: u32| {
-            let label = match (kind, count) {
-                (SyncKind::Fetch, _) => None,
-                (SyncKind::Pull, 0) => Some("Pull".to_string()),
-                (SyncKind::Push, 0) => Some("Push".to_string()),
-                (SyncKind::Pull, n) => Some(format!("Pull {n}")),
-                (_, n) => Some(format!("Push {n}")),
-            };
-            let tooltip = match kind {
-                SyncKind::Fetch => "Fetch from the remote (⌘⇧F)",
-                SyncKind::Pull => "Pull, fast-forward only (⌘⇧L)",
-                SyncKind::Push => "Push the current branch (⌘⇧P)",
-            };
-            Button::new(id)
-                .small()
-                .icon(icon)
-                .map(|this| {
-                    if count > 0 {
-                        this.primary()
-                    } else {
-                        this.ghost()
-                    }
-                })
-                .when_some(label, |this, label| this.label(label))
-                .loading(self.syncing == Some(kind))
-                .disabled(busy)
-                .tooltip(tooltip)
-                .on_click(cx.listener(move |this, _, _, cx| this.sync(kind, cx)))
-                .into_any_element()
-        };
-        vec![
-            button(SyncKind::Fetch, "fetch", Icons::RefreshCw, 0),
-            button(
-                SyncKind::Pull,
-                "pull",
-                Icons::ArrowDownToLine,
-                status.behind,
-            ),
-            button(SyncKind::Push, "push", Icons::ArrowUpFromLine, status.ahead),
-        ]
-    }
+                                "Copy Full Hash",
+                            ))
+                            .child(details.map(|details| {
+                                line(details).text_xs().text_color(c("muted-foreground"))
+                            })),
+                    ),
+            )
+            .child(tip(
+                btn(
+                    Tone::Outline,
+                    Size::Small,
+                    None,
+                    Some("Check Out".into()),
+                    move || {
+                        let (repo, hash) = checkout.clone();
+                        ws.checkout_commit(repo, hash);
+                    },
+                ),
+                "Put the files back to this commit, on no branch",
+            ))
+            .child(tip(
+                btn(
+                    Tone::Outline,
+                    Size::Small,
+                    Some(Icon::GitBranchPlus),
+                    Some("New Branch…".into()),
+                    move || {
+                        let (repo, hash) = branch_from.clone();
+                        ws.branch_from_commit(repo, hash);
+                    },
+                ),
+                "Start a branch at this commit",
+            ))
+            .child(divider())
+            .child(tip(
+                btn(
+                    Tone::Ghost,
+                    Size::Small,
+                    None,
+                    Some("Soft Reset".into()),
+                    move || {
+                        let (repo, hash) = soft.clone();
+                        ws.reset_to(repo, hash, ResetMode::Soft);
+                    },
+                ),
+                "Move the branch here and keep later changes staged",
+            ))
+            .child(tip(
+                btn(
+                    Tone::DangerOutline,
+                    Size::Small,
+                    None,
+                    Some("Hard Reset".into()),
+                    move || {
+                        let (repo, hash) = hard.clone();
+                        ws.reset_to(repo, hash, ResetMode::Hard);
+                    },
+                ),
+                "Move the branch here and discard all later changes",
+            )),
+    )
 }
 
-/// The right-click menu of a commit in the history.
-fn commit_menu(
-    workspace: WeakEntity<Workspace>,
-    repo: PathBuf,
-    commit: Commit,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
-        let act = |f: fn(&mut Workspace, PathBuf, String, &mut Window, &mut Context<Workspace>)| {
-            let (workspace, repo, hash) = (workspace.clone(), repo.clone(), commit.hash.clone());
-            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                workspace
-                    .update(cx, |this, cx| {
-                        f(this, repo.clone(), hash.clone(), window, cx)
-                    })
-                    .ok();
+/// The name field shown while a branch is being created or renamed.
+pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
+    let prompt = ws.branch_prompt.get()?;
+    let (title, confirm) = match &prompt.kind {
+        BranchPromptKind::Create { start: Some(hash) } => {
+            (format!("New branch at {}", short(hash)), "Create Branch")
+        }
+        BranchPromptKind::Create { start: None } => ("New branch".to_string(), "Create Branch"),
+        BranchPromptKind::Rename { old } => (format!("Rename “{old}” to"), "Rename Branch"),
+    };
+    let which = match prompt.kind {
+        BranchPromptKind::Create { .. } => Icon::GitBranchPlus,
+        BranchPromptKind::Rename { .. } => Icon::Pencil,
+    };
+    let name = element_ref();
+    // The field takes the keyboard as it shows.
+    set_timeout(std::time::Duration::from_millis(50), move || name.focus());
+    Some(
+        view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .m_2()
+            .mb_0()
+            .pl_3()
+            .pr_1p5()
+            .py_1p5()
+            .gap_2()
+            .rounded(px(7.0))
+            .bg(c("row-active"))
+            .border_1()
+            .border_color(move || tok("row-active-border").opacity(0.45))
+            .child(icon(which, 15.0, c("row-active-border")))
+            .child(text(title).text_sm().font_weight(FontWeight::MEDIUM))
+            .child(
+                field(ws.branch_name, "Branch name")
+                    .element_ref(&name)
+                    .test_id("branch-name")
+                    .label("Branch name")
+                    .on_submit(move |_: &str| ws.submit_branch_prompt())
+                    .flex_1()
+                    .h(px(26.0)),
+            )
+            .child(btn(
+                Tone::Ghost,
+                Size::Small,
+                None,
+                Some("Cancel".into()),
+                move || ws.branch_prompt.set(None),
+            ))
+            .child(btn(
+                Tone::Primary,
+                Size::Small,
+                None,
+                Some(confirm.into()),
+                move || ws.submit_branch_prompt(),
+            )),
+    )
+}
+
+/// The active repository's branch, opening the list of branches.
+pub fn branch_menu(ws: Ws) -> Option<AnyElement> {
+    let repo = ws.active()?;
+    let status = &repo.status;
+    let label = match (&status.branch, &status.head) {
+        (Some(branch), _) => branch.clone(),
+        (None, Some(head)) => format!("detached {}", short(head)),
+        (None, None) => "no commits".to_string(),
+    };
+    let label = if ws.repos.with(|repos| repos.len() > 1) {
+        format!("{} · {label}", repo.name)
+    } else {
+        label
+    };
+    let branches = repo.branches.clone();
+    let path = repo.path.clone();
+    Some(menu_button(
+        Icon::GitBranch,
+        label,
+        "Switch Branch",
+        move || {
+            let mut entries = Vec::new();
+            if !branches.is_empty() {
+                entries.push(Entry::Label("Branches".into()));
             }
-        };
-        let (hash, subject) = (commit.hash.clone(), commit.subject.clone());
-        menu.item(
-            PopupMenuItem::new("Check Out")
-                .icon(Icons::GitCommitHorizontal)
-                .on_click(act(|this, repo, hash, _, cx| {
-                    this.checkout_commit(repo, hash, cx)
-                })),
-        )
-        .item(
-            PopupMenuItem::new("New Branch from Here…")
-                .icon(Icons::GitBranchPlus)
-                .on_click(act(|this, repo, hash, window, cx| {
-                    this.branch_from_commit(repo, hash, window, cx)
-                })),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new("Soft Reset to Here")
-                .icon(IconName::Undo2)
-                .on_click(act(|this, repo, hash, window, cx| {
-                    this.reset_to(repo, hash, ResetMode::Soft, window, cx)
-                })),
-        )
-        .item(
-            PopupMenuItem::new("Hard Reset to Here…")
-                .icon(IconName::TriangleAlert)
-                .on_click(act(|this, repo, hash, window, cx| {
-                    this.reset_to(repo, hash, ResetMode::Hard, window, cx)
-                })),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new("Copy Hash")
-                .icon(IconName::Copy)
-                .on_click(move |_, _, cx| copy_text(hash.clone(), cx)),
-        )
-        .item(
-            PopupMenuItem::new("Copy Message")
-                .on_click(move |_, _, cx| copy_text(subject.clone(), cx)),
-        )
+            for branch in &branches {
+                let (repo, name) = (path.clone(), branch.name.clone());
+                entries.push(
+                    item(branch.name.clone(), move || {
+                        let (repo, name) = (repo.clone(), name.clone());
+                        ws.run_git(move || git::branch::switch(&repo, &name))
+                    })
+                    .checked(branch.current),
+                );
+            }
+            if !branches.is_empty() {
+                entries.push(Entry::Separator);
+            }
+            entries.push(
+                item("New Branch…", move || {
+                    ws.begin_branch_prompt(BranchPromptKind::Create { start: None })
+                })
+                .icon(Icon::GitBranchPlus),
+            );
+            if let Some(current) = branches.iter().find(|branch| branch.current) {
+                let old = current.name.clone();
+                entries.push(
+                    item("Rename Current Branch…", move || {
+                        ws.begin_branch_prompt(BranchPromptKind::Rename { old: old.clone() })
+                    })
+                    .icon(Icon::Pencil),
+                );
+            }
+            // The checked-out branch cannot be deleted, so it is not offered.
+            let others: Vec<Entry> = branches
+                .iter()
+                .filter(|branch| !branch.current)
+                .map(|branch| {
+                    let (repo, name) = (path.clone(), branch.name.clone());
+                    item(branch.name.clone(), move || {
+                        let (repo, name) = (repo.clone(), name.clone());
+                        ws.run_git(move || git::branch::delete(&repo, &name))
+                    })
+                })
+                .collect();
+            if !others.is_empty() {
+                entries.push(sub("Delete Branch", others).icon(Icon::Trash));
+            }
+            entries
+        },
+    ))
+}
+
+/// Fetch, Pull and Push for the active repository; none without a
+/// remote. Pull and Push stand out when there is something to move.
+pub fn sync_buttons(ws: Ws) -> Option<View> {
+    let repo = ws.active()?;
+    if repo.remotes.is_empty() {
+        return None;
     }
+    let status = &repo.status;
+    let button = |kind: SyncKind, which: Icon, count: u32| {
+        let label: Option<SharedString> = match (kind, count) {
+            (SyncKind::Fetch, _) => None,
+            (SyncKind::Pull, 0) => Some("Pull".into()),
+            (SyncKind::Push, 0) => Some("Push".into()),
+            (SyncKind::Pull, n) => Some(format!("Pull {n}").into()),
+            (_, n) => Some(format!("Push {n}").into()),
+        };
+        let hint = match kind {
+            SyncKind::Fetch => "Fetch from the remote (⌘⇧F)",
+            SyncKind::Pull => "Pull, fast-forward only (⌘⇧L)",
+            SyncKind::Push => "Push the current branch (⌘⇧P)",
+        };
+        let tone = if count > 0 {
+            Tone::Primary
+        } else {
+            Tone::Ghost
+        };
+        let busy = move || ws.syncing.get() == Some(kind);
+        tip(
+            btn(tone, Size::Small, Some(which), label, move || ws.sync(kind))
+                .disabled(move || ws.syncing.get().is_some())
+                .label(match kind {
+                    SyncKind::Fetch => "Fetch",
+                    SyncKind::Pull => "Pull",
+                    SyncKind::Push => "Push",
+                })
+                .style_when(busy, |s| s.opacity(0.6)),
+            hint,
+        )
+        .window_drag(false)
+    };
+    Some(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(move || tok("secondary").opacity(0.6))
+            .child(button(SyncKind::Fetch, Icon::RefreshCw, 0))
+            .child(button(SyncKind::Pull, Icon::ArrowDownToLine, status.behind))
+            .child(button(SyncKind::Push, Icon::ArrowUpFromLine, status.ahead)),
+    )
 }

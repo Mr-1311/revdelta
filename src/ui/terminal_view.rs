@@ -1,337 +1,343 @@
-//! The terminal panel under the main pane: draws the shell's screen and
-//! turns keys, the mouse and the clipboard into what the shell expects.
+//! The terminal panel under the main pane: draws the shell's screen on a
+//! canvas and turns keys, the mouse and the clipboard into what the shell
+//! expects.
+//!
+//! NSH has no raw key events for plain views, so a hidden text input holds
+//! the keyboard focus: what it receives as text goes to the shell, and while
+//! it is focused the keys a shell needs (arrows, Control letters, Tab, ...)
+//! are bound to send their bytes.
 
-use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use alacritty_terminal::grid::{Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use nsh_base::input;
+use nsh_core::keymap::When;
+use nsh_core::prelude::*;
 
-use super::actions;
+use super::icons::Icon;
+use super::kit::{Size as BtnSize, Tone, btn, c, icon, icon_button, tok};
+use super::state::Ws;
 use crate::app::display_name;
 use crate::terminal::{Key, Size, TermMode, Terminal, TerminalEvent, key_bytes, paste_bytes};
 
-actions!(
-    terminal,
-    [SendEscape, SendTab, SendBackTab, Copy, Paste, Clear]
-);
-
-pub fn init(cx: &mut App) {
-    let context = Some("Terminal");
-    cx.bind_keys([
-        // Keys the window binds for itself belong to the shell in here.
-        KeyBinding::new("escape", SendEscape, context),
-        KeyBinding::new("tab", SendTab, context),
-        KeyBinding::new("shift-tab", SendBackTab, context),
-        KeyBinding::new("cmd-c", Copy, context),
-        KeyBinding::new("cmd-v", Paste, context),
-        KeyBinding::new("cmd-k", Clear, context),
-        KeyBinding::new("ctrl-shift-c", Copy, context),
-        KeyBinding::new("ctrl-shift-v", Paste, context),
-    ]);
+thread_local! {
+    /// The session whose input has the keyboard focus, for the menu bar's
+    /// Copy and Paste.
+    static FOCUSED: std::cell::Cell<Option<Session>> = const { std::cell::Cell::new(None) };
+    /// The session made last.
+    static NEWEST: std::cell::Cell<Option<Session>> = const { std::cell::Cell::new(None) };
 }
 
-/// Where the grid was last drawn, for turning mouse positions into cells.
-#[derive(Debug, Clone, Copy)]
-struct Layout {
-    origin: Point<Pixels>,
-    cell: Size2,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Size2 {
-    width: Pixels,
-    height: Pixels,
-}
-
-pub struct TerminalView {
-    terminal: Option<Terminal>,
-    /// The project folder the shell started in.
-    cwd: PathBuf,
-    title: Option<SharedString>,
-    error: Option<SharedString>,
-    focus_handle: FocusHandle,
-    layout: Rc<Cell<Option<Layout>>>,
-    /// Scroll left over from wheel deltas smaller than a line.
-    scroll_rest: f32,
-    selecting: bool,
-    _events: Option<Task<()>>,
-}
-
-impl TerminalView {
-    pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
-        let mut this = Self {
-            terminal: None,
-            cwd,
-            title: None,
-            error: None,
-            focus_handle: cx.focus_handle(),
-            layout: Rc::new(Cell::new(None)),
-            scroll_rest: 0.,
-            selecting: false,
-            _events: None,
-        };
-        this.start(cx);
-        this
+/// Types `text` and Return in the newest terminal, for the debug demo.
+#[cfg(debug_assertions)]
+pub fn run_command(text: &str) {
+    if let Some(session) = NEWEST.with(|newest| newest.get()) {
+        session.write(format!("{text}\r").into_bytes());
     }
+}
 
-    pub fn cwd(&self) -> &std::path::Path {
-        &self.cwd
-    }
+/// Copies the focused terminal's selection; false when no terminal has the
+/// keyboard focus.
+pub fn copy_selection() -> bool {
+    FOCUSED
+        .with(|focused| focused.get())
+        .map(Session::copy)
+        .is_some()
+}
 
-    pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.focus_handle.focus(window, cx);
-    }
+/// Pastes into the focused terminal; false when no terminal has the
+/// keyboard focus.
+pub fn paste_clipboard() -> bool {
+    FOCUSED
+        .with(|focused| focused.get())
+        .map(Session::paste)
+        .is_some()
+}
 
-    /// Types `text` and Return, for the debug demo.
-    #[cfg(debug_assertions)]
-    pub fn run_command(&self, text: &str) {
-        self.write(format!("{text}\r").into_bytes());
+/// Text size of the grid.
+const FONT_SIZE: f32 = 13.0;
+/// Space between the grid and the panel's edges.
+const PAD_X: f32 = 8.0;
+const PAD_Y: f32 = 4.0;
+
+/// The shell, its screen, and what the panel shows about it.
+#[derive(Clone, Copy)]
+struct Session {
+    cwd: Stored<PathBuf>,
+    terminal: Stored<Option<Terminal>>,
+    events: Stored<Option<Spawned<()>>>,
+    /// Bumped whenever the screen changed, to draw it again.
+    tick: Signal<u64>,
+    title: Signal<Option<SharedString>>,
+    error: Signal<Option<SharedString>>,
+    running: Signal<bool>,
+    /// A cell's size in points, measured from the font.
+    cell: Signal<(f32, f32)>,
+    focused: Signal<bool>,
+    /// The last press, to count double and triple clicks.
+    last_press: Stored<(f64, u32)>,
+    input: ElementRef,
+    /// The hidden input's text, emptied as soon as it is sent.
+    typed: Signal<String>,
+}
+
+impl Session {
+    fn redraw(self) {
+        self.tick.update(|tick| *tick = tick.wrapping_add(1));
     }
 
     /// Starts (or restarts) the shell.
-    fn start(&mut self, cx: &mut Context<Self>) {
-        // The real size arrives with the first frame.
+    fn start(self) {
+        // The real size comes with the first layout.
+        let (width, height) = self.cell.get_untracked();
         let size = Size {
             columns: 80,
             lines: 24,
-            cell_width: 8,
-            cell_height: 16,
+            cell_width: width as u16,
+            cell_height: height as u16,
         };
-        self.title = None;
-        match Terminal::spawn(&self.cwd, size) {
+        self.title.set(None);
+        let cwd = self.cwd.with(|cwd| cwd.clone());
+        match Terminal::spawn(&cwd, size) {
             Ok((terminal, events)) => {
-                self.terminal = Some(terminal);
-                self.error = None;
-                self._events = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        // Tests poll: their scheduler refuses wakeups that
-                        // come from the PTY reader's thread.
-                        let event = if cfg!(test) {
-                            match events.try_recv() {
-                                Ok(event) => event,
-                                Err(async_channel::TryRecvError::Empty) => {
-                                    cx.background_executor()
-                                        .timer(std::time::Duration::from_millis(10))
-                                        .await;
-                                    continue;
-                                }
-                                Err(_) => break,
-                            }
-                        } else {
-                            match events.recv().await {
-                                Ok(event) => event,
-                                Err(_) => break,
-                            }
-                        };
-                        let Ok(()) = this.update(cx, |this, cx| this.handle_event(event, cx))
-                        else {
-                            break;
-                        };
+                self.terminal.with(|slot| *slot = Some(terminal));
+                self.error.set(None);
+                self.running.set(true);
+                let task = spawn(async move {
+                    while let Ok(event) = events.recv().await {
+                        self.handle(event);
                     }
-                }));
+                });
+                if let Some(old) = self.events.with(|slot| slot.replace(task)) {
+                    old.cancel();
+                }
             }
             Err(err) => {
-                self.terminal = None;
-                self.error = Some(format!("Could not start a shell: {err}").into());
+                self.terminal.with(|slot| *slot = None);
+                self.running.set(false);
+                self.error
+                    .set(Some(format!("Could not start a shell: {err}").into()));
             }
         }
-        cx.notify();
+        self.redraw();
     }
 
-    fn handle_event(&mut self, event: TerminalEvent, cx: &mut Context<Self>) {
-        let Some(terminal) = &self.terminal else {
-            return;
-        };
+    fn handle(self, event: TerminalEvent) {
         match event {
-            TerminalEvent::Wakeup | TerminalEvent::MouseCursorDirty => cx.notify(),
-            TerminalEvent::Title(title) => {
-                self.title = Some(title.into());
-                cx.notify();
-            }
-            TerminalEvent::ResetTitle => {
-                self.title = None;
-                cx.notify();
-            }
-            TerminalEvent::PtyWrite(text) => terminal.write(text.into_bytes()),
-            TerminalEvent::ClipboardStore(_, text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text))
-            }
+            TerminalEvent::Wakeup | TerminalEvent::MouseCursorDirty => self.redraw(),
+            TerminalEvent::Title(title) => self.title.set(Some(title.into())),
+            TerminalEvent::ResetTitle => self.title.set(None),
+            TerminalEvent::PtyWrite(text) => self.write(text.into_bytes()),
+            TerminalEvent::ClipboardStore(_, text) => set_clipboard(text),
             TerminalEvent::ClipboardLoad(_, format) => {
-                let text = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .unwrap_or_default();
-                terminal.write(format(&text).into_bytes());
+                spawn(async move {
+                    let text = clipboard_string().await;
+                    self.write(format(&text).into_bytes());
+                });
             }
             TerminalEvent::TextAreaSizeRequest(format) => {
-                terminal.write(format(terminal.size().into()).into_bytes())
+                let reply = self.with(|terminal| format(terminal.size().into()));
+                if let Some(reply) = reply {
+                    self.write(reply.into_bytes());
+                }
             }
             TerminalEvent::ColorRequest(index, format) => {
-                let palette = Palette::new(cx.theme());
-                let color = terminal.with_term(|term| term.colors()[index]);
-                let rgb = color.unwrap_or_else(|| palette.rgb_at(index));
-                terminal.write(format(rgb).into_bytes());
+                let palette = Palette::now();
+                let reply = self.with(|terminal| {
+                    let color = terminal.with_term(|term| term.colors()[index]);
+                    format(color.unwrap_or_else(|| palette.rgb_at(index)))
+                });
+                if let Some(reply) = reply {
+                    self.write(reply.into_bytes());
+                }
             }
             TerminalEvent::Exit | TerminalEvent::ChildExit(_) => {
-                self.terminal = None;
-                self._events = None;
-                cx.notify();
+                self.terminal.with(|slot| *slot = None);
+                self.running.set(false);
+                self.redraw();
             }
             TerminalEvent::Bell | TerminalEvent::CursorBlinkingChange => {}
         }
     }
 
-    fn write(&self, bytes: Vec<u8>) {
-        if let Some(terminal) = &self.terminal {
-            terminal.write(bytes);
-        }
+    fn with<R>(self, f: impl FnOnce(&Terminal) -> R) -> Option<R> {
+        self.terminal.with(|terminal| terminal.as_ref().map(f))
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
-        // ⌘ shortcuts are the app's.
-        if modifiers.platform {
-            return;
-        }
-        let app_cursor = self.terminal.as_ref().is_some_and(|terminal| {
-            terminal.with_term(|term| term.mode().contains(TermMode::APP_CURSOR))
-        });
+    fn write(self, bytes: Vec<u8>) {
+        self.with(|terminal| terminal.write(bytes));
+    }
+
+    fn app_cursor(self) -> bool {
+        self.with(|terminal| terminal.with_term(|term| term.mode().contains(TermMode::APP_CURSOR)))
+            .unwrap_or(false)
+    }
+
+    /// Sends the key named `name` as xterm would.
+    fn send(self, name: &str, ctrl: bool, alt: bool, shift: bool) {
         let key = Key {
-            name: &keystroke.key,
-            text: keystroke.key_char.as_deref(),
-            ctrl: modifiers.control,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
-            app_cursor,
+            name,
+            text: None,
+            ctrl,
+            alt,
+            shift,
+            app_cursor: self.app_cursor(),
         };
         if let Some(bytes) = key_bytes(key) {
             self.clear_selection();
             self.write(bytes);
-            cx.stop_propagation();
-            cx.notify();
         }
     }
 
-    fn send(&mut self, name: &str, shift: bool, cx: &mut Context<Self>) {
-        if let Some(bytes) = key_bytes(Key {
-            name,
-            shift,
-            ..Key::default()
-        }) {
-            self.write(bytes);
-            cx.notify();
-        }
-    }
-
-    fn clear_selection(&self) {
-        if let Some(terminal) = &self.terminal {
-            terminal.with_term(|term| term.selection = None);
-        }
-    }
-
-    fn copy(&mut self, cx: &mut Context<Self>) {
-        let text = self
-            .terminal
-            .as_ref()
-            .and_then(|terminal| terminal.with_term(|term| term.selection_to_string()));
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
-    }
-
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+    /// Sends typed text.
+    fn type_text(self, text: &str) {
+        if text.is_empty() {
             return;
-        };
-        if let Some(terminal) = &self.terminal {
-            let bracketed =
-                terminal.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
-            terminal.write(paste_bytes(&text, bracketed));
         }
+        self.clear_selection();
+        self.write(text.as_bytes().to_vec());
+    }
+
+    fn clear_selection(self) {
+        self.with(|terminal| terminal.with_term(|term| term.selection = None));
+    }
+
+    fn copy(self) {
+        let text = self
+            .with(|terminal| terminal.with_term(|term| term.selection_to_string()))
+            .flatten();
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            set_clipboard(text);
+        }
+    }
+
+    fn paste(self) {
+        spawn(async move {
+            let text = clipboard_string().await;
+            if text.is_empty() {
+                return;
+            }
+            self.with(|terminal| {
+                let bracketed =
+                    terminal.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
+                terminal.write(paste_bytes(&text, bracketed));
+            });
+        });
     }
 
     /// Clears the screen and scrollback, as ⌘K does in macOS terminals.
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        if let Some(terminal) = &self.terminal {
-            terminal.with_term(|term| {
-                term.grid_mut().clear_history();
-            });
+    fn clear(self) {
+        self.with(|terminal| {
+            terminal.with_term(|term| term.grid_mut().clear_history());
             // Ctrl-L redraws the prompt at the top.
             terminal.write(vec![0x0c]);
-        }
-        cx.notify();
+        });
+        self.redraw();
     }
 
-    /// The grid cell under a window position.
-    fn cell_at(&self, position: Point<Pixels>) -> Option<(GridPoint, Side)> {
-        let layout = self.layout.get()?;
-        let terminal = self.terminal.as_ref()?;
-        let size = terminal.size();
-        let x = (position.x - layout.origin.x) / layout.cell.width;
-        let y = (position.y - layout.origin.y) / layout.cell.height;
-        let column = (x.max(0.) as usize).min(usize::from(size.columns).saturating_sub(1));
-        let row = (y.max(0.) as i32).min(i32::from(size.lines) - 1);
-        let side = if x.fract() < 0.5 {
-            Side::Left
+    /// Scrolls the scrollback by `lines` (up is positive), or sends arrows
+    /// to a full-screen program that asked for them.
+    fn scroll(self, lines: i32) {
+        self.with(|terminal| {
+            let alternate = terminal.with_term(|term| {
+                term.mode()
+                    .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            });
+            if alternate {
+                let arrow = if lines > 0 { "\x1bOA" } else { "\x1bOB" };
+                terminal.write(arrow.repeat(lines.unsigned_abs() as usize).into_bytes());
+            } else {
+                terminal.with_term(|term| term.scroll_display(Scroll::Delta(lines)));
+            }
+        });
+        self.redraw();
+    }
+
+    fn page(self) -> i32 {
+        self.with(|terminal| i32::from(terminal.size().lines).max(2) - 1)
+            .unwrap_or(10)
+    }
+
+    /// Fits the grid to the panel's inner size.
+    fn fit(self, width: f32, height: f32) {
+        let (cell_width, cell_height) = self.cell.get_untracked();
+        let columns = ((width - 2.0 * PAD_X) / cell_width).floor().max(2.0) as u16;
+        let lines = ((height - 2.0 * PAD_Y) / cell_height).floor().max(1.0) as u16;
+        self.terminal.with(|terminal| {
+            if let Some(terminal) = terminal {
+                terminal.resize(Size {
+                    columns,
+                    lines,
+                    cell_width: cell_width as u16,
+                    cell_height: cell_height as u16,
+                });
+            }
+        });
+        self.redraw();
+    }
+
+    /// The grid cell under a point of the canvas.
+    fn cell_at(self, at: Point<Points>) -> Option<(GridPoint, Side)> {
+        let (cell_width, cell_height) = self.cell.get_untracked();
+        self.with(|terminal| {
+            let size = terminal.size();
+            let x = (at.x.0 - PAD_X) / cell_width;
+            let y = (at.y.0 - PAD_Y) / cell_height;
+            let column = (x.max(0.0) as usize).min(usize::from(size.columns).saturating_sub(1));
+            let row = (y.max(0.0) as i32).min(i32::from(size.lines) - 1);
+            let side = if x.fract() < 0.5 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            let offset = terminal.with_term(|term| term.grid().display_offset()) as i32;
+            (GridPoint::new(Line(row - offset), Column(column)), side)
+        })
+    }
+
+    fn press(self, event: &ResponderEvent) {
+        self.input.focus();
+        let (last_time, last_count) = self.last_press.with(|last| *last);
+        let count = if event.timestamp - last_time < 400.0 {
+            last_count % 3 + 1
         } else {
-            Side::Right
+            1
         };
-        let offset = terminal.with_term(|term| term.grid().display_offset()) as i32;
-        Some((GridPoint::new(Line(row - offset), Column(column)), side))
-    }
-
-    fn on_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus_handle.focus(window, cx);
-        let Some((point, side)) = self.cell_at(event.position) else {
+        self.last_press.replace((event.timestamp, count));
+        let Some((point, side)) = self.cell_at(event.location) else {
             return;
         };
-        let kind = match event.click_count {
+        let kind = match count {
             2 => SelectionType::Semantic,
             3 => SelectionType::Lines,
             _ => SelectionType::Simple,
         };
-        if let Some(terminal) = &self.terminal {
-            terminal.with_term(|term| term.selection = Some(Selection::new(kind, point, side)));
-        }
-        self.selecting = true;
-        cx.notify();
+        self.with(|terminal| {
+            terminal.with_term(|term| term.selection = Some(Selection::new(kind, point, side)))
+        });
+        self.redraw();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        if let (Some((point, side)), Some(terminal)) =
-            (self.cell_at(event.position), &self.terminal)
-        {
-            terminal.with_term(|term| {
-                if let Some(selection) = &mut term.selection {
-                    selection.update(point, side);
-                }
+    fn drag(self, event: &ResponderEvent) {
+        if let Some((point, side)) = self.cell_at(event.location) {
+            self.with(|terminal| {
+                terminal.with_term(|term| {
+                    if let Some(selection) = &mut term.selection {
+                        selection.update(point, side);
+                    }
+                })
             });
-            cx.notify();
+            self.redraw();
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = false;
+    fn release(self) {
         // A plain click leaves an empty selection behind; drop it.
-        if let Some(terminal) = &self.terminal {
+        self.with(|terminal| {
             terminal.with_term(|term| {
                 if term
                     .selection
@@ -340,93 +346,330 @@ impl TerminalView {
                 {
                     term.selection = None;
                 }
-            });
-        }
-        cx.notify();
-    }
-
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(layout), Some(terminal)) = (self.layout.get(), &self.terminal) else {
-            return;
-        };
-        let delta = event.delta.pixel_delta(layout.cell.height).y / layout.cell.height;
-        self.scroll_rest += delta;
-        let lines = self.scroll_rest.trunc() as i32;
-        if lines == 0 {
-            return;
-        }
-        self.scroll_rest -= lines as f32;
-        let alternate = terminal.with_term(|term| {
-            term.mode()
-                .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
-        });
-        if alternate {
-            // Full-screen programs (less, vim) scroll by arrow keys.
-            let arrow = if lines > 0 { "\x1bOA" } else { "\x1bOB" };
-            terminal.write(arrow.repeat(lines.unsigned_abs() as usize).into_bytes());
-        } else {
-            terminal.with_term(|term| term.scroll_display(Scroll::Delta(lines)));
-        }
-        cx.notify();
-    }
-
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let place = self
-            .title
-            .clone()
-            .unwrap_or_else(|| display_name(&self.cwd).into());
-        h_flex()
-            .flex_none()
-            .h_7()
-            .pl_3()
-            .pr_1()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .text_xs()
-            .bg(theme.sidebar)
-            .child(
-                Icon::new(IconName::SquareTerminal)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(div().font_weight(FontWeight::MEDIUM).child("Terminal"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.muted_foreground)
-                    .child(place),
-            )
-            .when(self.terminal.is_none(), |this| {
-                this.child(
-                    Button::new("terminal-restart")
-                        .ghost()
-                        .xsmall()
-                        .label("Restart")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start(cx);
-                            this.focus(window, cx);
-                        })),
-                )
             })
-            .child(
-                Button::new("terminal-hide")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip("Hide Terminal (⌃`)")
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(actions::ToggleTerminal), cx)
-                    }),
-            )
+        });
+        self.redraw();
     }
 }
 
-/// The 16 ANSI colors and defaults, matched to the app's light or dark
-/// theme.
+pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
+    let font = format!("{FONT_SIZE}px {}", font_family());
+    let metrics = text_metrics(&font, "m");
+    let cell_width = measure_text(&font, "mmmmmmmmmm").0 / 10.0;
+    let cell_height = metrics.height.0.max(FONT_SIZE * 1.25).round();
+    let session = Session {
+        cwd: stored(cwd),
+        terminal: stored(None),
+        events: stored(None),
+        tick: signal(0),
+        title: signal(None),
+        error: signal(None),
+        running: signal(false),
+        cell: signal((cell_width.max(1.0), cell_height)),
+        focused: signal(false),
+        last_press: stored((f64::NEG_INFINITY, 0)),
+        input: element_ref(),
+        typed: signal_with(String::new(), SignalEquals::Never),
+    };
+    session.start();
+    NEWEST.with(|newest| newest.set(Some(session)));
+    cleanup(move || {
+        FOCUSED.with(|focused| focused.set(None));
+        NEWEST.with(|newest| newest.set(None));
+        if let Some(task) = session.events.with(Option::take) {
+            task.cancel();
+        }
+        session.terminal.with(|slot| *slot = None);
+    });
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .bg(c("terminal-background"))
+        .child(header(ws, session))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .cursor(Cursor::Text)
+                .test_id("terminal")
+                .on_layout(move |frame: &Bounds<Points>| {
+                    session.fit(frame.size.width.0, frame.size.height.0)
+                })
+                .child(dynamic(move || {
+                    session.error.get().map(|error| {
+                        view()
+                            .p_2()
+                            .child(text(error).text_sm().text_color(c("danger")))
+                    })
+                }))
+                .child(
+                    canvas(move || draw(session, &font))
+                        .flex_1()
+                        .claim_touches(TouchClaim::on_start())
+                        .on_responder_grant(move |event: &ResponderEvent| session.press(event))
+                        .on_responder_move(move |event: &ResponderEvent| session.drag(event))
+                        .on_responder_release(move |_: &ResponderEvent| session.release())
+                        .on_responder_terminate(move |_: &ResponderEvent| session.release()),
+                )
+                .child(keyboard(session)),
+        )
+        .into_element()
+}
+
+fn font_family() -> String {
+    if cfg!(target_os = "macos") {
+        "Menlo".into()
+    } else if cfg!(target_os = "windows") {
+        "Consolas".into()
+    } else {
+        "monospace".into()
+    }
+}
+
+fn header(ws: Ws, session: Session) -> View {
+    view()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .h(px(30.0))
+        .pl_3()
+        .pr_1()
+        .gap_2()
+        .border_b_1()
+        .border_color(c("border"))
+        .bg(c("sidebar"))
+        .child(icon(Icon::SquareTerminal, 13.0, c("muted-foreground")))
+        .child(text("Terminal").text_xs().font_weight(FontWeight::MEDIUM))
+        .child(
+            text(move || {
+                session
+                    .title
+                    .get()
+                    .unwrap_or_else(|| session.cwd.with(|cwd| display_name(cwd)).into())
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .number_of_lines(1)
+            .text_xs()
+            .text_color(c("muted-foreground")),
+        )
+        .child(when(
+            move || !session.running.get(),
+            move || {
+                btn(
+                    Tone::Ghost,
+                    BtnSize::Tiny,
+                    Some(Icon::RotateCcw),
+                    Some("Restart".into()),
+                    move || {
+                        session.start();
+                        session.input.focus();
+                    },
+                )
+                .test_id("terminal-restart")
+            },
+        ))
+        .child(
+            icon_button(
+                Icon::X,
+                format!("Hide Terminal ({})", key_label("ctrl+`")),
+                move || ws.toggle_terminal(),
+            )
+            .test_id("terminal-hide"),
+        )
+}
+
+/// The hidden input that holds the keyboard focus, and the keys bound
+/// while it does.
+fn keyboard(session: Session) -> View {
+    view()
+        .absolute()
+        .left(px(0.0))
+        .bottom(px(0.0))
+        .w(px(1.0))
+        .h(px(1.0))
+        .opacity(0.0)
+        .child(
+            input()
+                .element_ref(&session.input)
+                .value(move || session.typed.get())
+                .caret(false)
+                .auto_correct(false)
+                .auto_capitalize(AutoCapitalize::None)
+                .test_id("terminal-input")
+                .label("Terminal input")
+                .on_focus(move |_: &()| {
+                    session.focused.set(true);
+                    FOCUSED.with(|focused| focused.set(Some(session)));
+                })
+                .on_blur(move |_: &()| {
+                    session.focused.set(false);
+                    FOCUSED.with(|focused| focused.set(None));
+                })
+                .on_change(move |text: &str| {
+                    session.type_text(text);
+                    session.typed.set(String::new());
+                })
+                .w(px(1.0))
+                .h(px(1.0)),
+        )
+        .child(dynamic(move || {
+            session.focused.get().then(|| {
+                bind_keys(session);
+                view()
+            })
+        }))
+}
+
+/// Binds the keys a shell needs, for as long as the calling scope lives.
+fn bind_keys(session: Session) {
+    let bind = |keystroke: &str, run: Box<dyn Fn()>| {
+        on_key_with(
+            keystroke,
+            KeyOptions {
+                when: When::Always,
+                repeat: true,
+            },
+            move |_| run(),
+        );
+    };
+    let named = [
+        "enter",
+        "backspace",
+        "tab",
+        "escape",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "delete",
+        "insert",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+    ];
+    for name in named {
+        bind(
+            name,
+            Box::new(move || session.send(name, false, false, false)),
+        );
+    }
+    // Modified arrows and editing keys, for shells and editors.
+    for name in [
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "delete",
+        "backspace",
+    ] {
+        bind(
+            &format!("alt+{name}"),
+            Box::new(move || session.send(name, false, true, false)),
+        );
+        bind(
+            &format!("ctrl+{name}"),
+            Box::new(move || session.send(name, true, false, false)),
+        );
+        if !matches!(name, "backspace") {
+            bind(
+                &format!("shift+{name}"),
+                Box::new(move || session.send(name, false, false, true)),
+            );
+        }
+    }
+    bind(
+        "shift+tab",
+        Box::new(move || session.send("tab", false, false, true)),
+    );
+    bind(
+        "shift+enter",
+        Box::new(move || session.send("enter", false, false, false)),
+    );
+    bind(
+        "alt+enter",
+        Box::new(move || session.send("enter", false, true, false)),
+    );
+    // Control letters and the punctuation xterm maps.
+    for letter in 'a'..='z' {
+        let name: &'static str = LETTERS[(letter as u8 - b'a') as usize];
+        bind(
+            &format!("ctrl+{letter}"),
+            Box::new(move || session.send(name, true, false, false)),
+        );
+    }
+    for (key, name) in [
+        ("[", "["),
+        ("]", "]"),
+        ("\\", "\\"),
+        ("/", "/"),
+        ("space", "space"),
+    ] {
+        bind(
+            &format!("ctrl+{key}"),
+            Box::new(move || session.send(name, true, false, false)),
+        );
+    }
+    // Option as Meta: alt-b and alt-f move by words in shells.
+    for (letter, name) in [('b', "b"), ('f', "f"), ('d', "d"), ('.', ".")] {
+        bind(
+            &format!("alt+{letter}"),
+            Box::new(move || session.send(name, false, true, false)),
+        );
+    }
+    // The scrollback (no wheel events reach plain views in NSH).
+    bind(
+        "shift+pageup",
+        Box::new(move || session.scroll(session.page())),
+    );
+    bind(
+        "shift+pagedown",
+        Box::new(move || session.scroll(-session.page())),
+    );
+    bind("shift+up", Box::new(move || session.scroll(1)));
+    bind("shift+down", Box::new(move || session.scroll(-1)));
+    bind("mod+up", Box::new(move || session.scroll(i32::MAX / 2)));
+    bind(
+        "mod+down",
+        Box::new(move || {
+            session
+                .with(|t| t.with_term(|term| term.scroll_display(Scroll::Bottom)))
+                .unwrap_or(())
+        }),
+    );
+    bind("mod+c", Box::new(move || session.copy()));
+    bind("mod+v", Box::new(move || session.paste()));
+    bind("mod+k", Box::new(move || session.clear()));
+    if !cfg!(target_os = "macos") {
+        bind("ctrl+shift+c", Box::new(move || session.copy()));
+        bind("ctrl+shift+v", Box::new(move || session.paste()));
+    }
+}
+
+const LETTERS: [&str; 26] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
+    "t", "u", "v", "w", "x", "y", "z",
+];
+
+// --- Drawing ------------------------------------------------------------------
+
+/// The 16 ANSI colors and defaults, matched to the light or dark theme.
 #[derive(Clone, Copy)]
 struct Palette {
     ansi: [Rgb; 16],
@@ -434,7 +677,7 @@ struct Palette {
     background: Hsla,
 }
 
-const fn rgb(hex: u32) -> Rgb {
+const fn ansi(hex: u32) -> Rgb {
     Rgb {
         r: (hex >> 16) as u8,
         g: (hex >> 8) as u8,
@@ -443,54 +686,54 @@ const fn rgb(hex: u32) -> Rgb {
 }
 
 const DARK: [Rgb; 16] = [
-    rgb(0x000000),
-    rgb(0xcd3131),
-    rgb(0x0dbc79),
-    rgb(0xe5e510),
-    rgb(0x2472c8),
-    rgb(0xbc3fbc),
-    rgb(0x11a8cd),
-    rgb(0xe5e5e5),
-    rgb(0x666666),
-    rgb(0xf14c4c),
-    rgb(0x23d18b),
-    rgb(0xf5f543),
-    rgb(0x3b8eea),
-    rgb(0xd670d6),
-    rgb(0x29b8db),
-    rgb(0xffffff),
+    ansi(0x000000),
+    ansi(0xcd3131),
+    ansi(0x0dbc79),
+    ansi(0xe5e510),
+    ansi(0x2472c8),
+    ansi(0xbc3fbc),
+    ansi(0x11a8cd),
+    ansi(0xe5e5e5),
+    ansi(0x666666),
+    ansi(0xf14c4c),
+    ansi(0x23d18b),
+    ansi(0xf5f543),
+    ansi(0x3b8eea),
+    ansi(0xd670d6),
+    ansi(0x29b8db),
+    ansi(0xffffff),
 ];
 
 const LIGHT: [Rgb; 16] = [
-    rgb(0x000000),
-    rgb(0xcd3131),
-    rgb(0x00bc00),
-    rgb(0x949800),
-    rgb(0x0451a5),
-    rgb(0xbc05bc),
-    rgb(0x0598bc),
-    rgb(0x555555),
-    rgb(0x666666),
-    rgb(0xcd3131),
-    rgb(0x14ce14),
-    rgb(0xb5ba00),
-    rgb(0x0451a5),
-    rgb(0xbc05bc),
-    rgb(0x0598bc),
-    rgb(0xa5a5a5),
+    ansi(0x000000),
+    ansi(0xcd3131),
+    ansi(0x00bc00),
+    ansi(0x949800),
+    ansi(0x0451a5),
+    ansi(0xbc05bc),
+    ansi(0x0598bc),
+    ansi(0x555555),
+    ansi(0x666666),
+    ansi(0xcd3131),
+    ansi(0x14ce14),
+    ansi(0xb5ba00),
+    ansi(0x0451a5),
+    ansi(0xbc05bc),
+    ansi(0x0598bc),
+    ansi(0xa5a5a5),
 ];
 
 fn hsla(color: Rgb) -> Hsla {
-    gpui_kit::rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b))
-        .into()
+    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
 }
 
 impl Palette {
-    fn new(theme: &Theme) -> Self {
+    /// The palette for the appearance now (reading it subscribes).
+    fn now() -> Self {
         Self {
-            ansi: if theme.is_dark() { DARK } else { LIGHT },
-            foreground: theme.foreground,
-            background: theme.background,
+            ansi: if dark() { DARK } else { LIGHT },
+            foreground: color(tok("terminal-foreground")),
+            background: color(tok("terminal-background")),
         }
     }
 
@@ -515,7 +758,7 @@ impl Palette {
                     b: gray,
                 }
             }
-            _ => rgb(0x808080),
+            _ => ansi(0x808080),
         }
     }
 
@@ -669,211 +912,112 @@ fn build_frame(terminal: &Terminal, palette: &Palette, selection_color: Hsla) ->
     })
 }
 
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let palette = Palette::new(theme);
-        let selection_color = theme.selection.opacity(0.5);
-        let danger = theme.danger;
-        let font = Font {
-            family: theme.mono_font_family.clone(),
-            ..Font::default()
-        };
-        let font_size = theme.mono_font_size.max(px(12.));
-        let focused = self.focus_handle.is_focused(window);
-        let view = cx.entity();
-        let layout = self.layout.clone();
-
-        let grid = canvas(
-            {
-                let view = view.clone();
-                let font = font.clone();
-                move |bounds, window, cx| {
-                    let font_id = window.text_system().resolve_font(&font);
-                    let width = window
-                        .text_system()
-                        .advance(font_id, font_size, 'm')
-                        .map(|size| size.width)
-                        .unwrap_or(font_size * 0.6);
-                    let height = (font_size * 1.3).round();
-                    let columns = (bounds.size.width / width).floor().max(2.) as u16;
-                    let lines = (bounds.size.height / height).floor().max(1.) as u16;
-                    view.update(cx, |this, _| {
-                        if let Some(terminal) = &mut this.terminal {
-                            terminal.resize(Size {
-                                columns,
-                                lines,
-                                cell_width: f32::from(width) as u16,
-                                cell_height: f32::from(height) as u16,
-                            });
-                        }
-                    });
-                    Size2 { width, height }
-                }
-            },
-            move |bounds, cell: Size2, window, cx| {
-                layout.set(Some(Layout {
-                    origin: bounds.origin,
-                    cell,
-                }));
-                let Some(frame) = view
-                    .read(cx)
-                    .terminal
-                    .as_ref()
-                    .map(|terminal| build_frame(terminal, &palette, selection_color))
-                else {
-                    return;
-                };
-                let origin = bounds.origin;
-                let at = |line: usize, column: usize| {
-                    point(
-                        origin.x + cell.width * column as f32,
-                        origin.y + cell.height * line as f32,
-                    )
-                };
-                for run in &frame.runs {
-                    if let Some(background) = run.background {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                at(run.line, run.column),
-                                size(cell.width * run.cells as f32, cell.height),
-                            ),
-                            background,
-                        ));
-                    }
-                }
-                let cursor = frame.cursor.map(|(line, column, shape)| {
-                    let origin = at(line, column);
-                    let bounds = match (shape, focused) {
-                        (CursorShape::Beam, _) => Bounds::new(origin, size(px(2.), cell.height)),
-                        (CursorShape::Underline, _) => Bounds::new(
-                            point(origin.x, origin.y + cell.height - px(2.)),
-                            size(cell.width, px(2.)),
-                        ),
-                        _ => Bounds::new(origin, size(cell.width, cell.height)),
-                    };
-                    (bounds, shape, line, column)
-                });
-                // A focused block cursor sits under its letter, which then
-                // takes the background color.
-                let solid_block = |shape| focused && matches!(shape, CursorShape::Block);
-                if let Some((bounds, shape, _, _)) = cursor {
-                    if solid_block(shape)
-                        || matches!(shape, CursorShape::Beam | CursorShape::Underline)
-                    {
-                        window.paint_quad(fill(bounds, frame.cursor_color));
-                    } else {
-                        window.paint_quad(outline(bounds, frame.cursor_color, BorderStyle::Solid));
-                    }
-                }
-                for run in &frame.runs {
-                    if run.text.trim().is_empty() {
-                        continue;
-                    }
-                    let mut color = run.color;
-                    if let Some((_, shape, line, column)) = cursor
-                        && solid_block(shape)
-                        && line == run.line
-                        && (run.column..run.column + run.cells).contains(&column)
-                    {
-                        color = palette.background;
-                    }
-                    let font = Font {
-                        weight: if run.bold {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        },
-                        style: if run.italic {
-                            FontStyle::Italic
-                        } else {
-                            FontStyle::Normal
-                        },
-                        ..font.clone()
-                    };
-                    let text_run = TextRun {
-                        len: run.text.len(),
-                        font,
-                        color,
-                        background_color: None,
-                        underline: run.underline.then(|| UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(color),
-                            wavy: false,
-                        }),
-                        strikethrough: run.strike.then(|| StrikethroughStyle {
-                            thickness: px(1.),
-                            color: Some(color),
-                        }),
-                    };
-                    let shaped = window.text_system().shape_line(
-                        run.text.clone().into(),
-                        font_size,
-                        &[text_run],
-                        // Every letter on its cell, whatever the font says.
-                        (run.cells == run.text.chars().count()).then_some(cell.width),
-                    );
-                    shaped
-                        .paint(
-                            at(run.line, run.column),
-                            cell.height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        )
-                        .ok();
-                }
-            },
+/// The screen as a drawing: backgrounds, the cursor, then the letters.
+fn draw(session: Session, font: &str) -> Painter {
+    session.tick.get();
+    let palette = Palette::now();
+    let selection_color = color(tok("selection")).opacity(0.6);
+    let focused = session.focused.get();
+    let (cell_width, cell_height) = session.cell.get();
+    let mut painter = Painter::new();
+    let Some(frame) = session.with(|terminal| build_frame(terminal, &palette, selection_color))
+    else {
+        return painter;
+    };
+    let at = |line: usize, column: usize| {
+        (
+            PAD_X + cell_width * column as f32,
+            PAD_Y + cell_height * line as f32,
         )
-        .size_full();
-
-        v_flex()
-            .size_full()
-            .bg(palette.background)
-            .child(self.render_header(cx))
-            .child(
-                div()
-                    .id("terminal")
-                    .test_support()
-                    .key_context("Terminal")
-                    .track_focus(&self.focus_handle)
-                    .flex_1()
-                    .min_h_0()
-                    .px_2()
-                    .py_1()
-                    .cursor(CursorStyle::IBeam)
-                    .on_key_down(cx.listener(Self::on_key_down))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                    .on_mouse_move(cx.listener(Self::on_mouse_move))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                    .on_scroll_wheel(cx.listener(Self::on_scroll))
-                    .on_action(
-                        cx.listener(|this, _: &SendEscape, _, cx| this.send("escape", false, cx)),
-                    )
-                    .on_action(cx.listener(|this, _: &SendTab, _, cx| this.send("tab", false, cx)))
-                    .on_action(
-                        cx.listener(|this, _: &SendBackTab, _, cx| this.send("tab", true, cx)),
-                    )
-                    .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
-                    .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-                    .on_action(cx.listener(|this, _: &Clear, _, cx| this.clear(cx)))
-                    .map(|this| match &self.error {
-                        Some(error) => this.child(
-                            div()
-                                .p_2()
-                                .text_sm()
-                                .text_color(danger)
-                                .child(error.clone()),
-                        ),
-                        None => this.child(grid),
-                    }),
-            )
+    };
+    for run in &frame.runs {
+        if let Some(background) = run.background {
+            let (x, y) = at(run.line, run.column);
+            painter = painter.fill_color(background).fill_rect(
+                x,
+                y,
+                cell_width * run.cells as f32,
+                cell_height,
+            );
+        }
     }
-}
-
-impl Focusable for TerminalView {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    // A focused block cursor sits under its letter, which then takes the
+    // background color; unfocused, it is an outline.
+    let solid_block = |shape| focused && matches!(shape, CursorShape::Block);
+    if let Some((line, column, shape)) = frame.cursor {
+        let (x, y) = at(line, column);
+        painter = painter.fill_color(frame.cursor_color);
+        painter = match shape {
+            CursorShape::Beam => painter.fill_rect(x, y, 2.0, cell_height),
+            CursorShape::Underline => painter.fill_rect(x, y + cell_height - 2.0, cell_width, 2.0),
+            shape if solid_block(shape) => painter.fill_rect(x, y, cell_width, cell_height),
+            _ => painter
+                .stroke_color(frame.cursor_color)
+                .line_width(1.0)
+                .stroke_rect(Bounds::new(
+                    point(px(x + 0.5), px(y + 0.5)),
+                    size(px(cell_width - 1.0), px(cell_height - 1.0)),
+                )),
+        };
     }
+    painter = painter.text_baseline(nsh_core::canvas::CanvasTextBaseline::Middle);
+    let mut current_font = String::new();
+    for run in &frame.runs {
+        if run.text.trim().is_empty() {
+            continue;
+        }
+        let mut color = run.color;
+        if let Some((line, column, shape)) = frame.cursor
+            && solid_block(shape)
+            && line == run.line
+            && (run.column..run.column + run.cells).contains(&column)
+        {
+            color = palette.background;
+        }
+        let run_font = match (run.bold, run.italic) {
+            (true, true) => format!("italic bold {font}"),
+            (true, false) => format!("bold {font}"),
+            (false, true) => format!("italic {font}"),
+            (false, false) => font.to_string(),
+        };
+        if run_font != current_font {
+            painter = painter.font(&run_font);
+            current_font = run_font;
+        }
+        let (x, y) = at(run.line, run.column);
+        painter = painter.fill_color(color);
+        if run.cells == run.text.chars().count() {
+            // Every letter on its cell, whatever the font says.
+            let mut x = x;
+            let mut stretch = String::new();
+            let mut start = x;
+            for ch in run.text.chars() {
+                if ch == ' ' {
+                    if !stretch.is_empty() {
+                        painter = painter.fill_text(&stretch, start, y + cell_height / 2.0);
+                        stretch.clear();
+                    }
+                } else {
+                    if stretch.is_empty() {
+                        start = x;
+                    }
+                    stretch.push(ch);
+                }
+                x += cell_width;
+            }
+            if !stretch.is_empty() {
+                painter = painter.fill_text(&stretch, start, y + cell_height / 2.0);
+            }
+        } else {
+            painter = painter.fill_text(&run.text, x, y + cell_height / 2.0);
+        }
+        let width = cell_width * run.cells as f32;
+        if run.underline {
+            painter = painter.fill_rect(x, y + cell_height - 2.0, width, 1.0);
+        }
+        if run.strike {
+            painter = painter.fill_rect(x, y + cell_height / 2.0, width, 1.0);
+        }
+    }
+    painter
 }

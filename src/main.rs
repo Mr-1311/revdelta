@@ -1,50 +1,66 @@
-mod app;
+//! Opens RevDelta's window on this desktop's own backend.
+//!
+//! `revdelta <folder>` opens that folder as the project; without one the
+//! last project opens again.
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+#[cfg(target_os = "linux")]
+use nsh_platform_linux as platform;
 #[cfg(target_os = "macos")]
-mod avplayer;
-mod discover;
-mod ffmpeg;
-#[allow(dead_code)]
-mod git;
-mod github;
-mod media;
-mod pdf;
-mod search;
-mod store;
-mod terminal;
-mod tree;
-mod ui;
-mod watcher;
+use nsh_platform_macos as platform;
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as platform;
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::*;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn main() -> impl std::process::Termination {
+    use revdelta::store::{Appearance, Store};
 
-use crate::store::Store;
-use crate::ui::workspace::Workspace;
-
-fn main() {
-    // `revdelta <folder>` opens that folder as the project.
+    env_logger::init();
     let open = std::env::args_os()
         .nth(1)
         .and_then(|path| std::fs::canonicalize(path).ok());
-    application().with_assets(ui::icons::Assets).run(move |cx| {
-        init(cx);
-        ui::actions::init(cx);
-        ui::theme::init(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1280.), px(800.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(720.), px(420.))),
-            ..TitleBar::window_options()
-        };
-        open_window(options, cx, |window, cx| {
-            cx.new(|cx| Workspace::new(Store::default_path(), open, window, cx))
-        })
-        .expect("failed to open window");
-        // RevDelta is a single-window app: closing the window ends it.
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
-    });
+    // A store of its own (screenshots, trying things out) instead of the
+    // user's.
+    let store_path = std::env::var_os("REVDELTA_STORE")
+        .map(std::path::PathBuf::from)
+        .or_else(Store::default_path);
+    let appearance = store_path
+        .as_deref()
+        .map(Store::load)
+        .unwrap_or_default()
+        .appearance;
+    let theme = nsh_base::Theme::from_json(revdelta::THEME).expect("assets/theme.json is valid");
+    platform::set_ui_sets(vec![nsh_base::registry(), revdelta::registry()]);
+    let project = open.map(|path| path.display().to_string());
+    let store = store_path.map(|path| path.display().to_string());
+    let root = platform::Root::new::<revdelta::App>(move || revdelta::AppProps {
+        project: project.clone().map(Into::into).into(),
+        store: store.clone().map(Into::into).into(),
+        ..Default::default()
+    })
+    .tokens(theme.into_tokens())
+    .app_id(revdelta::APP_ID);
+    let root = match appearance {
+        Appearance::System => root,
+        Appearance::Light => root.appearance(platform::Appearance::Light),
+        Appearance::Dark => root.appearance(platform::Appearance::Dark),
+    };
+    platform::run_app(
+        platform::AppSource::Rust(root),
+        platform::AppOptions {
+            title: "RevDelta".to_owned(),
+            app_id: revdelta::APP_ID.to_owned(),
+            size: (1280, 800),
+            appearance: match appearance {
+                Appearance::System => platform::Appearance::System,
+                Appearance::Light => platform::Appearance::Light,
+                Appearance::Dark => platform::Appearance::Dark,
+            },
+            ..Default::default()
+        },
+    )
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+compile_error!("RevDelta runs on macOS, Windows and Linux.");

@@ -1,0 +1,809 @@
+//! The pieces every part of the window is made of, in RevDelta's look:
+//! colors from the theme, icons, buttons, rows, menus, dialogs and toasts.
+//! `nsh_base` gives their behavior; the look is drawn here.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use nsh_base::{
+    alert_dialog, context_menu, input, menu, menu_item, menu_separator, submenu, theme, tooltip,
+};
+use nsh_core::element::{Image, StyleRefinement};
+use nsh_core::prelude::*;
+
+use super::icons::Icon;
+
+/// Every row of the sidebar's lists is this tall.
+pub const ROW: f32 = 30.0;
+
+/// A color of the theme, by its token: shadcn's (`border`) or the app's own
+/// (`title-bar`, `row-active`, `green`, ...).
+pub fn tok(name: &'static str) -> AdaptiveColor {
+    let theme = theme();
+    theme.color(name).unwrap_or(theme.foreground)
+}
+
+/// A reactive color of the theme, for a setter.
+pub fn c(name: &'static str) -> impl Fn() -> AdaptiveColor + Copy + 'static {
+    move || tok(name)
+}
+
+/// The theme's corner radius.
+pub fn radius() -> Points {
+    theme().radius
+}
+
+/// The monospaced font family.
+pub fn mono() -> SharedString {
+    theme().font_mono.clone().unwrap_or_else(|| {
+        SharedString::from(if cfg!(target_os = "macos") {
+            "Menlo"
+        } else {
+            "monospace"
+        })
+    })
+}
+
+/// `icon`, `size` points square, in `color`.
+pub fn icon(icon: Icon, size: f32, color: impl IntoReactive<AdaptiveColor>) -> Image {
+    image(icon.uri())
+        .size(px(size))
+        .flex_none()
+        .tint_color(color)
+        .pointer_events(PointerEvents::None)
+}
+
+/// A small icon in a list row or a toolbar.
+pub fn row_icon(which: Icon, color: impl IntoReactive<AdaptiveColor>) -> Image {
+    icon(which, 14.0, color)
+}
+
+/// A short hint over `element` on hover.
+pub fn tip<E: Interactive>(element: E, text_: impl Into<SharedString>) -> E {
+    let text_: SharedString = text_.into();
+    element.tooltip(
+        tooltip()
+            .placement(Placement::Bottom)
+            .offset(px(6.0))
+            .delay(500.0)
+            .child(
+                view()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .bg(c("popover"))
+                    .border_1()
+                    .border_color(c("border"))
+                    .shadow_md()
+                    .child(text(text_).text_xs().text_color(c("popover-foreground"))),
+            ),
+    )
+}
+
+/// How a button looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// No background until hovered: toolbars, rows.
+    Ghost,
+    /// Filled with the accent: the main action.
+    Primary,
+    /// A quiet filled button.
+    Secondary,
+    /// A bordered button.
+    Outline,
+    /// Filled red: destroys something.
+    Danger,
+    /// Bordered red.
+    DangerOutline,
+}
+
+/// How big a button is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Size {
+    /// 22 points: row actions, toolbar toggles.
+    Tiny,
+    /// 26 points: title bar, bars over lists.
+    Small,
+    /// 32 points: dialogs, the empty window.
+    Medium,
+}
+
+impl Size {
+    fn height(self) -> f32 {
+        match self {
+            Size::Tiny => 22.0,
+            Size::Small => 26.0,
+            Size::Medium => 32.0,
+        }
+    }
+}
+
+/// A button: an icon, a label or both, in `tone`. A plain view that takes
+/// presses (`nsh_base`'s `Button` is a component, which takes no test ids,
+/// hints or window-drag flags).
+pub fn btn(
+    tone: Tone,
+    size: Size,
+    which: Option<Icon>,
+    label: Option<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let height = size.height();
+    let (fg, bg, hover, border): (&str, Option<&str>, &str, Option<&str>) = match tone {
+        Tone::Ghost => ("foreground", None, "hover", None),
+        Tone::Primary => ("primary-foreground", Some("primary"), "primary-hover", None),
+        Tone::Secondary => ("secondary-foreground", Some("secondary"), "accent", None),
+        Tone::Outline => ("foreground", Some("background"), "accent", Some("input")),
+        Tone::Danger => ("primary-foreground", Some("danger"), "danger-hover", None),
+        Tone::DangerOutline => ("danger", Some("background"), "hover", Some("danger")),
+    };
+    let fg: &'static str = static_token(fg);
+    let hover: &'static str = static_token(hover);
+    let icon_only = label.is_none();
+    let mut b = view()
+        .role(AccessibilityRole::Button)
+        .on_press(on_press)
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .h(px(height))
+        .rounded(px(if size == Size::Medium { 7.0 } else { 5.0 }))
+        .hover(move |s| s.bg(c(hover)))
+        .active(|s| s.opacity(0.8))
+        .disabled_style(|s| s.opacity(0.45))
+        .selected(|s| s.bg(c("row-active")))
+        .cursor(Cursor::Pointer);
+    b = if icon_only {
+        b.w(px(height))
+    } else {
+        b.px(px(if size == Size::Medium { 14.0 } else { 8.0 }))
+    };
+    if let Some(bg) = bg {
+        b = b.bg(c(static_token(bg)));
+    }
+    if let Some(border) = border {
+        b = b.border_1().border_color(c(static_token(border)));
+    }
+    let icon_size = if size == Size::Tiny { 13.0 } else { 15.0 };
+    b.child(which.map(|which| icon(which, icon_size, c(fg)).opacity(0.9)))
+        .child(label.map(|label| {
+            text(label)
+                .text_size(px(if size == Size::Medium { 13.0 } else { 12.5 }))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(fg))
+                .number_of_lines(1)
+        }))
+}
+
+/// Marks a toggle button on while `on` holds (screen readers say so, and
+/// its `selected:` style shows).
+pub trait Toggled: Accessible {
+    fn toggled(self, on: impl Fn() -> bool + 'static) -> Self {
+        self.accessibility_state(move || AccessibilityState {
+            selected: on(),
+            ..AccessibilityState::default()
+        })
+    }
+}
+
+impl Toggled for View {}
+
+/// Presses with the modifier keys held and the click count.
+pub trait Clickable: Interactive {
+    fn on_click(self, f: impl Fn(&PressEvent) + 'static) -> Self {
+        self.on(
+            EventKind::Press,
+            move |payload: &EventPayload| match payload {
+                EventPayload::Press(press) => f(press),
+                _ => f(&PressEvent {
+                    position: Point::default(),
+                    page_position: Point::default(),
+                    modifiers: Default::default(),
+                    clicks: 1,
+                }),
+            },
+        )
+    }
+}
+
+impl Clickable for View {}
+
+/// A token name the closures can hold.
+fn static_token(name: &str) -> &'static str {
+    match name {
+        "foreground" => "foreground",
+        "primary" => "primary",
+        "primary-foreground" => "primary-foreground",
+        "primary-hover" => "primary-hover",
+        "secondary" => "secondary",
+        "secondary-foreground" => "secondary-foreground",
+        "accent" => "accent",
+        "background" => "background",
+        "input" => "input",
+        "danger" => "danger",
+        "danger-hover" => "danger-hover",
+        _ => "hover",
+    }
+}
+
+/// A ghost button with only an icon and a hint.
+pub fn icon_button(
+    which: Icon,
+    hint: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let hint: SharedString = hint.into();
+    tip(
+        btn(Tone::Ghost, Size::Tiny, Some(which), None, on_press).label(hint.clone()),
+        hint,
+    )
+}
+
+/// A thin upright line between groups of toolbar buttons.
+pub fn divider() -> View {
+    view()
+        .flex_none()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx_1()
+        .bg(c("border"))
+}
+
+/// A flexible gap that pushes what follows to the end of a row.
+pub fn spacer() -> View {
+    view().flex_1()
+}
+
+/// The strip of controls above the main pane's content.
+pub fn toolbar() -> View {
+    view()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .h(px(38.0))
+        .pl_3()
+        .pr_2()
+        .gap_1()
+        .border_b_1()
+        .border_color(c("border"))
+        .bg(c("background"))
+}
+
+/// A rounded label, such as a branch or tag name.
+pub fn chip(label: impl Into<SharedString>, color: &'static str) -> View {
+    view()
+        .flex_none()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(move || tok(color).opacity(0.14))
+        .child(
+            text(label.into())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(color))
+                .number_of_lines(1),
+        )
+}
+
+/// The small tinted square that says how a file changed.
+pub fn status_badge(letter: &'static str, color: &'static str) -> View {
+    view()
+        .flex_none()
+        .size(px(16.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(move || tok(color).opacity(0.16))
+        .child(
+            text(letter)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(c(color)),
+        )
+}
+
+/// A count in a pill, as section headers show.
+pub fn count_pill(count: impl IntoReactive<SharedString>) -> View {
+    view()
+        .flex_none()
+        .px_1p5()
+        .rounded_full()
+        .bg(c("muted"))
+        .child(
+            text(count)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c("muted-foreground")),
+        )
+}
+
+/// A list row's look: a tint and an accent bar on the left while
+/// `selected`, a lighter tint on hover otherwise.
+pub fn list_row(selected: impl Fn() -> bool + Clone + 'static) -> View {
+    let selected_bg = selected.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(ROW))
+        .w_full()
+        .border_l(px(2.0))
+        .border_color(move || {
+            if selected() {
+                tok("row-active-border")
+            } else {
+                tok("row-active-border").opacity(0.0)
+            }
+        })
+        .bg(move || {
+            if selected_bg() {
+                tok("row-active")
+            } else {
+                tok("row-active").opacity(0.0)
+            }
+        })
+        .hover(|s| s.bg(c("hover")))
+        .cursor(Cursor::Pointer)
+}
+
+/// A one-line text that shrinks with an ellipsis.
+pub fn line(content: impl IntoReactive<SharedString>) -> Text {
+    text(content)
+        .number_of_lines(1)
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+}
+
+/// A quiet, centered placeholder: an icon, a line and an optional detail.
+pub fn empty_state(which: Icon, title: impl Into<SharedString>, detail: Option<String>) -> View {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .justify_center()
+        .child(empty_block(which, title, detail))
+}
+
+/// The icon, line and detail of `empty_state`, without filling the space.
+pub fn empty_block(which: Icon, title: impl Into<SharedString>, detail: Option<String>) -> View {
+    view()
+        .p_6()
+        .gap_2()
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .p_2p5()
+                .mb_1()
+                .rounded_full()
+                .bg(c("muted"))
+                .child(icon(which, 20.0, c("muted-foreground"))),
+        )
+        .child(
+            text(title.into())
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_center()
+                .text_color(c("foreground")),
+        )
+        .child(detail.map(|detail| {
+            text(detail)
+                .max_w(px(280.0))
+                .text_xs()
+                .text_center()
+                .text_color(c("muted-foreground"))
+        }))
+}
+
+/// A single-line text field in the app's look.
+pub fn field(value: Signal<String>, placeholder: &'static str) -> Input {
+    input()
+        .value(move || value.get())
+        .on_change(move |text_: &str| value.set(text_.to_owned()))
+        .placeholder(placeholder)
+        .text_size(px(13.0))
+        .text_color(c("foreground"))
+        .placeholder_color(move || color(tok("muted-foreground")))
+        .h(px(30.0))
+        .px_2p5()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(c("input"))
+        .bg(c("background"))
+        .focus(|s| s.border_color(c("ring")))
+}
+
+/// A checkbox with a label after it.
+pub fn checkbox_row(
+    label: &'static str,
+    checked: impl Fn() -> bool + Copy + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> nsh_base::CheckboxElement {
+    nsh_base::checkbox()
+        .checked(checked)
+        .disabled(disabled)
+        .on_change(move |next: &bool| on_change(*next))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .disabled_style(|s| s.opacity(0.5))
+        .indicator_style(|s| {
+            s.size(px(16.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(c("input"))
+                .bg(c("background"))
+                .checked(|s| s.bg(c("primary")).border_color(c("primary")))
+        })
+        .indicator(when(checked, || {
+            icon(Icon::Check, 12.0, c("primary-foreground"))
+        }))
+        .child(text(label).text_sm().text_color(c("foreground")))
+}
+
+// --- Menus -------------------------------------------------------------------
+
+/// What a menu shows.
+#[derive(Clone)]
+pub enum Entry {
+    /// Something to do.
+    Item {
+        label: SharedString,
+        icon: Option<Icon>,
+        checked: bool,
+        disabled: bool,
+        run: Rc<dyn Fn()>,
+    },
+    /// A line between groups.
+    Separator,
+    /// A quiet heading.
+    Label(SharedString),
+    /// A menu of its own beside the item.
+    Sub {
+        label: SharedString,
+        icon: Option<Icon>,
+        entries: Vec<Entry>,
+    },
+}
+
+/// An item that runs `run`.
+pub fn item(label: impl Into<SharedString>, run: impl Fn() + 'static) -> Entry {
+    Entry::Item {
+        label: label.into(),
+        icon: None,
+        checked: false,
+        disabled: false,
+        run: Rc::new(run),
+    }
+}
+
+impl Entry {
+    /// With an icon before the label.
+    pub fn icon(mut self, which: Icon) -> Self {
+        match &mut self {
+            Entry::Item { icon, .. } | Entry::Sub { icon, .. } => *icon = Some(which),
+            _ => {}
+        }
+        self
+    }
+
+    /// With a check mark when `on`.
+    pub fn checked(mut self, on: bool) -> Self {
+        if let Entry::Item { checked, .. } = &mut self {
+            *checked = on;
+        }
+        self
+    }
+
+    /// Greyed out when `off`.
+    pub fn disabled(mut self, off: bool) -> Self {
+        if let Entry::Item { disabled, .. } = &mut self {
+            *disabled = off;
+        }
+        self
+    }
+}
+
+/// A submenu.
+pub fn sub(label: impl Into<SharedString>, entries: Vec<Entry>) -> Entry {
+    Entry::Sub {
+        label: label.into(),
+        icon: None,
+        entries,
+    }
+}
+
+/// The popup's own look.
+fn popup(s: StyleRefinement) -> StyleRefinement {
+    s.min_w(px(200.0))
+        .max_w(px(420.0))
+        .p_1()
+        .rounded(px(8.0))
+        .bg(c("popover"))
+        .border_1()
+        .border_color(c("border"))
+        .shadow_lg()
+}
+
+/// The rows of a menu.
+pub fn menu_rows(entries: Vec<Entry>) -> Vec<AnyElement> {
+    let checks = entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Item { checked: true, .. }));
+    entries
+        .into_iter()
+        .map(|entry| menu_row(entry, checks))
+        .collect()
+}
+
+fn menu_row(entry: Entry, checks: bool) -> AnyElement {
+    let row = |which: Option<Icon>, label: SharedString, checked: bool, disabled: bool| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .h(px(26.0))
+            .px_2()
+            .rounded(px(5.0))
+            .opacity(if disabled { 0.45 } else { 1.0 })
+            .hover(|s| s.bg(c("accent")))
+            .child(checks.then(|| {
+                view()
+                    .w(px(14.0))
+                    .child(checked.then(|| icon(Icon::Check, 13.0, c("foreground"))))
+            }))
+            .child(which.map(|which| icon(which, 14.0, c("muted-foreground"))))
+            .child(
+                line(label)
+                    .flex_1()
+                    .text_size(px(13.0))
+                    .text_color(c("popover-foreground")),
+            )
+    };
+    match entry {
+        Entry::Item {
+            label,
+            icon,
+            checked,
+            disabled,
+            run,
+        } => menu_item()
+            .disabled(disabled)
+            .on_select(move || run())
+            .child(row(icon, label, checked, disabled))
+            .into_element(),
+        Entry::Separator => menu_separator()
+            .h(px(1.0))
+            .my_1()
+            .mx_1()
+            .bg(c("border"))
+            .into_element(),
+        Entry::Label(label) => line(label)
+            .px_2()
+            .pt_1p5()
+            .pb_1()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c("muted-foreground"))
+            .into_element(),
+        Entry::Sub {
+            label,
+            icon: which,
+            entries,
+        } => submenu()
+            .trigger(row(which, label, false, false).child(icon(
+                Icon::ChevronRight,
+                12.0,
+                c("muted-foreground"),
+            )))
+            .back(row(Some(Icon::ChevronRight), "Back".into(), false, false))
+            .child(menu_rows(entries))
+            .into_element(),
+    }
+}
+
+/// A menu opened by pressing `trigger`, with the entries `entries` makes
+/// as it opens.
+pub fn dropdown(
+    trigger: impl IntoElement,
+    entries: impl Fn() -> Vec<Entry> + 'static,
+) -> nsh_base::MenuElement {
+    menu()
+        .offset(px(4.0))
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .popup_style(popup)
+        .trigger(trigger)
+        .child(dynamic(move || {
+            scroll()
+                .max_h(px(420.0))
+                .child(view().children(menu_rows(entries())))
+        }))
+}
+
+/// `row` with a right-click menu of the entries `entries` makes as it
+/// opens.
+pub fn with_menu(
+    row: impl IntoElement,
+    entries: impl Fn() -> Vec<Entry> + 'static,
+) -> nsh_base::ContextMenuElement {
+    context_menu()
+        .popup_style(popup)
+        .trigger(row)
+        .child(dynamic(move || menu_rows(entries())))
+}
+
+// --- Dialogs and toasts ------------------------------------------------------
+
+/// Asks `title` with `detail`; true when the user chose `confirm`.
+pub async fn confirm(
+    title: String,
+    detail: String,
+    confirm: &'static str,
+    destructive: bool,
+) -> bool {
+    let dialog = alert_dialog()
+        .title(title)
+        .description(detail)
+        .cancel("Cancel");
+    let dialog = if destructive {
+        dialog.destructive(confirm)
+    } else {
+        dialog.action(confirm)
+    };
+    matches!(dialog.show().await, Ok(Some(label)) if label == confirm)
+}
+
+/// Asks `title` with `detail` and answers which of `actions` was chosen
+/// (`None`: cancelled).
+pub async fn choose(
+    title: String,
+    detail: String,
+    actions: &[&'static str],
+) -> Option<SharedString> {
+    let mut dialog = alert_dialog().title(title).description(detail);
+    for action in actions {
+        dialog = dialog.action(*action);
+    }
+    dialog
+        .cancel("Cancel")
+        .show()
+        .await
+        .ok()
+        .flatten()
+        .filter(|label| label != "Cancel")
+}
+
+/// A brief note in the corner that something went through.
+#[derive(Clone, Copy)]
+pub struct Toasts {
+    shown: Signal<Vec<(u64, SharedString)>>,
+    next: Stored<u64>,
+}
+
+impl Toasts {
+    pub fn new() -> Self {
+        Self {
+            shown: signal(Vec::new()),
+            next: stored(0),
+        }
+    }
+
+    /// Shows `message` for a few seconds.
+    pub fn push(self, message: impl Into<SharedString>) {
+        let id = self.next.with(|next| {
+            *next += 1;
+            *next
+        });
+        let message = message.into();
+        self.shown.update(|shown| shown.push((id, message)));
+        let shown = self.shown;
+        set_timeout(Duration::from_millis(3200), move || {
+            shown.update(|shown| shown.retain(|(at, _)| *at != id));
+        });
+    }
+
+    /// The messages shown now.
+    pub fn messages(self) -> Vec<SharedString> {
+        self.shown
+            .with(|shown| shown.iter().map(|(_, m)| m.clone()).collect())
+    }
+
+    /// The stack of toasts, over the bottom right of the window.
+    pub fn view(self) -> View {
+        let shown = self.shown;
+        view()
+            .absolute()
+            .right(px(16.0))
+            .bottom(px(16.0))
+            .gap_2()
+            .items_end()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(each(
+                move || shown.get(),
+                |(id, _)| *id,
+                |toast, _| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .pl_3()
+                        .pr_4()
+                        .py_2p5()
+                        .rounded(px(8.0))
+                        .bg(c("popover"))
+                        .border_1()
+                        .border_color(c("border"))
+                        .shadow_lg()
+                        .child(icon(Icon::CircleCheck, 16.0, c("green")))
+                        .child(
+                            text(move || toast.get().1)
+                                .text_sm()
+                                .text_color(c("popover-foreground")),
+                        )
+                },
+            ))
+    }
+}
+
+impl Default for Toasts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A dialog over the window: a dimmed backdrop and a card in the middle,
+/// titled `title`. Escape or a press outside calls `close`.
+pub fn modal(
+    title: impl IntoReactive<SharedString>,
+    width: f32,
+    close: impl Fn() + Copy + 'static,
+    body: impl IntoElement,
+) -> View {
+    on_key("escape", move |_| close());
+    view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .bg(c("backdrop"))
+                .focusable(false)
+                .on_press(close),
+        )
+        .child(
+            view()
+                .w(px(width))
+                .max_w(relative(0.92))
+                .rounded(px(12.0))
+                .bg(c("popover"))
+                .border_1()
+                .border_color(c("border"))
+                .shadow_xl()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .pl_5()
+                        .pr_3()
+                        .pt_4()
+                        .pb_2()
+                        .child(
+                            line(title)
+                                .flex_1()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c("popover-foreground")),
+                        )
+                        .child(icon_button(Icon::X, "Close", close)),
+                )
+                .child(view().px_5().pb_5().pt_1().child(body)),
+        )
+}

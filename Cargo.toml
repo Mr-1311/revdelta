@@ -4,50 +4,59 @@ version = "0.1.0"
 edition = "2024"
 description = "A fast, lightweight git diff viewer and client"
 
+[lib]
+name = "revdelta"
+path = "src/lib.rs"
+
+[[bin]]
+name = "revdelta"
+path = "src/main.rs"
+
 [dependencies]
 alacritty_terminal = "0.26.0"
 async-channel = "2"
+base64 = "0.22"
 dirs = "7.0.0"
-# Syntax highlighting grammars are chosen one by one: the kit's
-# `tree-sitter-languages` bundle adds every grammar and about 8 MB.
-gpui-kit = { version = "=0.7.3", features = [
-    "tree-sitter-bash",
-    "tree-sitter-c",
-    "tree-sitter-cpp",
-    "tree-sitter-csharp",
-    "tree-sitter-css",
-    "tree-sitter-go",
-    "tree-sitter-html",
-    "tree-sitter-java",
-    "tree-sitter-javascript",
-    "tree-sitter-kotlin",
-    "tree-sitter-markdown",
-    "tree-sitter-markdown-inline",
-    "tree-sitter-php",
-    "tree-sitter-python",
-    "tree-sitter-ruby",
-    "tree-sitter-rust",
-    "tree-sitter-swift",
-    "tree-sitter-toml",
-    "tree-sitter-tsx",
-    "tree-sitter-typescript",
-    "tree-sitter-yaml",
-] }
+env_logger = "0.11"
 hayro = "0.8"
 # Project search: walks the tree as git would (skipping ignored files).
 ignore = "0.4.33"
-# Already built for GPUI: used only to read image sizes.
-image = { version = "0.25", default-features = false }
+# Image sizes, and pictures the system cannot draw (PNM) turned into PNG.
+image = { version = "0.25", default-features = false, features = ["png", "pnm"] }
+log = "0.4"
 notify = "8.2.0"
+# NSH's core (elements, signals, layout) and its unstyled components. Its
+# Editor and DiffView highlight code with syntect's grammars.
+nsh-core = "=0.3.0"
+nsh-base = "=0.3.0"
 regex = "1.13"
-rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis"] }
+# The system's folder picker: NSH 0.3.0 has no file dialogs for Rust.
+rfd = "0.17"
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-pcm", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-ogg"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 trash = "5.2.9"
 usvg = { version = "0.46", default-features = false }
 
+# Each desktop's own backend: AppKit, GTK 4, Win32. No QuickJS: the app is
+# Rust from end to end.
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.3.0", default-features = false }
+# The menu bar: NSH 0.3.0 sets it only from TSX, so the app builds its own.
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow", "NSEvent"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSThread", "NSGeometry", "NSArray"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "=0.3.0", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "=0.3.0", default-features = false }
+
 [dev-dependencies]
-gpui-kit = { version = "=0.7.3", features = ["test-support"] }
+nsh-engine = { version = "=0.3.0", default-features = false }
+nsh-testing = { version = "=0.3.0", default-features = false }
 tempfile = "3.27.0"
 
 [profile.release]
@@ -56,31 +65,3 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# mp4 and mov play through AVFoundation; only what the player needs.
-objc2 = "0.6"
-objc2-av-foundation = { version = "0.3", default-features = false, features = [
-    "std",
-    "AVAsset",
-    "AVPlayer",
-    "AVPlayerItem",
-    "AVPlayerItemOutput",
-    "objc2-core-media",
-    "objc2-core-video",
-] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
-objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime"] }
-objc2-core-video = { version = "0.3", default-features = false, features = [
-    "std",
-    "CVBuffer",
-    "CVImageBuffer",
-    "CVPixelBuffer",
-] }
-objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std",
-    "NSDictionary",
-    "NSString",
-    "NSURL",
-    "NSValue",
-] }

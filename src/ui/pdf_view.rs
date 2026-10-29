@@ -1,247 +1,179 @@
 //! A PDF as a column of pages. Only the pages in view are rendered, and
 //! pages far out of view are let go again, so long documents stay light.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::Arc;
 
-use gpui_kit::component::{ActiveTheme as _, h_flex};
-use gpui_kit::*;
+use base64::Engine as _;
+use nsh_core::prelude::*;
 
-use crate::pdf::{Document, Page};
+use super::kit::{c, tok};
+use crate::pdf::Document;
 
 /// Pages are drawn at most this wide; wider looks sparse.
-const PAGE_WIDTH: f32 = 820.;
+const PAGE_WIDTH: f32 = 820.0;
 /// Pages kept rendered on either side of the visible ones.
 const KEEP: usize = 4;
 /// Space around each page.
-const MARGIN: f32 = 24.;
+const MARGIN: f32 = 24.0;
 
-pub struct PdfView {
-    pub(super) path: PathBuf,
-    document: Option<Document>,
-    error: Option<SharedString>,
-    pages: HashMap<usize, Arc<RenderImage>>,
-    requested: HashSet<usize>,
-    visible: Range<usize>,
-    scroll: UniformListScrollHandle,
-    /// The pane's width in the last frame, which sizes the pages.
-    width: Rc<Cell<Pixels>>,
-    _tasks: Vec<Task<()>>,
-}
+pub fn pdf(path: PathBuf) -> AnyElement {
+    let document = stored(None::<Document>);
+    let pages = signal(Vec::<(f32, f32)>::new());
+    let error = signal(None::<SharedString>);
+    let opened = signal(false);
+    // Rendered pages as `data:` URIs, by index.
+    let rendered = signal(HashMap::<usize, SharedString>::new());
+    let requested = stored(HashSet::<usize>::new());
+    let width = signal(PAGE_WIDTH + 2.0 * MARGIN);
+    let first = signal(0_usize);
 
-impl PdfView {
-    #[cfg(test)]
-    pub(super) fn page_count(&self) -> Option<usize> {
-        self.document.as_ref().map(|document| document.pages.len())
-    }
-
-    pub fn new(path: PathBuf, bytes: Option<Vec<u8>>, cx: &mut Context<Self>) -> Self {
+    spawn(async move {
         let read = path.clone();
-        let open = cx.spawn(async move |this, cx| {
-            let opened = cx
-                .background_spawn(async move {
-                    let bytes = match bytes {
-                        Some(bytes) => bytes,
-                        None => std::fs::read(&read)
-                            .map_err(|err| format!("Could not read {}: {err}", read.display()))?,
-                    };
-                    Document::open(bytes)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                match opened {
-                    Ok(document) => {
-                        let rendered = document.rendered.clone();
-                        this.document = Some(document);
-                        this._tasks.push(cx.spawn(async move |this, cx| {
-                            loop {
-                                // Tests poll: their scheduler refuses wakeups
-                                // that come from the rendering thread.
-                                let page = if cfg!(test) {
-                                    match rendered.try_recv() {
-                                        Ok(page) => page,
-                                        Err(async_channel::TryRecvError::Empty) => {
-                                            cx.background_executor()
-                                                .timer(std::time::Duration::from_millis(10))
-                                                .await;
-                                            continue;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                } else {
-                                    match rendered.recv().await {
-                                        Ok(page) => page,
-                                        Err(_) => break,
-                                    }
-                                };
-                                if this.update(cx, |this, cx| this.receive(page, cx)).is_err() {
-                                    break;
-                                }
-                            }
-                        }));
-                    }
-                    Err(error) => this.error = Some(error.into()),
+        let result = blocking(move || {
+            let bytes = std::fs::read(&read)
+                .map_err(|err| format!("Could not read {}: {err}", read.display()))?;
+            Document::open(bytes)
+        })
+        .await
+        .unwrap_or_else(|_| Err("The PDF reader stopped unexpectedly.".into()));
+        match result {
+            Ok(opened_document) => {
+                let incoming = opened_document.rendered.clone();
+                pages.set(opened_document.pages.clone());
+                document.with(|slot| *slot = Some(opened_document));
+                opened.set(true);
+                while let Ok(page) = incoming.recv().await {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&page.png);
+                    let uri: SharedString = format!("data:image/png;base64,{encoded}").into();
+                    rendered.update(|rendered| {
+                        rendered.insert(page.index, uri);
+                    });
                 }
-                cx.notify();
-            })
-            .ok();
+            }
+            Err(message) => {
+                error.set(Some(message.into()));
+                opened.set(true);
+            }
+        }
+    });
+
+    // The size a page is shown at, for the pane's width.
+    let page_size = move |index: usize| -> (f32, f32) {
+        let (w, h) = pages.with(|pages| pages.get(index).copied().unwrap_or((1.0, 1.0)));
+        let shown = (width.get() - 2.0 * MARGIN).clamp(120.0, PAGE_WIDTH);
+        (shown, shown * h / w.max(1.0))
+    };
+
+    // Asks for the pages around `visible` and lets go of those far from it.
+    let want = move |visible: std::ops::Range<usize>| {
+        let count = pages.with_untracked(Vec::len);
+        let keep = visible.start.saturating_sub(KEEP)..(visible.end + KEEP).min(count);
+        let scale = pixel_ratio();
+        document.with(|document| {
+            let Some(document) = document else { return };
+            requested.with(|requested| {
+                for index in keep.clone() {
+                    if requested.insert(index) {
+                        let (page_width, _) = document.pages[index];
+                        let scale = scale * PAGE_WIDTH / page_width.max(1.0);
+                        document.request(index, scale.clamp(0.5, 4.0));
+                    }
+                }
+                requested.retain(|index| keep.contains(index));
+            });
         });
-        Self {
-            path,
-            document: None,
-            error: None,
-            pages: HashMap::new(),
-            requested: HashSet::new(),
-            visible: 0..0,
-            scroll: UniformListScrollHandle::new(),
-            width: Rc::new(Cell::new(px(PAGE_WIDTH + 2. * MARGIN))),
-            _tasks: vec![open],
+        let far: Vec<usize> = rendered.with_untracked(|rendered| {
+            rendered
+                .keys()
+                .copied()
+                .filter(|index| !keep.contains(index))
+                .collect()
+        });
+        if !far.is_empty() {
+            rendered.update(|rendered| {
+                for index in far {
+                    rendered.remove(&index);
+                }
+            });
         }
-    }
+    };
 
-    fn receive(&mut self, page: Page, cx: &mut Context<Self>) {
-        let Some(buffer) = image::ImageBuffer::from_raw(page.width, page.height, page.bgra) else {
-            return;
-        };
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        if let Some(old) = self.pages.insert(page.index, image) {
-            cx.drop_image(old, None);
+    dynamic(move || {
+        if !opened.get() {
+            return message("Opening…").into_element();
         }
-        cx.notify();
-    }
-
-    /// Asks for the pages in `range` and lets go of those far from it.
-    fn want(&mut self, range: Range<usize>, scale_factor: f32, cx: &mut Context<Self>) {
-        self.visible = range.clone();
-        let Some(document) = &self.document else {
-            return;
-        };
-        let keep = range.start.saturating_sub(KEEP)..(range.end + KEEP).min(document.pages.len());
-        for index in keep.clone() {
-            if self.requested.insert(index) {
-                let (width, _) = document.pages[index];
-                let scale = scale_factor * PAGE_WIDTH / width.max(1.);
-                document.request(index, scale.clamp(0.5, 4.));
-            }
+        if let Some(error) = error.get() {
+            return message(error).into_element();
         }
-        let far: Vec<usize> = self
-            .pages
-            .keys()
-            .copied()
-            .filter(|index| !keep.contains(index))
-            .collect();
-        for index in far {
-            if let Some(old) = self.pages.remove(&index) {
-                cx.drop_image(old, None);
-            }
-            self.requested.remove(&index);
+        if pages.with(Vec::is_empty) {
+            return message("This PDF has no pages.").into_element();
         }
-    }
-
-    /// Every row is as tall as the first page needs at the current width;
-    /// the list requires rows of one height.
-    fn page_size(&self, index: usize) -> Size<Pixels> {
-        let pages = self
-            .document
-            .as_ref()
-            .map(|d| d.pages.as_slice())
-            .unwrap_or_default();
-        let (width, height) = pages.get(index).copied().unwrap_or((1., 1.));
-        let shown = (f32::from(self.width.get()) - 2. * MARGIN).clamp(120., PAGE_WIDTH);
-        size(px(shown), px(shown * height / width.max(1.)))
-    }
-
-    fn render_page(&self, index: usize, cx: &App) -> AnyElement {
-        let row = self.page_size(0).height + px(MARGIN);
-        let page_size = self.page_size(index);
-        let page = div()
-            .w(page_size.width)
-            .h(page_size.height.min(row - px(MARGIN)))
-            .bg(white())
-            .shadow_sm();
-        let page = match self.pages.get(&index) {
-            Some(image) => page.child(img(image.clone()).size_full()),
-            None => page,
-        };
-        h_flex()
-            .w_full()
-            .h(row)
-            .justify_center()
-            .bg(cx.theme().muted)
-            .child(page)
-            .into_any_element()
-    }
-}
-
-impl Render for PdfView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let message = match (&self.error, &self.document) {
-            (Some(error), _) => Some(error.clone()),
-            (None, None) => Some("Opening…".into()),
-            (None, Some(document)) if document.pages.is_empty() => {
-                Some("This PDF has no pages.".into())
-            }
-            _ => None,
-        };
-        if let Some(message) = message {
-            return div()
-                .p_4()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(message)
-                .into_any_element();
-        }
-        let count = self
-            .document
-            .as_ref()
-            .map_or(0, |document| document.pages.len());
-        let scale_factor = window.scale_factor();
-        let first = self.visible.start + 1;
-        let width = self.width.clone();
-        div()
-            .relative()
-            .size_full()
-            .bg(theme.muted)
+        want(0..1);
+        view()
+            .flex_1()
+            .bg(c("muted"))
+            .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
             .child(
-                canvas(
-                    move |bounds, _, _| width.set(bounds.size.width),
-                    |_, _, _, _| {},
+                virtual_list(
+                    move || pages.with(Vec::len),
+                    move |at| {
+                        view().w_full().items_center().pt(px(MARGIN)).child(
+                            view()
+                                .w(move || px(page_size(at.index()).0))
+                                .h(move || px(page_size(at.index()).1))
+                                .bg(rgb(0xffffff))
+                                .shadow_sm()
+                                .child(dynamic(move || {
+                                    let uri = rendered.with(|r| r.get(&at.index()).cloned())?;
+                                    Some(
+                                        image(uri)
+                                            .absolute()
+                                            .inset_0()
+                                            .resize_mode(ResizeMode::Stretch),
+                                    )
+                                })),
+                        )
+                    },
                 )
-                .absolute()
-                .size_full(),
+                .estimated_item_size(px(PAGE_WIDTH * 1.3))
+                .content_padding_bottom(px(MARGIN))
+                .on_viewable_items_change(move |items: &ViewableItems| {
+                    if let Some((start, end)) = items.viewable {
+                        first.set(start);
+                        want(start..end + 1);
+                    }
+                })
+                .flex_1()
+                .test_id("pdf-pages"),
             )
             .child(
-                uniform_list(
-                    "pdf-pages",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        this.want(range.clone(), scale_factor, cx);
-                        range.map(|index| this.render_page(index, cx)).collect()
-                    }),
-                )
-                .track_scroll(&self.scroll)
-                .size_full(),
-            )
-            .child(
-                div()
+                view()
                     .absolute()
-                    .bottom_3()
-                    .right_4()
+                    .bottom(px(12.0))
+                    .right(px(16.0))
                     .px_2()
                     .py_0p5()
-                    .rounded_md()
-                    .bg(theme.background.opacity(0.85))
+                    .rounded(px(6.0))
+                    .bg(move || tok("background").opacity(0.85))
                     .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Page {first} of {count}")),
+                    .border_color(c("border"))
+                    .child(
+                        text(move || {
+                            format!("Page {} of {}", first.get() + 1, pages.with(Vec::len))
+                        })
+                        .text_xs()
+                        .text_color(c("muted-foreground")),
+                    ),
             )
-            .into_any_element()
-    }
+            .into_element()
+    })
+}
+
+fn message(text_: impl Into<SharedString>) -> View {
+    view().p_4().child(
+        text(text_.into())
+            .text_sm()
+            .text_color(c("muted-foreground")),
+    )
 }

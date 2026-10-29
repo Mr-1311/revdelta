@@ -1,0 +1,11 @@
+{
+  "name": "RevDelta",
+  "id": "dev.revdelta.RevDelta",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "assets/revdelta-icon-red-green.png",
+  "rust": ".",
+  "root": "App",
+  "theme": "assets/theme.json",
+  "appearance": "system"
+}

@@ -468,31 +468,47 @@ fn diff_pane(ws: Ws) -> AnyElement {
     dynamic(move || {
         let diff = ws.diff.get()?;
         let two_sided = diff.additions > 0 && diff.deletions > 0;
+        // A selectable view, so the code selects and copies across lines as
+        // a page's text does; the gutter and headers stay out of it.
         Some(
-            diff_view()
-                .component_ref(&ws.diff_view)
-                .patch(Some(diff.patch.clone()))
-                .layout(move || {
-                    if ws.split.get() && two_sided {
-                        DiffLayout::Split
-                    } else {
-                        DiffLayout::Unified
-                    }
-                })
-                .expand_all(move || ws.whole_file.get())
-                .soft_wrap(move || ws.soft_wrap.get())
-                .font_family(Some(mono()))
-                .font_size(px(12.5))
-                .line_height(px(20.0))
-                .styles(diff_styles())
-                .on_line_number_press(move |line: &nsh_base::DiffLine| {
-                    if line.side == nsh_base::DiffSide::New {
-                        ws.edit_at_line(line.line as usize);
-                    }
-                })
-                .flex_1(),
+            view().selectable(true).flex_1().child(
+                diff_view()
+                    .component_ref(&ws.diff_view)
+                    .patch(Some(diff.patch.clone()))
+                    .layout(move || {
+                        if ws.split.get() && two_sided {
+                            DiffLayout::Split
+                        } else {
+                            DiffLayout::Unified
+                        }
+                    })
+                    .expand_all(move || ws.whole_file.get())
+                    .soft_wrap(move || ws.soft_wrap.get())
+                    .font_family(Some(mono()))
+                    .font_size(px(12.5))
+                    .line_height(px(20.0))
+                    .styles(diff_styles())
+                    .classes(diff_classes())
+                    .on_line_number_press(move |line: &nsh_base::DiffLine| {
+                        if line.side == nsh_base::DiffSide::New {
+                            ws.edit_at_line(line.line as usize);
+                        }
+                    })
+                    .flex_1(),
+            ),
         )
     })
+}
+
+/// Keeps the line numbers, change signs, hunk headers and file headers out
+/// of a text selection, so a copy holds the code alone.
+fn diff_classes() -> nsh_base::DiffViewClasses {
+    let mut classes = nsh_base::DiffViewClasses::default();
+    let none = || Some(SharedString::from("select-none"));
+    classes.gutter = none();
+    classes.separator = none();
+    classes.file_header = none();
+    classes
 }
 
 /// The line numbers a little smaller than the text: the view sizes their

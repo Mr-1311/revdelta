@@ -371,6 +371,17 @@ fn terminal_toggles_and_opens_in_the_project() {
     assert!(ui.ws(|ws| ws.terminal_open.get_untracked()));
     assert!(Store::load(&ui.store).terminal_open);
 
+    // Each key goes to the shell once: the hidden input empties after it,
+    // so the next key does not send the earlier ones again.
+    ui.type_into("id:terminal-input", "abc");
+    let left = ui
+        .app
+        .screen()
+        .input_text("id:terminal-input")
+        .unwrap()
+        .map(|text| text.replace('\u{200B}', ""));
+    assert_eq!(left.as_deref(), Some(""));
+
     ui.press("id:terminal-hide");
     assert!(!ui.ws(|ws| ws.terminal_open.get_untracked()));
     // Hidden, the shell keeps running for next time.
@@ -434,6 +445,9 @@ fn clicking_a_changed_file_shows_its_diff() {
         // The bar names the file.
         ui.app.wait_for(&format!("text:{path}")).unwrap();
     }
+    // The code selects as a page's text does.
+    ui.app.wait_for("text:fresh").unwrap();
+    assert!(ui.app.screen().in_selectable_view("text:fresh").unwrap());
 }
 
 #[test]

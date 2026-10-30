@@ -25,7 +25,6 @@ pub mod workspace;
 #[cfg(test)]
 mod ui_tests;
 
-
 use std::path::Path;
 
 use nsh_core::keymap::Modifiers;

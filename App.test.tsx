@@ -49,5 +49,8 @@ test("opens the terminal in the project", async () => {
   const app = await open(".", window);
   await app.press("label:Terminal");
   await app.waitFor("id:terminal");
+  // Each key reaches the shell once: the hidden input empties after it.
+  await app.type("id:terminal-input", "abc");
+  expect((app.value("id:terminal-input") ?? "").replace(/\u200B/g, "")).toBe("");
   await app.press("id:terminal-hide");
 });

@@ -81,7 +81,9 @@ struct Session {
     /// The last press, to count double and triple clicks.
     last_press: Stored<(f64, u32)>,
     input: ElementRef,
-    /// The hidden input's text, emptied as soon as it is sent.
+    /// The hidden input's text, emptied as soon as it is sent. NSH sends a
+    /// value only when it differs from the last one, so emptying alternates
+    /// between "" and [`BLANK`].
     typed: Signal<String>,
 }
 
@@ -369,7 +371,7 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
         focused: signal(false),
         last_press: stored((f64::NEG_INFINITY, 0)),
         input: element_ref(),
-        typed: signal_with(String::new(), SignalEquals::Never),
+        typed: signal(String::new()),
     };
     session.start();
     NEWEST.with(|newest| newest.set(Some(session)));
@@ -480,6 +482,9 @@ fn header(ws: Ws, session: Session) -> View {
         )
 }
 
+/// An empty-looking text for the hidden input (a zero-width space).
+const BLANK: char = '\u{200B}';
+
 /// The hidden input that holds the keyboard focus, and the keys bound
 /// while it does.
 fn keyboard(session: Session) -> View {
@@ -508,8 +513,18 @@ fn keyboard(session: Session) -> View {
                     FOCUSED.with(|focused| focused.set(None));
                 })
                 .on_change(move |text: &str| {
-                    session.type_text(text);
-                    session.typed.set(String::new());
+                    let text = text.replace(BLANK, "");
+                    if text.is_empty() {
+                        return;
+                    }
+                    session.type_text(&text);
+                    session.typed.update(|typed| {
+                        *typed = if typed.is_empty() {
+                            BLANK.to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
                 })
                 .w(px(1.0))
                 .h(px(1.0)),

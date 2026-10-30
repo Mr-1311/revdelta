@@ -8,26 +8,46 @@ use std::time::Duration;
 
 use nsh_core::prelude::*;
 
-use super::state::{BranchPromptKind, Dialog, RemoteFormKind, Tab, Ws};
+use super::shell::Shell;
+use super::state::{BranchPromptKind, Dialog, RemoteFormKind, Tab};
 use crate::app::Shown;
 use crate::store::Appearance;
 
 const STEP_DELAY: Duration = Duration::from_millis(600);
 
-pub fn run(ws: Ws) {
+pub fn run(shell: Shell) {
     let Ok(script) = std::env::var("REVDELTA_DEMO") else {
         return;
     };
-    ws.task(async move {
+    shell.task(async move {
         for step in script.split(';') {
             timer(STEP_DELAY).await;
-            step_once(ws, step.trim());
+            step_once(shell, step.trim());
         }
     });
 }
 
-fn step_once(ws: Ws, step: &str) {
+fn step_once(shell: Shell, step: &str) {
     let (name, argument) = step.split_once(' ').unwrap_or((step, ""));
+    match name {
+        "new-tab" => return shell.new_tab(),
+        "tab" => return shell.go_to_tab(argument.parse().unwrap_or(0)),
+        "open" => return shell.open(argument.into()),
+        "close-tab" => {
+            if let Some(page) = shell.page() {
+                shell.close(page.id);
+            }
+            return;
+        }
+        "wrap" => return shell.toggle_soft_wrap(),
+        "light" => return shell.set_appearance(Appearance::Light),
+        "dark" => return shell.set_appearance(Appearance::Dark),
+        "system" => return shell.set_appearance(Appearance::System),
+        _ => {}
+    }
+    let Some(ws) = shell.current() else {
+        return log::warn!("demo step needs a project: {step}");
+    };
     let project = ws.project.get_untracked();
     match name {
         "changes" => ws.set_tab(Tab::Changes),
@@ -95,14 +115,10 @@ fn step_once(ws: Ws, step: &str) {
             ws.schedule_search(false);
         }
         "search-next" => ws.step_search(true),
-        "wrap" => ws.toggle_soft_wrap(),
         "mode" => ws.toggle_diff_mode(),
         "whole" => ws.toggle_whole_file(),
         "branch" => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
         "message" => ws.commit_message.set(argument.replace("\\n", "\n")),
-        "light" => ws.set_appearance(Appearance::Light),
-        "dark" => ws.set_appearance(Appearance::Dark),
-        "system" => ws.set_appearance(Appearance::System),
         _ => log::warn!("unknown demo step: {step}"),
     }
 }

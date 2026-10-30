@@ -734,7 +734,6 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
                 .style_when(busy, |s| s.opacity(0.6)),
             hint,
         )
-        .window_drag(false)
     };
     Some(
         view()

@@ -1,29 +1,65 @@
-//! Finds the git repositories inside a project folder.
+//! Finds git repositories: the ones inside a project folder, and the ones
+//! under the home folder that the New Tab page offers.
 
 use std::path::{Path, PathBuf};
 
 /// How far below the project folder a repository may sit.
 const MAX_DEPTH: usize = 4;
 
+/// How far below the home folder a repository may sit.
+const HOME_DEPTH: usize = 3;
+
 /// Folders that are large, never hold a repository worth listing, or both.
 const SKIPPED: &[&str] = &["node_modules", "target", "vendor", "dist", "build"];
+
+/// Folders of the home folder itself that are never looked in. The system
+/// asks the user before an app reads some of them on macOS.
+const HOME_SKIPPED: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "Applications",
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Library",
+        "Movies",
+        "Music",
+        "Pictures",
+        "Public",
+    ]
+} else if cfg!(target_os = "windows") {
+    &["AppData", "Music", "Pictures", "Videos"]
+} else {
+    &["Music", "Pictures", "Videos"]
+};
 
 /// Returns every repository root at or under `root`, sorted by path. The
 /// search does not look inside a repository it has found.
 pub fn discover(root: &Path) -> Vec<PathBuf> {
     let mut repos = Vec::new();
-    walk(root, 0, &mut repos);
+    walk(root, 0, MAX_DEPTH, &[], &mut repos);
     repos.sort();
     repos
 }
 
-fn walk(dir: &Path, depth: usize, repos: &mut Vec<PathBuf>) {
+/// Returns the repositories under the home folder `home`, sorted by name.
+pub fn discover_home(home: &Path) -> Vec<PathBuf> {
+    let mut repos = Vec::new();
+    walk(home, 0, HOME_DEPTH, HOME_SKIPPED, &mut repos);
+    repos.sort_by_cached_key(|repo| {
+        repo.file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+    });
+    repos
+}
+
+/// `top` names folders to skip right under the root.
+fn walk(dir: &Path, depth: usize, max: usize, top: &[&str], repos: &mut Vec<PathBuf>) {
     // A worktree or submodule has a `.git` file rather than a directory.
     if dir.join(".git").exists() {
         repos.push(dir.to_path_buf());
         return;
     }
-    if depth == MAX_DEPTH {
+    if depth == max {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -32,12 +68,15 @@ fn walk(dir: &Path, depth: usize, repos: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || SKIPPED.contains(&name.as_ref()) {
+        if name.starts_with('.')
+            || SKIPPED.contains(&name.as_ref())
+            || (depth == 0 && top.contains(&name.as_ref()))
+        {
             continue;
         }
         // `file_type` does not follow symlinks, which keeps the walk finite.
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            walk(&entry.path(), depth + 1, repos);
+            walk(&entry.path(), depth + 1, max, top, repos);
         }
     }
 }
@@ -78,5 +117,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         mkdir(dir.path(), "docs");
         assert!(discover(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn home_is_searched_three_folders_deep() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        mkdir(home, "one/.git");
+        mkdir(home, "dev/two/.git");
+        mkdir(home, "dev/org/three/.git");
+        mkdir(home, "dev/org/deep/four/.git");
+        mkdir(home, ".config/hidden/.git");
+        mkdir(home, "Zebra/.git");
+        assert_eq!(
+            discover_home(home),
+            [
+                home.join("one"),
+                home.join("dev/org/three"),
+                home.join("dev/two"),
+                home.join("Zebra"),
+            ]
+        );
+    }
+
+    #[test]
+    fn home_skips_its_system_folders_at_the_top_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        mkdir(home, "Music/band/.git");
+        mkdir(home, "dev/Music/.git");
+        assert_eq!(discover_home(home), [home.join("dev/Music")]);
     }
 }

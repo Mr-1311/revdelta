@@ -13,6 +13,7 @@ use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::{DialogAnswer, Headless};
 
+use super::shell::Shell;
 use super::state::{Dialog, RemoteFormKind, Tab, Ws};
 use super::workspace::{App, AppProps, test_hook};
 use crate::app::{Selection, Shown};
@@ -33,13 +34,25 @@ struct Ui {
 /// Opens `project` in a window of its own, with a store of its own.
 fn open(project: &Path) -> Ui {
     let config = tempfile::tempdir().unwrap();
+    let mut ui = start(Some(project), config, None);
+    // The project's repositories are read off the engine's thread.
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    ui
+}
+
+/// Opens a window on the store in `config`, looking for repositories in
+/// `home`.
+fn start(project: Option<&Path>, config: tempfile::TempDir, home: Option<&Path>) -> Ui {
     let store = config.path().join("projects.json");
-    let (project_arg, store_arg) = (project.display().to_string(), store.display().to_string());
+    let project_arg = project.map(|project| project.display().to_string());
+    let home_arg = home.unwrap_or(config.path()).display().to_string();
+    let store_arg = store.display().to_string();
     let theme = nsh_base::Theme::from_json(crate::THEME).unwrap();
     let root = Root::new::<App>(move || AppProps {
-        project: Some(SharedString::from(project_arg.clone())).into(),
+        project: project_arg.clone().map(SharedString::from).into(),
         store: Some(SharedString::from(store_arg.clone())).into(),
         no_watch: true.into(),
+        home: Some(SharedString::from(home_arg.clone())).into(),
     })
     .tokens(theme.into_tokens());
     let mut engine = EngineConfig::new(root);
@@ -49,19 +62,16 @@ fn open(project: &Path) -> Ui {
     engine.environment.apple_keyboard = true;
     let mut app = Headless::start(engine).unwrap();
     app.first_render().unwrap();
-    let mut ui = Ui {
+    Ui {
         app,
         store,
         _config: config,
-    };
-    // The project's repositories are read off the engine's thread.
-    ui.until("the project loads", |ws| !ws.loading.get_untracked());
-    ui
+    }
 }
 
 impl Ui {
-    /// Runs `f` with the window's state on the engine's thread.
-    fn ws<R: Send + 'static>(&mut self, f: impl FnOnce(Ws) -> R + Send + 'static) -> R {
+    /// Runs `f` with the window on the engine's thread.
+    fn shell<R: Send + 'static>(&mut self, f: impl FnOnce(Shell) -> R + Send + 'static) -> R {
         let deadline = Instant::now() + PATIENCE;
         let sender = loop {
             if let Some(sender) = test_hook::JOBS.lock().unwrap().get(&self.store).cloned() {
@@ -72,13 +82,39 @@ impl Ui {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         sender
-            .send_blocking(Box::new(move |ws| {
-                tx.send(f(ws)).ok();
+            .send_blocking(Box::new(move |shell| {
+                tx.send(f(shell)).ok();
             }))
             .unwrap();
         let answer = rx.recv_timeout(PATIENCE).expect("the job ran");
         self.app.idle(Duration::from_millis(30)).ok();
         answer
+    }
+
+    /// Runs `f` with the state of the project that shows.
+    fn ws<R: Send + 'static>(&mut self, f: impl FnOnce(Ws) -> R + Send + 'static) -> R {
+        self.shell(|shell| f(shell.current().expect("a project shows")))
+    }
+
+    /// The projects of the tabs, in order; `None` for the New Tab page.
+    fn tabs(&mut self) -> Vec<Option<PathBuf>> {
+        self.shell(|shell| {
+            shell
+                .pages
+                .with_untracked(|pages| pages.iter().map(|page| page.project.clone()).collect())
+        })
+    }
+
+    /// The project of the tab that shows.
+    fn showing(&mut self) -> Option<PathBuf> {
+        self.shell(|shell| shell.page().and_then(|page| page.project))
+    }
+
+    /// Opens `project` as picking it does, and waits for it.
+    fn open_tab(&mut self, project: &Path) {
+        let project = project.to_path_buf();
+        self.shell(move |shell| shell.open(project));
+        self.until("the project loads", |ws| !ws.loading.get_untracked());
     }
 
     /// Waits until `check` holds.
@@ -398,8 +434,11 @@ fn appearance_is_chosen_and_remembered() {
     let root = dir.path().canonicalize().unwrap();
     let mut ui = open(&root);
     for appearance in [Appearance::Dark, Appearance::Light, Appearance::System] {
-        ui.ws(move |ws| ws.set_appearance(appearance));
-        assert_eq!(ui.ws(|ws| ws.appearance.get_untracked()), appearance);
+        ui.shell(move |shell| shell.set_appearance(appearance));
+        assert_eq!(
+            ui.shell(|shell| shell.appearance.get_untracked()),
+            appearance
+        );
         assert_eq!(Store::load(&ui.store).appearance, appearance);
     }
 }
@@ -920,4 +959,244 @@ fn the_ruler_marks_each_change_and_goes_to_one() {
             .and_then(|api| api.current_hunk())
     });
     assert_eq!(current, Some(1));
+}
+
+/// A repository with one commit in a folder of its own.
+fn project() -> (tempfile::TempDir, PathBuf) {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    (dir, root)
+}
+
+#[test]
+fn each_tab_keeps_its_project_while_another_shows() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    write(&a, "a.txt", "changed\n");
+    let mut ui = open(&a);
+    ui.press("id:change-u-a.txt");
+    ui.until("a's diff shows", |ws| ws.diff.get_untracked().is_some());
+    ui.ws(|ws| ws.commit_message.set("half written".into()));
+
+    ui.open_tab(&b);
+    assert_eq!(ui.tabs(), [Some(a.clone()), Some(b.clone())]);
+    assert_eq!(ui.showing().as_ref(), Some(&b));
+    assert!(ui.ws(|ws| ws.shown.get_untracked()).is_none());
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
+
+    // Asking for an open project shows its tab instead of a second one.
+    ui.open_tab(&a);
+    assert_eq!(ui.tabs().len(), 2);
+    assert_eq!(ui.shown_path().as_deref(), Some("a.txt"));
+    assert_eq!(
+        ui.ws(|ws| ws.commit_message.get_untracked()),
+        "half written"
+    );
+
+    let store = Store::load(&ui.store);
+    assert_eq!(store.open_tabs, [a.clone(), b]);
+    assert_eq!(store.last_project, Some(a));
+}
+
+#[test]
+fn a_tab_counts_its_changes_while_another_shows() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[0].id));
+    write(&a, "a.txt", "changed\n");
+    write(&a, "b.txt", "new\n");
+    let repo_of_a = a.clone();
+    ui.shell(move |shell| {
+        let ws = shell.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .find(|page| page.project.as_ref() == Some(&repo_of_a))
+                .and_then(|page| page.ws)
+        });
+        ws.expect("a's tab").refresh();
+    });
+    ui.app
+        .wait_for(&format!("id:project-tab-{id} >> text:2"))
+        .unwrap();
+}
+
+#[test]
+fn closing_the_last_tab_leaves_the_new_tab_page() {
+    let (_a, a) = project();
+    let mut ui = open(&a);
+    ui.key("mod+w");
+    ui.app.wait_for("id:new-tab-filter").unwrap();
+    assert_eq!(ui.tabs(), [None]);
+    // The project stays on the list, and there is nothing left to close.
+    let store = Store::load(&ui.store);
+    assert_eq!(store.projects, [a]);
+    assert!(store.open_tabs.is_empty());
+    ui.key("mod+w");
+    assert_eq!(ui.tabs(), [None]);
+}
+
+#[test]
+fn unsaved_edits_ask_before_their_tab_closes() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let file = b.join("a.txt");
+    ui.ws(move |ws| ws.open(Shown::File(file)));
+    ui.until("the file opens", |ws| ws.editing.get_untracked().is_some());
+    ui.ws(|ws| ws.editor_changed(&"edited\n".into()));
+
+    ui.app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    ui.key("mod+w");
+    ui.app.idle(Duration::from_millis(100)).ok();
+    assert_eq!(ui.tabs().len(), 2);
+
+    ui.app
+        .on_dialog(|_| DialogAnswer::Press("Close Tab".into()));
+    ui.key("mod+w");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs().len() != 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+    }
+    assert_eq!(ui.tabs(), [Some(a)]);
+}
+
+#[test]
+fn the_new_tab_page_opens_found_and_added_repositories() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.keep().canonicalize().unwrap();
+    let (added, fresh) = (home.join("dev/added"), home.join("dev/fresh"));
+    for path in [&added, &fresh] {
+        std::fs::create_dir_all(path).unwrap();
+        git::run(path, &["init", "-q", "-b", "main"]).unwrap();
+    }
+    let config = tempfile::tempdir().unwrap();
+    let store = Store {
+        projects: vec![added.clone()],
+        ..Store::default()
+    };
+    store.save(&config.path().join("projects.json")).unwrap();
+    let mut ui = start(None, config, Some(&home));
+
+    // Nothing was open: the window starts on the page, and a repository
+    // already added is not offered as found.
+    ui.app.wait_for("id:found-fresh").unwrap();
+    ui.app.wait_for("id:project-added").unwrap();
+    assert_eq!(ui.app.screen().count("id:found-added").unwrap(), 0);
+
+    ui.type_into("id:new-tab-filter", "fre");
+    ui.app.wait_for("text:No projects").unwrap();
+    ui.app.wait_for("id:found-fresh").unwrap();
+    ui.type_into("id:new-tab-filter", "sh and more");
+    ui.app.wait_for("text:No new repositories").unwrap();
+    ui.app.clear("id:new-tab-filter").unwrap();
+
+    ui.press("id:found-fresh");
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    // The page became the project's tab.
+    assert_eq!(ui.tabs(), [Some(fresh.clone())]);
+    assert!(Store::load(&ui.store).projects.contains(&fresh));
+
+    ui.key("mod+t");
+    ui.app.wait_for("id:project-fresh").unwrap();
+    assert_eq!(ui.tabs(), [Some(fresh.clone()), None]);
+    // ⌘T again goes to the page that is open.
+    ui.key("mod+t");
+    assert_eq!(ui.tabs().len(), 2);
+
+    ui.press("id:project-fresh >> label:Remove from List");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs().len() != 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+    }
+    assert_eq!(ui.tabs(), [None]);
+    assert!(!Store::load(&ui.store).projects.contains(&fresh));
+}
+
+#[test]
+fn tabs_come_back_on_launch() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let config = tempfile::tempdir().unwrap();
+    let store = Store {
+        projects: vec![a.clone(), b.clone()],
+        open_tabs: vec![a.clone(), PathBuf::from("/gone"), b.clone()],
+        last_project: Some(b.clone()),
+        ..Store::default()
+    };
+    store.save(&config.path().join("projects.json")).unwrap();
+    let mut ui = start(None, config, None);
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    assert_eq!(ui.tabs(), [Some(a), Some(b.clone())]);
+    assert_eq!(ui.showing(), Some(b));
+}
+
+#[test]
+fn keys_step_through_tabs() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let (_c, c) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    ui.open_tab(&c);
+    ui.key("ctrl+1");
+    assert_eq!(ui.showing().as_ref(), Some(&a));
+    ui.key("ctrl+tab");
+    assert_eq!(ui.showing().as_ref(), Some(&b));
+    ui.key("shift+ctrl+tab");
+    ui.key("shift+ctrl+tab");
+    assert_eq!(ui.showing().as_ref(), Some(&c));
+    ui.key("ctrl+1");
+    ui.key("ctrl+9");
+    assert_eq!(ui.showing().as_ref(), Some(&c));
+}
+
+#[test]
+fn a_tab_dragged_over_the_next_swaps_with_it() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[0].id));
+    ui.app
+        .drag(&format!("id:project-tab-{id}"), point(px(230.0), px(0.0)))
+        .unwrap();
+    assert_eq!(ui.tabs(), [Some(b.clone()), Some(a.clone())]);
+    assert_eq!(Store::load(&ui.store).open_tabs, [b, a]);
+}
+
+#[test]
+fn a_tab_menu_closes_the_others() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[0].id));
+    ui.app.right_click(&format!("id:project-tab-{id}")).unwrap();
+    ui.press("text:Close Other Tabs");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs().len() != 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+    }
+    assert_eq!(ui.tabs(), [Some(a.clone())]);
+    assert_eq!(ui.showing(), Some(a));
+}
+
+#[test]
+fn a_tab_closes_from_its_button() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[1].id));
+    ui.press(&format!("id:project-tab-{id} >> label:Close Tab"));
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs().len() != 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+    }
+    assert_eq!(ui.showing(), Some(a));
 }

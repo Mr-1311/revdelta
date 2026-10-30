@@ -4,12 +4,18 @@
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
-use super::search_panel::SearchField;
-use super::state::{BranchPromptKind, SyncKind, Tab, Ws};
+use super::shell::Shell;
+use super::state::{BranchPromptKind, SyncKind, Tab};
 use crate::store::Appearance;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    /// The tab at this index; the last one for 8.
+    GoToTab(u8),
     AddProject,
     Refresh,
     ShowChanges,
@@ -40,7 +46,20 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 27] = [
+    pub const ALL: [Command; 40] = [
+        Command::NewTab,
+        Command::CloseTab,
+        Command::NextTab,
+        Command::PreviousTab,
+        Command::GoToTab(0),
+        Command::GoToTab(1),
+        Command::GoToTab(2),
+        Command::GoToTab(3),
+        Command::GoToTab(4),
+        Command::GoToTab(5),
+        Command::GoToTab(6),
+        Command::GoToTab(7),
+        Command::GoToTab(8),
         Command::AddProject,
         Command::Refresh,
         Command::ShowChanges,
@@ -73,6 +92,19 @@ impl Command {
     /// The keystroke, in `nsh/keymap`'s terms (`mod` is ⌘ on macOS).
     pub fn keystroke(self) -> Option<&'static str> {
         Some(match self {
+            Command::NewTab => "mod+t",
+            Command::CloseTab => "mod+w",
+            Command::NextTab => "ctrl+tab",
+            Command::PreviousTab => "shift+ctrl+tab",
+            Command::GoToTab(0) => "ctrl+1",
+            Command::GoToTab(1) => "ctrl+2",
+            Command::GoToTab(2) => "ctrl+3",
+            Command::GoToTab(3) => "ctrl+4",
+            Command::GoToTab(4) => "ctrl+5",
+            Command::GoToTab(5) => "ctrl+6",
+            Command::GoToTab(6) => "ctrl+7",
+            Command::GoToTab(7) => "ctrl+8",
+            Command::GoToTab(_) => "ctrl+9",
             Command::AddProject => "mod+o",
             Command::Refresh => "mod+r",
             Command::ShowChanges => "mod+1",
@@ -104,16 +136,29 @@ impl Command {
     }
 
     /// Keys a text input would keep for itself, which the app still wants
-    /// there (Commit from the message field, stepping files from anywhere).
+    /// there (Commit from the message field, stepping files and tabs from
+    /// anywhere).
     fn in_text(self) -> bool {
         matches!(
             self,
-            Command::Commit | Command::NextFile | Command::PreviousFile
+            Command::Commit
+                | Command::NextFile
+                | Command::PreviousFile
+                | Command::NewTab
+                | Command::CloseTab
+                | Command::NextTab
+                | Command::PreviousTab
+                | Command::GoToTab(_)
         )
     }
 
     pub fn title(self) -> &'static str {
         match self {
+            Command::NewTab => "New Tab",
+            Command::CloseTab => "Close Tab",
+            Command::NextTab => "Next Tab",
+            Command::PreviousTab => "Previous Tab",
+            Command::GoToTab(_) => "Go to Tab",
             Command::AddProject => "Add Project…",
             Command::Refresh => "Refresh",
             Command::ShowChanges => "Changes",
@@ -144,18 +189,37 @@ impl Command {
         }
     }
 
-    pub fn run(self, ws: Ws) {
+    pub fn run(self, shell: Shell) {
         match self {
-            Command::AddProject => ws.add_project(),
+            Command::NewTab => return shell.new_tab(),
+            Command::CloseTab => {
+                if let Some(page) = shell.page() {
+                    shell.close(page.id);
+                }
+                return;
+            }
+            Command::NextTab => return shell.step_tab(true),
+            Command::PreviousTab => return shell.step_tab(false),
+            Command::GoToTab(8) => return shell.go_to_tab(usize::MAX),
+            Command::GoToTab(index) => return shell.go_to_tab(index.into()),
+            Command::AddProject => return shell.add_project(),
+            Command::ToggleSoftWrap => return shell.toggle_soft_wrap(),
+            Command::UseSystemAppearance => return shell.set_appearance(Appearance::System),
+            Command::UseLightAppearance => return shell.set_appearance(Appearance::Light),
+            Command::UseDarkAppearance => return shell.set_appearance(Appearance::Dark),
+            _ => {}
+        }
+        let Some(ws) = shell.current() else {
+            return;
+        };
+        match self {
             Command::Refresh => ws.refresh(),
             Command::ShowChanges => ws.set_tab(Tab::Changes),
             Command::ShowFiles => ws.set_tab(Tab::Files),
             Command::ShowHistory => ws.set_tab(Tab::History),
             Command::ShowSearch | Command::FindInProject => {
                 ws.focus_search();
-                if let Some(field) = use_context::<SearchField>() {
-                    field.0.focus();
-                }
+                ws.search.field.focus();
             }
             Command::ToggleDiffMode => ws.toggle_diff_mode(),
             Command::NextChange => ws.step_hunk(true),
@@ -171,7 +235,6 @@ impl Command {
                 ws.save_file();
             }
             Command::EditFile => ws.edit_shown(),
-            Command::ToggleSoftWrap => ws.toggle_soft_wrap(),
             Command::ToggleWholeFile => ws.toggle_whole_file(),
             Command::ClearSelection => ws.clear_picks(),
             Command::PickAll => {
@@ -186,15 +249,13 @@ impl Command {
                 }
             }
             Command::ToggleTerminal => ws.toggle_terminal(),
-            Command::UseSystemAppearance => ws.set_appearance(Appearance::System),
-            Command::UseLightAppearance => ws.set_appearance(Appearance::Light),
-            Command::UseDarkAppearance => ws.set_appearance(Appearance::Dark),
+            _ => {}
         }
     }
 }
 
 /// Binds every command's keystroke for as long as the calling scope lives.
-pub fn bind(ws: Ws) {
+pub fn bind(shell: Shell) {
     for command in Command::ALL {
         let Some(keystroke) = command.keystroke() else {
             continue;
@@ -212,7 +273,7 @@ pub fn bind(ws: Ws) {
                 | Command::PreviousFile
         );
         on_key_with(keystroke, KeyOptions { when, repeat }, move |_| {
-            command.run(ws)
+            command.run(shell)
         });
     }
 }

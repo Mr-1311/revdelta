@@ -1,25 +1,30 @@
-//! The window: the title bar, the sidebar and its tabs, the main pane with
-//! the terminal under it, and what floats over them (dialogs, toasts).
+//! The window: the tabs in the title bar and, for a project, the bar under
+//! them, the sidebar and its tabs, the main pane with the terminal under it,
+//! and what floats over them (dialogs, toasts).
 
 use std::path::{Path, PathBuf};
 
 use nsh_base::{DiffLayout, diff_view, editor, h_resizable, resizable_panel, v_resizable};
 use nsh_core::desktop::TitleBarStyle;
-use nsh_core::element::desktop::{set_title_bar, title_bar};
+use nsh_core::element::desktop::set_title_bar;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
     Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block, empty_state,
-    icon, icon_button, item, line, mono, row_icon, spacer, tip, tok, toolbar,
+    icon, icon_button, line, mono, row_icon, spacer, tip, tok, toolbar,
 };
+use super::shell::Shell;
 use super::state::{Tab, Ws};
-use super::{changes_panel, dialogs, diff_ruler, files_panel, history_panel, search_panel};
+use super::tab_strip::{self, TITLE_BAR};
+use super::{
+    changes_panel, dialogs, diff_ruler, files_panel, history_panel, new_tab, search_panel,
+};
 use crate::app::{Shown, display_name, language_for};
 use crate::store::{Appearance, Store};
 
-/// The title bar's height, which the window's own buttons center in.
-const TITLE_BAR: f32 = 40.0;
+/// The bar under the tabs.
+const BAR: f32 = 36.0;
 
 /// What `App` starts with.
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -32,6 +37,9 @@ pub struct AppProps {
     /// Leaves the project's files unwatched (tests refresh by hand).
     #[prop(default)]
     pub no_watch: Prop<bool>,
+    /// Where the New Tab page looks for repositories; the home folder when
+    /// it is left out.
+    pub home: Prop<Option<SharedString>>,
 }
 
 /// RevDelta's window.
@@ -50,83 +58,139 @@ pub fn App(props: AppProps) -> impl IntoElement {
         .get_untracked()
         .map(|path| PathBuf::from(path.as_str()))
         .or_else(|| std::env::var_os("REVDELTA_PROJECT").map(PathBuf::from));
+    let home = props
+        .home
+        .get_untracked()
+        .map(|path| PathBuf::from(path.as_str()))
+        .or_else(dirs::home_dir);
     #[cfg(test)]
     let test_key = store.clone();
-    let ws = Ws::new(store, project, !props.no_watch.get_untracked());
-    provide_context(ws);
+    let shell = Shell::new(store, project, home, !props.no_watch.get_untracked());
     #[cfg(test)]
     if let Some(key) = test_key {
-        test_hook::serve(ws, key);
+        test_hook::serve(shell, key);
     }
-    super::search_panel::provide_field();
-    super::shortcuts::bind(ws);
+    super::shortcuts::bind(shell);
     #[cfg(debug_assertions)]
-    super::demo::run(ws);
+    super::demo::run(shell);
     #[cfg(all(target_os = "macos", not(test)))]
-    super::menu_bar::install(ws);
+    super::menu_bar::install(shell);
     set_title_bar(TitleBarStyle::Hidden, Some(px(TITLE_BAR)));
     // The theme follows the choice made last time.
-    if ws.appearance.get_untracked() != Appearance::System {
-        ws.set_appearance(ws.appearance.get_untracked());
+    if shell.appearance.get_untracked() != Appearance::System {
+        shell.set_appearance(shell.appearance.get_untracked());
     }
     view()
         .flex_1()
         .bg(c("background"))
         .text_color(c("foreground"))
-        .child(title_bar_view(ws))
-        .child(
-            h_resizable()
-                .flex_1()
-                .handle_style(|s| s.w(px(1.0)).bg(c("border")))
-                .child(
-                    resizable_panel()
-                        .size(px(300.0))
-                        .min_size(px(220.0))
-                        .max_size(px(600.0))
-                        .child(sidebar(ws)),
-                )
-                .child(resizable_panel().child(right_pane(ws))),
-        )
-        .child(dialogs::overlay(ws))
-        .child(ws.toasts.view())
+        .child(tab_strip::strip(shell))
+        .child(view().flex_1().min_h(px(0.0)).child(pages(shell)))
+        .child(dynamic(move || {
+            // Follows the tab that shows.
+            let _ = (shell.active.get(), shell.pages.with(Vec::len));
+            untracked(|| shell.current()).map(|ws| {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(dialogs::overlay(ws))
+                    .child(ws.toasts.view())
+            })
+        }))
 }
 
-// --- Title bar ----------------------------------------------------------------
+// --- Tabs' pages --------------------------------------------------------------
 
-fn title_bar_view(ws: Ws) -> View {
+/// A page per tab. Only the one that shows is laid out, but each stays
+/// mounted once it has shown, so it keeps its scroll positions and its
+/// shell. Pages stay in the order they were made: dragging a tab does not
+/// touch them.
+fn pages(shell: Shell) -> AnyElement {
+    let by_age = move || {
+        let mut pages = shell.pages.get();
+        pages.sort_by_key(|page| page.id);
+        pages
+    };
+    each(
+        by_age,
+        |page| page.id,
+        move |page, _| {
+            let page = page.get_untracked();
+            let id = page.id;
+            let shown = move || shell.active.get() == id;
+            let seen = signal(false);
+            effect(move || {
+                if shown() {
+                    seen.set(true);
+                }
+                if let Some(ws) = page.ws {
+                    ws.on_screen.set(shown());
+                }
+            });
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .style_when(move || !shown(), |s| s.hidden())
+                .child(when(
+                    move || seen.get(),
+                    move || match page.ws {
+                        Some(ws) => project_page(ws).into_element(),
+                        None => new_tab::page(shell, id).into_element(),
+                    },
+                ))
+        },
+    )
+}
+
+fn project_page(ws: Ws) -> View {
+    view().flex_1().min_h(px(0.0)).child(bar(ws)).child(
+        h_resizable()
+            .flex_1()
+            .handle_style(|s| s.w(px(1.0)).bg(c("border")))
+            .child(
+                resizable_panel()
+                    .size(px(300.0))
+                    .min_size(px(220.0))
+                    .max_size(px(600.0))
+                    .child(sidebar(ws)),
+            )
+            .child(resizable_panel().child(right_pane(ws))),
+    )
+}
+
+// --- Bar ----------------------------------------------------------------------
+
+/// What acts on the active repository, under the tabs: its branch on the
+/// left, its remote and the terminal on the right.
+fn bar(ws: Ws) -> View {
     view()
         .flex_row()
         .flex_none()
         .items_center()
-        .h(px(TITLE_BAR))
-        .pl(move || title_bar().left + px(10.0))
-        .pr(move || title_bar().right + px(10.0))
+        .h(px(BAR))
+        .px_2()
         .gap_1()
-        .bg(c("title-bar"))
+        .bg(c("background"))
         .border_b_1()
-        .border_color(c("title-bar-border"))
-        .window_drag(true)
-        .child(project_menu(ws))
+        .border_color(c("border"))
         .child(dynamic(move || history_panel::branch_menu(ws)))
         .child(spacer())
         .child(dynamic(move || dialogs::remote_menu(ws)))
         .child(dynamic(move || history_panel::sync_buttons(ws)))
-        .child(when(move || ws.project.with(Option::is_some), divider))
-        .child(
-            tip(
-                btn(
-                    Tone::Ghost,
-                    Size::Small,
-                    Some(Icon::SquareTerminal),
-                    None,
-                    move || ws.toggle_terminal(),
-                )
-                .toggled(move || ws.terminal_open.get())
-                .label("Terminal"),
-                "Terminal (⌃`)",
+        .child(divider())
+        .child(tip(
+            btn(
+                Tone::Ghost,
+                Size::Small,
+                Some(Icon::SquareTerminal),
+                None,
+                move || ws.toggle_terminal(),
             )
-            .window_drag(false),
-        )
+            .toggled(move || ws.terminal_open.get())
+            .label("Terminal"),
+            "Terminal (⌃`)",
+        ))
 }
 
 /// A ghost button with a label and a caret, opening a menu.
@@ -154,59 +218,7 @@ pub fn menu_button(
                 .text_color(c("foreground")),
         )
         .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")));
-    tip(
-        view().window_drag(false).child(dropdown(trigger, entries)),
-        hint,
-    )
-    .into_element()
-}
-
-fn project_menu(ws: Ws) -> AnyElement {
-    menu_button(
-        Icon::Folder,
-        move || {
-            ws.project
-                .with(|project| project.as_deref().map(display_name))
-                .unwrap_or_else(|| "Open Project".into())
-        },
-        "Switch Project",
-        move || {
-            let projects = ws.projects.get_untracked();
-            let current = ws.project.get_untracked();
-            let mut entries = Vec::new();
-            if !projects.is_empty() {
-                entries.push(Entry::Label("Projects".into()));
-            }
-            for project in &projects {
-                let target = project.clone();
-                entries.push(
-                    item(display_name(project), move || {
-                        ws.open_project(target.clone())
-                    })
-                    .checked(current.as_ref() == Some(project)),
-                );
-            }
-            if !projects.is_empty() {
-                entries.push(Entry::Separator);
-            }
-            entries.push(item("Add Project…", move || ws.add_project()).icon(Icon::FolderOpen));
-            if let Some(current) = current {
-                let revealed = current.clone();
-                entries
-                    .push(item(reveal_label(), move || reveal(&revealed)).icon(Icon::FolderOpen));
-                entries.push(Entry::Separator);
-                let removed = current.clone();
-                entries.push(
-                    item(
-                        format!("Remove “{}” from List", display_name(&current)),
-                        move || ws.remove_project(removed.clone()),
-                    )
-                    .icon(Icon::X),
-                );
-            }
-            entries
-        },
-    )
+    tip(view().child(dropdown(trigger, entries)), hint).into_element()
 }
 
 /// "Reveal in Finder", or what the system's file manager is called.
@@ -291,10 +303,16 @@ fn sidebar(ws: Ws) -> View {
             .h(px(26.0))
             .px_2()
             .rounded(px(5.0))
+            // The open tab is as wide as its label and count, and the rest
+            // of the row shares out from there.
             .style_when(active, |s| {
-                s.flex_grow(2.0).bg(c("segmented-active")).shadow_sm()
+                s.flex_grow(2.0)
+                    .flex_shrink_0()
+                    .basis(Length::Auto)
+                    .bg(c("segmented-active"))
+                    .shadow_sm()
             })
-            .style_when(move || !active(), |s| s.flex_grow(1.0))
+            .style_when(move || !active(), |s| s.flex_grow(1.0).min_w(px(0.0)))
             .basis(px(0.0))
             .cursor(Cursor::Pointer)
             .role(AccessibilityRole::Tab)
@@ -373,8 +391,9 @@ fn right_pane(ws: Ws) -> AnyElement {
         .flex_1()
         .handle_style(|s| s.h(px(1.0)).bg(c("border")))
         .on_resize(move |sizes: &Vec<Points>| {
+            // A hidden tab lays out at no size.
             if ws.terminal_open.get_untracked()
-                && let Some(height) = sizes.last()
+                && let Some(height) = sizes.last().filter(|height| height.0 > 0.0)
             {
                 ws.terminal_resized(height.0);
             }
@@ -675,7 +694,7 @@ fn view_toggles(ws: Ws, diff: bool) -> View {
             Icon::TextWrap,
             "Wrap Long Lines (⌥Z)",
             ws.soft_wrap,
-            Box::new(move || ws.toggle_soft_wrap()),
+            Box::new(move || ws.shell.toggle_soft_wrap()),
         ))
 }
 
@@ -949,33 +968,6 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
 
 /// What the main pane shows before anything is picked.
 fn placeholder(ws: Ws) -> View {
-    if ws.project.with(Option::is_none) {
-        return view()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .child(empty_block(
-                Icon::FolderGit2,
-                "Open a project to get started",
-                Some(
-                    "Pick any folder: every git repository inside it is listed, with its \
-                     changes, files and history."
-                        .into(),
-                ),
-            ))
-            .child(tip(
-                btn(
-                    Tone::Primary,
-                    Size::Medium,
-                    Some(Icon::FolderOpen),
-                    Some("Add Project…".into()),
-                    move || ws.add_project(),
-                ),
-                "⌘O",
-            ))
-            .child(view().h(px(64.0)));
-    }
     let shortcut = |keys: &'static str, what: &'static str| {
         view()
             .flex_row()
@@ -1052,19 +1044,19 @@ pub(crate) mod test_hook {
     use std::path::PathBuf;
     use std::sync::{LazyLock, Mutex};
 
-    use super::Ws;
+    use super::Shell;
 
-    pub type Job = Box<dyn FnOnce(Ws) + Send>;
+    pub type Job = Box<dyn FnOnce(Shell) + Send>;
 
     pub static JOBS: LazyLock<Mutex<HashMap<PathBuf, async_channel::Sender<Job>>>> =
         LazyLock::new(Default::default);
 
-    pub fn serve(ws: Ws, key: PathBuf) {
+    pub fn serve(shell: Shell, key: PathBuf) {
         let (sender, receiver) = async_channel::unbounded::<Job>();
         JOBS.lock().unwrap().insert(key, sender);
-        ws.task(async move {
+        shell.task(async move {
             while let Ok(job) = receiver.recv().await {
-                job(ws);
+                job(shell);
             }
         });
     }

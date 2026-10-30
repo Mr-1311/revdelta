@@ -18,6 +18,7 @@ use nsh_base::{DiffView, DiffViewApi, Editor, EditorApi, EditorPosition, EditorS
 use nsh_core::prelude::*;
 
 use super::kit::{Toasts, choose, confirm};
+use super::shell::Shell;
 use crate::app::{Repo, Selection, Shown, display_name, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
@@ -25,7 +26,6 @@ use crate::git::log::{Commit, CommitFile};
 use crate::git::status::ChangeKind;
 use crate::media::{self, MediaKind};
 use crate::search::{self, Options, Results};
-use crate::store::{Appearance, Store};
 use crate::tree::{FileTree, read_text};
 use crate::watcher::ProjectWatcher;
 
@@ -218,6 +218,8 @@ pub struct SearchState {
     pub all_names: Signal<bool>,
     /// Bumped to scroll the results back to the top.
     pub scroll_top: Signal<u64>,
+    /// The field, for ⌘P.
+    pub field: ElementRef,
     cancel: Stored<Arc<AtomicBool>>,
     generation: Stored<u64>,
 }
@@ -260,20 +262,17 @@ impl CommitFiles {
     }
 }
 
-/// The window's state.
+/// One tab's state: its project and everything shown of it.
 #[derive(Clone, Copy)]
 pub struct Ws {
-    store: Stored<Store>,
-    store_path: Stored<Option<PathBuf>>,
+    pub shell: Shell,
     root: Stored<Owner>,
     gens: Stored<Generations>,
     /// The ticker that polls the project's watcher.
     watcher: Stored<Option<Spawned<()>>>,
-    /// Watch the project for changes (tests refresh by hand).
-    watch: Stored<bool>,
+    /// This tab is the one that shows.
+    pub on_screen: Signal<bool>,
     pub project: Signal<Option<PathBuf>>,
-    pub projects: Signal<Vec<PathBuf>>,
-    pub appearance: Signal<Appearance>,
     pub repos: Signal<Vec<Repo>>,
     pub loading: Signal<bool>,
     pub tab: Signal<Tab>,
@@ -334,25 +333,19 @@ pub struct Ws {
 }
 
 impl Ws {
-    /// The state of a new window. `store_path` is where the project list
-    /// lives; `open` is a project to open right away (else the last one).
-    pub fn new(store_path: Option<PathBuf>, open: Option<PathBuf>, watch: bool) -> Self {
-        let store = store_path.as_deref().map(Store::load).unwrap_or_default();
-        let last = open
-            .or_else(|| store.last_project.clone())
-            .filter(|path| path.is_dir());
+    /// The state of a tab showing `project`, which it starts reading.
+    pub fn new(shell: Shell, project: PathBuf) -> Self {
+        let (terminal_open, terminal_height) =
+            shell.read_store(|store| (store.terminal_open, store.terminal_height));
         let ws = Self {
-            projects: signal(store.projects.clone()),
-            appearance: signal(store.appearance),
-            soft_wrap: signal(store.soft_wrap),
-            terminal_open: signal(store.terminal_open),
-            terminal_height: signal(store.terminal_height),
-            store: stored(store),
-            store_path: stored(store_path),
+            soft_wrap: shell.soft_wrap,
+            terminal_open: signal(terminal_open),
+            terminal_height: signal(terminal_height),
+            shell,
             root: stored(Owner::current()),
             gens: stored(Generations::default()),
             watcher: stored(None),
-            watch: stored(watch),
+            on_screen: signal(false),
             project: signal(None),
             repos: signal(Vec::new()),
             loading: signal(false),
@@ -397,6 +390,7 @@ impl Ws {
                 collapsed: signal(HashSet::new()),
                 all_names: signal(false),
                 scroll_top: signal(0),
+                field: element_ref(),
                 cancel: stored(Arc::new(AtomicBool::new(false))),
                 generation: stored(0),
             },
@@ -404,9 +398,7 @@ impl Ws {
             dialog: signal(None),
             toasts: Toasts::new(),
         };
-        if let Some(project) = last {
-            ws.open_project(project);
-        }
+        ws.open_project(project);
         ws
     }
 
@@ -423,75 +415,13 @@ impl Ws {
         blocking(work).await.expect("background work panicked")
     }
 
-    fn save_store(self) {
-        let path = self.store_path.with(|path| path.clone());
-        if let Some(path) = path
-            && let Err(err) = self.store.with(|store| store.save(&path))
-        {
-            self.error
-                .set(Some(format!("Could not save project list: {err}").into()));
-        }
-        self.projects
-            .set(self.store.with(|store| store.projects.clone()));
-    }
+    // --- Project -------------------------------------------------------------
 
-    // --- Projects ------------------------------------------------------------
-
-    /// Asks for a folder and opens it as the project.
-    pub fn add_project(self) {
-        self.task(async move {
-            let picked = Self::off(|| {
-                rfd::FileDialog::new()
-                    .set_title("Add Project")
-                    .pick_folder()
-            })
-            .await;
-            if let Some(path) = picked {
-                self.open_project(path);
-            }
-        });
-    }
-
-    /// Forgets everything about the open project's contents.
-    fn clear_project_state(self) {
-        batch(|| {
-            self.repos.set(Vec::new());
-            self.shown.set(None);
-            self.editing.set(None);
-            self.preview.set(None);
-            self.media.set(None);
-            self.diff.set(None);
-            self.clear_picks();
-            self.active_repo.set(None);
-            self.amend.set(false);
-            self.error.set(None);
-            self.diff_error.set(None);
-            self.history.set(Vec::new());
-            self.history_more.set(false);
-            self.branch_prompt.set(None);
-        });
-        self.gens.with(|gens| {
-            gens.repos += 1;
-            gens.diff += 1;
-            gens.history += 1;
-        });
-    }
-
-    pub fn open_project(self, project: PathBuf) {
-        self.store.with(|store| store.remember(&project));
-        self.save_store();
-        self.clear_project_state();
+    fn open_project(self, project: PathBuf) {
         self.tree.update(|tree| tree.reset(&project));
         self.watch_project(&project);
-        // A shell belongs to its project; the next one starts in the new folder.
         if self.terminal_open.get_untracked() {
             self.terminal_cwd.set(Some(project.clone()));
-        } else if self
-            .terminal_cwd
-            .get_untracked()
-            .is_some_and(|cwd| cwd != project)
-        {
-            self.terminal_cwd.set(None);
         }
         self.project.set(Some(project));
         self.loading.set(true);
@@ -499,24 +429,12 @@ impl Ws {
         self.schedule_search(false);
     }
 
-    pub fn remove_project(self, project: PathBuf) {
-        self.store.with(|store| store.forget(&project));
-        self.save_store();
-        if self.project.get_untracked().as_ref() == Some(&project) {
-            self.project.set(None);
-            self.stop_watching();
-            self.tree.update(FileTree::clear);
-            self.clear_project_state();
-            self.schedule_search(false);
-        }
-    }
-
     /// Refreshes whenever files under `project` change. Without a watcher
     /// (it can fail on exotic file systems) the app still refreshes on
     /// demand.
     fn watch_project(self, project: &Path) {
         self.stop_watching();
-        if !self.watch.with(|watch| *watch) {
+        if !self.shell.watches() {
             return;
         }
         let Ok(watcher) = ProjectWatcher::new(project) else {
@@ -823,8 +741,7 @@ impl Ws {
             self.terminal_cwd.set(Some(project));
         }
         self.terminal_open.set(open);
-        self.store.with(|store| store.terminal_open = open);
-        self.save_store();
+        self.shell.update_store(|store| store.terminal_open = open);
     }
 
     /// Remembers a dragged terminal height.
@@ -833,28 +750,8 @@ impl Ws {
             return;
         }
         self.terminal_height.set(height);
-        self.store.with(|store| store.terminal_height = height);
-        self.save_store();
-    }
-
-    /// Uses the light or dark theme, or follows the system, and remembers
-    /// the choice.
-    pub fn set_appearance(self, appearance: Appearance) {
-        self.appearance.set(appearance);
-        set_color_scheme(match appearance {
-            Appearance::System => nsh_core::element::Appearance::System,
-            Appearance::Light => nsh_core::element::Appearance::Light,
-            Appearance::Dark => nsh_core::element::Appearance::Dark,
-        });
-        self.store.with(|store| store.appearance = appearance);
-        self.save_store();
-    }
-
-    pub fn toggle_soft_wrap(self) {
-        let wrap = !self.soft_wrap.get_untracked();
-        self.soft_wrap.set(wrap);
-        self.store.with(|store| store.soft_wrap = wrap);
-        self.save_store();
+        self.shell
+            .update_store(|store| store.terminal_height = height);
     }
 
     fn show(self, shown: Shown) {

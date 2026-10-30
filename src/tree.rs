@@ -35,11 +35,6 @@ impl FileTree {
         self.expand(root);
     }
 
-    pub fn clear(&mut self) {
-        self.expanded.clear();
-        self.children.clear();
-    }
-
     pub fn toggle(&mut self, dir: &Path) {
         if self.expanded.remove(dir) {
             self.children.remove(dir);

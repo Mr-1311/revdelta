@@ -54,3 +54,11 @@ test("opens the terminal in the project", async () => {
   expect((app.value("id:terminal-input") ?? "").replace(/\u200B/g, "")).toBe("");
   await app.press("id:terminal-hide");
 });
+
+test("opens and closes the New Tab page", async () => {
+  const app = await open(".", window);
+  await app.keyboard.press("mod+t");
+  await app.waitFor("id:new-tab-filter");
+  await app.keyboard.press("mod+w");
+  await app.waitFor("id:change-u-a.txt");
+});

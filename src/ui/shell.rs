@@ -1,0 +1,464 @@
+//! The window above its tabs: which tabs are open, which one shows, and
+//! what they all share (the store, the appearance, the search for
+//! repositories). Each project's tab has a `Ws` of its own and keeps it
+//! while another tab shows.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nsh_core::element::create_root;
+use nsh_core::prelude::*;
+
+use super::kit::confirm;
+use super::state::Ws;
+use crate::app::display_name;
+use crate::discover::discover_home;
+use crate::store::{Appearance, Store};
+
+/// A tab: a project, or the New Tab page.
+#[derive(Clone)]
+pub struct Page {
+    pub id: u64,
+    pub project: Option<PathBuf>,
+    pub ws: Option<Ws>,
+    /// What owns the `Ws`; it goes with the tab.
+    owner: Option<Owner>,
+}
+
+impl PartialEq for Page {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+/// The window's state above the tabs.
+#[derive(Clone, Copy)]
+pub struct Shell {
+    store: Stored<Store>,
+    store_path: Stored<Option<PathBuf>>,
+    root: Stored<Owner>,
+    /// Watch the projects for changes (tests refresh by hand).
+    watch: Stored<bool>,
+    /// Where repositories are looked for.
+    pub home: Stored<Option<PathBuf>>,
+    next_id: Stored<u64>,
+    pub projects: Signal<Vec<PathBuf>>,
+    pub appearance: Signal<Appearance>,
+    /// Long lines wrap instead of scrolling sideways.
+    pub soft_wrap: Signal<bool>,
+    /// The tabs, in the order they show.
+    pub pages: Signal<Vec<Page>>,
+    /// The id of the tab that shows.
+    pub active: Signal<u64>,
+    /// The repositories found under the home folder, once searched.
+    pub found: Signal<Option<Vec<PathBuf>>>,
+}
+
+impl Shell {
+    /// The state of a new window. `store_path` is where the project list
+    /// lives; `open` is a project to show, besides the tabs that come back.
+    pub fn new(
+        store_path: Option<PathBuf>,
+        open: Option<PathBuf>,
+        home: Option<PathBuf>,
+        watch: bool,
+    ) -> Self {
+        let store = store_path.as_deref().map(Store::load).unwrap_or_default();
+        let mut tabs = store.tabs_to_restore();
+        tabs.retain(|path| path.is_dir());
+        let open = open.filter(|path| path.is_dir());
+        let show = open.clone().or_else(|| store.last_project.clone());
+        let shell = Self {
+            projects: signal(store.projects.clone()),
+            appearance: signal(store.appearance),
+            soft_wrap: signal(store.soft_wrap),
+            store: stored(store),
+            store_path: stored(store_path),
+            root: stored(Owner::current()),
+            watch: stored(watch),
+            home: stored(home),
+            next_id: stored(0),
+            pages: signal(Vec::new()),
+            active: signal(0),
+            found: signal(None),
+        };
+        if let Some(project) = open {
+            shell.update_store(|store| store.remember(&project));
+            if !tabs.contains(&project) {
+                tabs.push(project);
+            }
+        }
+        let pages: Vec<Page> = tabs
+            .into_iter()
+            .map(|project| shell.project_page(project))
+            .collect();
+        let shown = pages
+            .iter()
+            .find(|page| page.project == show)
+            .or(pages.first())
+            .map(|page| page.id);
+        shell.pages.set(pages);
+        match shown {
+            Some(id) => shell.activate(id),
+            None => shell.new_tab(),
+        }
+        shell
+    }
+
+    /// Runs `future` as a task of the window, not of whatever started it.
+    pub fn task(self, future: impl Future<Output = ()> + 'static) {
+        let root = self.root.with(|root| *root);
+        root.run(move || {
+            spawn(future);
+        });
+    }
+
+    pub fn watches(self) -> bool {
+        self.watch.with(|watch| *watch)
+    }
+
+    /// Reads the store.
+    pub fn read_store<R>(self, read: impl FnOnce(&Store) -> R) -> R {
+        self.store.with(|store| read(store))
+    }
+
+    /// Changes the store and saves it.
+    pub fn update_store(self, change: impl FnOnce(&mut Store)) {
+        self.store.with(change);
+        let path = self.store_path.with(|path| path.clone());
+        if let Some(path) = path
+            && let Err(err) = self.store.with(|store| store.save(&path))
+            && let Some(ws) = self.current()
+        {
+            ws.error
+                .set(Some(format!("Could not save project list: {err}").into()));
+        }
+        self.projects
+            .set(self.store.with(|store| store.projects.clone()));
+    }
+
+    /// The tab that shows.
+    pub fn page(self) -> Option<Page> {
+        let active = self.active.get_untracked();
+        self.pages
+            .with_untracked(|pages| pages.iter().find(|page| page.id == active).cloned())
+    }
+
+    /// The state of the project that shows; none on the New Tab page.
+    pub fn current(self) -> Option<Ws> {
+        self.page().and_then(|page| page.ws)
+    }
+
+    /// Makes a tab for `project`, its state owned by the tab.
+    fn project_page(self, project: PathBuf) -> Page {
+        let root = self.root.with(|root| *root);
+        let opened = project.clone();
+        let (owner, ws) = root.run(move || create_root(move || Ws::new(self, opened)));
+        Page {
+            id: self.next_id(),
+            project: Some(project),
+            ws: Some(ws),
+            owner: Some(owner),
+        }
+    }
+
+    fn next_id(self) -> u64 {
+        self.next_id.with(|next| {
+            *next += 1;
+            *next
+        })
+    }
+
+    /// Keeps the tabs for the next launch.
+    fn remember_tabs(self) {
+        let open: Vec<PathBuf> = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .filter_map(|page| page.project.clone())
+                .collect()
+        });
+        let shown = self.page().and_then(|page| page.project);
+        self.update_store(|store| {
+            store.open_tabs = open;
+            if shown.is_some() {
+                store.last_project = shown;
+            }
+        });
+    }
+
+    /// Shows the tab `id`.
+    pub fn activate(self, id: u64) {
+        // A field on a hidden page would keep taking what is typed.
+        if self.active.get_untracked() != id {
+            dismiss_keyboard();
+        }
+        self.active.set(id);
+        self.remember_tabs();
+    }
+
+    /// Shows the New Tab page: the one that is open, or a new one at the
+    /// end of the tabs.
+    pub fn new_tab(self) {
+        let open = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .find(|page| page.project.is_none())
+                .map(|page| page.id)
+        });
+        let id = open.unwrap_or_else(|| {
+            let id = self.next_id();
+            self.pages.update(|pages| {
+                pages.push(Page {
+                    id,
+                    project: None,
+                    ws: None,
+                    owner: None,
+                })
+            });
+            id
+        });
+        self.activate(id);
+    }
+
+    /// Shows `project`: in its tab if it has one, else in the New Tab page
+    /// that shows, else in a new tab after the one that shows.
+    pub fn open(self, project: PathBuf) {
+        let open = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .find(|page| page.project.as_ref() == Some(&project))
+                .map(|page| page.id)
+        });
+        if let Some(id) = open {
+            self.activate(id);
+            return;
+        }
+        self.update_store(|store| store.remember(&project));
+        let page = self.project_page(project);
+        let (id, active) = (page.id, self.active.get_untracked());
+        batch(|| {
+            self.pages.update(|pages| {
+                let at = pages.iter().position(|page| page.id == active);
+                match at {
+                    Some(at) if pages[at].project.is_none() => pages[at] = page,
+                    Some(at) => pages.insert(at + 1, page),
+                    None => pages.push(page),
+                }
+            });
+            self.activate(id);
+        });
+    }
+
+    /// Asks for a folder and opens it as a project.
+    pub fn add_project(self) {
+        self.task(async move {
+            let picked = blocking(|| {
+                rfd::FileDialog::new()
+                    .set_title("Add Project")
+                    .pick_folder()
+            })
+            .await
+            .expect("background work panicked");
+            if let Some(path) = picked {
+                self.open(path);
+            }
+        });
+    }
+
+    /// Whether the tab may go: edits nobody saved ask first.
+    async fn may_close(self, page: &Page) -> bool {
+        let Some(ws) = page.ws else {
+            return true;
+        };
+        let dirty = ws.editing.with_untracked(|editing| {
+            editing
+                .as_ref()
+                .filter(|editing| editing.dirty)
+                .map(|editing| display_name(&editing.path))
+        });
+        match dirty {
+            Some(file) => {
+                confirm(
+                    format!("Close with unsaved changes to “{file}”?"),
+                    "Closing the tab drops them.".to_owned(),
+                    "Close Tab",
+                    true,
+                )
+                .await
+            }
+            None => true,
+        }
+    }
+
+    fn page_of(self, id: u64) -> Option<Page> {
+        self.pages
+            .with_untracked(|pages| pages.iter().find(|page| page.id == id).cloned())
+    }
+
+    /// Takes the tab away with its state. The next tab along shows in its
+    /// place, and the New Tab page when it was the last.
+    fn drop_page(self, id: u64) {
+        let Some(page) = self.page_of(id) else {
+            return;
+        };
+        batch(|| {
+            let mut neighbor = None;
+            self.pages.update(|pages| {
+                if let Some(at) = pages.iter().position(|page| page.id == id) {
+                    pages.remove(at);
+                    neighbor = pages.get(at).or(pages.last()).map(|page| page.id);
+                }
+            });
+            if self.active.get_untracked() == id {
+                match neighbor {
+                    Some(next) => self.activate(next),
+                    None => self.new_tab(),
+                }
+            } else {
+                self.remember_tabs();
+            }
+        });
+        // Once the views that read it have gone.
+        if let Some(owner) = page.owner {
+            self.task(async move {
+                timer(Duration::ZERO).await;
+                owner.dispose();
+            });
+        }
+    }
+
+    /// Closes the tab `id`. The project stays in the list. The New Tab page
+    /// is left alone when nothing else is open.
+    pub fn close(self, id: u64) {
+        let Some(page) = self.page_of(id) else {
+            return;
+        };
+        if page.project.is_none() && self.pages.with_untracked(Vec::len) == 1 {
+            return;
+        }
+        self.task(async move {
+            if self.may_close(&page).await {
+                self.drop_page(id);
+            }
+        });
+    }
+
+    /// Closes every tab but `id`.
+    pub fn close_others(self, id: u64) {
+        let others: Vec<Page> = self
+            .pages
+            .with_untracked(|pages| pages.iter().filter(|page| page.id != id).cloned().collect());
+        self.task(async move {
+            self.activate(id);
+            for page in others {
+                if self.may_close(&page).await {
+                    self.drop_page(page.id);
+                }
+            }
+        });
+    }
+
+    /// Forgets `project` and closes its tab.
+    pub fn remove_project(self, project: PathBuf) {
+        let page = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .find(|page| page.project.as_ref() == Some(&project))
+                .cloned()
+        });
+        self.task(async move {
+            if let Some(page) = page {
+                if !self.may_close(&page).await {
+                    return;
+                }
+                self.drop_page(page.id);
+            }
+            self.update_store(|store| store.forget(&project));
+        });
+    }
+
+    /// Shows the tab after (or before) the one that shows, wrapping around.
+    pub fn step_tab(self, forward: bool) {
+        let active = self.active.get_untracked();
+        let next = self.pages.with_untracked(|pages| {
+            let at = pages.iter().position(|page| page.id == active)?;
+            let next = if forward {
+                (at + 1) % pages.len()
+            } else {
+                (at + pages.len() - 1) % pages.len()
+            };
+            Some(pages[next].id)
+        });
+        if let Some(next) = next {
+            self.activate(next);
+        }
+    }
+
+    /// Shows the tab at `index`; the last one when there are fewer.
+    pub fn go_to_tab(self, index: usize) {
+        let id = self
+            .pages
+            .with_untracked(|pages| pages.get(index).or(pages.last()).map(|page| page.id));
+        if let Some(id) = id {
+            self.activate(id);
+        }
+    }
+
+    /// Moves the tab `id` to `index`.
+    pub fn move_tab(self, id: u64, index: usize) {
+        self.pages.update(|pages| {
+            if let Some(at) = pages.iter().position(|page| page.id == id) {
+                let page = pages.remove(at);
+                pages.insert(index.min(pages.len()), page);
+            }
+        });
+    }
+
+    /// Keeps the order tabs were dragged into.
+    pub fn tabs_moved(self) {
+        self.remember_tabs();
+    }
+
+    /// Looks for repositories under the home folder, off the engine's
+    /// thread. What was found last time shows until the new list comes.
+    pub fn scan(self) {
+        let Some(home) = self.home.with(|home| home.clone()) else {
+            self.found.set(Some(Vec::new()));
+            return;
+        };
+        self.task(async move {
+            let found = blocking(move || discover_home(&home))
+                .await
+                .expect("background work panicked");
+            self.found.set(Some(found));
+        });
+    }
+
+    /// Uses the light or dark theme, or follows the system, and remembers
+    /// the choice.
+    pub fn set_appearance(self, appearance: Appearance) {
+        self.appearance.set(appearance);
+        set_color_scheme(match appearance {
+            Appearance::System => nsh_core::element::Appearance::System,
+            Appearance::Light => nsh_core::element::Appearance::Light,
+            Appearance::Dark => nsh_core::element::Appearance::Dark,
+        });
+        self.update_store(|store| store.appearance = appearance);
+    }
+
+    pub fn toggle_soft_wrap(self) {
+        let wrap = !self.soft_wrap.get_untracked();
+        self.soft_wrap.set(wrap);
+        self.update_store(|store| store.soft_wrap = wrap);
+    }
+
+    /// Whether `project` has a tab.
+    pub fn is_open(self, project: &Path) -> bool {
+        self.pages.with(|pages| {
+            pages
+                .iter()
+                .any(|page| page.project.as_deref() == Some(project))
+        })
+    }
+}

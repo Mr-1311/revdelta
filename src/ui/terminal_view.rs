@@ -8,6 +8,7 @@
 //! are bound to send their bytes.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use alacritty_terminal::grid::{Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
@@ -266,6 +267,10 @@ impl Session {
 
     /// Fits the grid to the panel's inner size.
     fn fit(self, width: f32, height: f32) {
+        // A hidden tab lays out at no size; the shell keeps its own.
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
         let (cell_width, cell_height) = self.cell.get_untracked();
         let columns = ((width - 2.0 * PAD_X) / cell_width).floor().max(2.0) as u16;
         let lines = ((height - 2.0 * PAD_Y) / cell_height).floor().max(1.0) as u16;
@@ -375,8 +380,20 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
     };
     session.start();
     NEWEST.with(|newest| newest.set(Some(session)));
+    // The keyboard stays behind when the tab hides, and comes back with it.
+    let had_keyboard = stored(false);
+    effect(move || {
+        if !ws.on_screen.get() {
+            had_keyboard.replace(session.focused.get_untracked());
+        } else if had_keyboard.replace(false) {
+            set_timeout(Duration::from_millis(30), move || session.input.focus());
+        }
+    });
     cleanup(move || {
-        FOCUSED.with(|focused| focused.set(None));
+        // Another tab's terminal may be the one that has the keyboard.
+        if session.focused.get_untracked() {
+            FOCUSED.with(|focused| focused.set(None));
+        }
         NEWEST.with(|newest| newest.set(None));
         if let Some(task) = session.events.with(Option::take) {
             task.cancel();

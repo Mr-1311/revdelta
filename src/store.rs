@@ -20,6 +20,8 @@ pub enum Appearance {
 pub struct Store {
     pub projects: Vec<PathBuf>,
     pub last_project: Option<PathBuf>,
+    /// The projects open in tabs, in the order of the tabs.
+    pub open_tabs: Vec<PathBuf>,
     /// Long lines wrap instead of scrolling sideways.
     pub soft_wrap: bool,
     /// The terminal panel was open when the app last ran.
@@ -33,6 +35,7 @@ impl Default for Store {
         Self {
             projects: Vec::new(),
             last_project: None,
+            open_tabs: Vec::new(),
             soft_wrap: true,
             terminal_open: false,
             terminal_height: 260.,
@@ -78,8 +81,19 @@ impl Store {
 
     pub fn forget(&mut self, project: &Path) {
         self.projects.retain(|known| known != project);
+        self.open_tabs.retain(|open| open != project);
         if self.last_project.as_deref() == Some(project) {
             self.last_project = None;
+        }
+    }
+
+    /// The tabs to open on launch: the ones left open, or the last project
+    /// for a file from before there were tabs.
+    pub fn tabs_to_restore(&self) -> Vec<PathBuf> {
+        if self.open_tabs.is_empty() {
+            self.last_project.iter().cloned().collect()
+        } else {
+            self.open_tabs.clone()
         }
     }
 }
@@ -106,6 +120,21 @@ mod tests {
         store.forget(Path::new("/a"));
         assert_eq!(store.projects, [PathBuf::from("/b")]);
         assert_eq!(store.last_project, None);
+    }
+
+    #[test]
+    fn tabs_come_back_or_fall_back_to_the_last_project() {
+        // A file from before there were tabs.
+        let mut store: Store =
+            serde_json::from_str(r#"{"projects": ["/a", "/b"], "last_project": "/b"}"#).unwrap();
+        assert_eq!(store.tabs_to_restore(), [PathBuf::from("/b")]);
+
+        store.open_tabs = vec![PathBuf::from("/b"), PathBuf::from("/a")];
+        assert_eq!(store.tabs_to_restore(), store.open_tabs);
+
+        store.forget(Path::new("/b"));
+        assert_eq!(store.open_tabs, [PathBuf::from("/a")]);
+        assert_eq!(Store::default().tabs_to_restore(), [] as [PathBuf; 0]);
     }
 
     #[test]

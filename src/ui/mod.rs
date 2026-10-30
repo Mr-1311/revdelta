@@ -1,5 +1,6 @@
 //! The window, drawn with NSH: elements that run once and bind signals to
-//! what they show. `workspace` lays out the window; each tab of the sidebar
+//! what they show. `workspace` lays out the window; `shell` holds its tabs,
+//! each with the state of its project in `state`; each tab of the sidebar
 //! and each viewer of the main pane has a module of its own, and `kit`
 //! holds the pieces they share (buttons, menus, dialogs, rows).
 
@@ -15,11 +16,14 @@ pub mod kit;
 pub mod media_view;
 #[cfg(all(target_os = "macos", not(test)))]
 mod menu_bar;
+pub mod new_tab;
 pub mod pdf_view;
 pub mod preview;
 pub mod search_panel;
+pub mod shell;
 pub mod shortcuts;
 pub mod state;
+pub mod tab_strip;
 pub mod terminal_view;
 pub mod workspace;
 

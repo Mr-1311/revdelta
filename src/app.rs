@@ -62,6 +62,42 @@ pub fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// What each tab of `projects` is called: the folder's name, with its parent
+/// when another project has the same name.
+pub fn tab_titles(projects: &[PathBuf]) -> Vec<String> {
+    projects
+        .iter()
+        .map(|project| {
+            let name = display_name(project);
+            let shared = projects
+                .iter()
+                .filter(|other| display_name(other) == name)
+                .count()
+                > 1;
+            match project.parent().filter(|_| shared) {
+                Some(parent) => format!("{}/{name}", display_name(parent)),
+                None => name,
+            }
+        })
+        .collect()
+}
+
+/// `path` with the home folder written as `~`.
+pub fn tilde_path(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rel) if !rel.as_os_str().is_empty() => format!("~/{}", rel.display()),
+        Some(_) => "~".to_owned(),
+        None => path.display().to_string(),
+    }
+}
+
+/// Whether `path` holds what was typed into a filter, in any case.
+pub fn matches_filter(path: &Path, query: &str) -> bool {
+    path.to_string_lossy()
+        .to_lowercase()
+        .contains(&query.trim().to_lowercase())
+}
+
 /// Discovers the project's repositories and reads each one's status.
 /// Blocking: run on a background thread.
 pub fn load_repos(project: &Path) -> Vec<Repo> {
@@ -166,7 +202,32 @@ pub fn relative_time(timestamp: i64, now: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::relative_time;
+    use std::path::{Path, PathBuf};
+
+    use super::{matches_filter, relative_time, tab_titles, tilde_path};
+
+    #[test]
+    fn tabs_of_the_same_name_show_their_parents() {
+        let projects = ["/a/app", "/b/app", "/c/site"].map(PathBuf::from);
+        assert_eq!(tab_titles(&projects), ["a/app", "b/app", "site"]);
+    }
+
+    #[test]
+    fn paths_under_home_start_with_a_tilde() {
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(tilde_path(Path::new("/Users/me/dev/x"), home), "~/dev/x");
+        assert_eq!(tilde_path(Path::new("/Users/me"), home), "~");
+        assert_eq!(tilde_path(Path::new("/opt/x"), home), "/opt/x");
+        assert_eq!(tilde_path(Path::new("/opt/x"), None), "/opt/x");
+    }
+
+    #[test]
+    fn filter_ignores_case_and_outer_spaces() {
+        let path = Path::new("/Users/me/dev/RevDelta");
+        assert!(matches_filter(path, " revd "));
+        assert!(matches_filter(path, ""));
+        assert!(!matches_filter(path, "oxigen"));
+    }
 
     #[test]
     fn relative_time_picks_the_largest_unit() {

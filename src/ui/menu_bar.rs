@@ -15,8 +15,8 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{NSObject, NSSize, NSString};
 
+use super::shell::Shell;
 use super::shortcuts::Command;
-use super::state::Ws;
 use crate::store::Appearance;
 
 /// The window is never smaller than this.
@@ -108,16 +108,16 @@ fn forward(action: Sel) {
 }
 
 /// Builds the menus and starts the task that runs their commands.
-pub fn install(ws: Ws) {
+pub fn install(shell: Shell) {
     let (sender, receiver) = async_channel::unbounded();
     if SENDER.set(sender).is_err() {
         // A second window shares the menus; the first one's task runs them.
         return;
     }
-    ws.task(async move {
+    shell.task(async move {
         while let Ok(message) = receiver.recv().await {
             match message {
-                Message::Run(command) => command.run(ws),
+                Message::Run(command) => command.run(shell),
                 Message::Copy => {
                     if !super::terminal_view::copy_selection() {
                         DispatchQueue::main().exec_async(|| forward(sel!(copy:)));
@@ -131,7 +131,7 @@ pub fn install(ws: Ws) {
             }
         }
     });
-    let appearance = ws.appearance.get_untracked();
+    let appearance = shell.appearance.get_untracked();
     DispatchQueue::main().exec_async(move || {
         if let Some(mtm) = MainThreadMarker::new() {
             build(mtm, appearance);
@@ -149,7 +149,7 @@ pub fn install(ws: Ws) {
     });
     // The check mark follows the chosen appearance.
     effect(move || {
-        let appearance = ws.appearance.get();
+        let appearance = shell.appearance.get();
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 check_appearance(mtm, appearance);
@@ -196,7 +196,16 @@ fn build(mtm: MainThreadMarker, appearance: Appearance) {
     let Some(bar) = app.mainMenu() else {
         return;
     };
-    let file = vec![C(AddProject), C(Refresh), S, C(EditFile), C(SaveFile)];
+    let file = vec![
+        C(NewTab),
+        C(AddProject),
+        C(CloseTab),
+        S,
+        C(Refresh),
+        S,
+        C(EditFile),
+        C(SaveFile),
+    ];
     let view = vec![
         C(ShowChanges),
         C(ShowFiles),
@@ -224,6 +233,9 @@ fn build(mtm: MainThreadMarker, appearance: Appearance) {
         C(PreviousChange),
         C(NextFile),
         C(PreviousFile),
+        S,
+        C(NextTab),
+        C(PreviousTab),
     ];
     let repository = vec![C(Commit), C(NewBranch), S, C(Fetch), C(Pull), C(Push)];
     // After the app menu: File; after Edit: View and Repository.
@@ -237,6 +249,7 @@ fn build(mtm: MainThreadMarker, appearance: Appearance) {
     bar.insertItem_atIndex(&holder(mtm, "View", &view), after_edit);
     bar.insertItem_atIndex(&holder(mtm, "Repository", &repository), after_edit + 1);
     take_over_edit_menu(mtm, &bar);
+    free_close_key(&bar);
     check_appearance(mtm, appearance);
 }
 
@@ -311,6 +324,22 @@ fn take_over_edit_menu(mtm: MainThreadMarker, bar: &NSMenu) {
     }
 }
 
+/// ⌘W closes a tab, not the window; the Window menu's Close keeps its name.
+fn free_close_key(bar: &NSMenu) {
+    for index in 0..bar.numberOfItems() {
+        let Some(menu) = bar.itemAtIndex(index).and_then(|item| item.submenu()) else {
+            continue;
+        };
+        for index in 0..menu.numberOfItems() {
+            if let Some(item) = menu.itemAtIndex(index)
+                && item.action() == Some(sel!(performClose:))
+            {
+                item.setKeyEquivalent(&NSString::from_str(""));
+            }
+        }
+    }
+}
+
 fn check_appearance(mtm: MainThreadMarker, appearance: Appearance) {
     let app = NSApplication::sharedApplication(mtm);
     let Some(bar) = app.mainMenu() else {
@@ -362,6 +391,7 @@ fn key_equivalent(keystroke: &str) -> Option<(String, NSEventModifierFlags)> {
     let function = |code: u32| char::from_u32(code).map(String::from);
     let key = match key {
         "enter" => "\r".to_owned(),
+        "tab" => "\t".to_owned(),
         "up" => function(0xF700)?,
         "down" => function(0xF701)?,
         "f7" => function(0xF70A)?,

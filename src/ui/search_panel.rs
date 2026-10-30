@@ -85,14 +85,8 @@ pub fn hit(ws: Ws, row: Row) -> Option<Hit> {
     })
 }
 
-/// The search field's focus, for ⌘P.
-#[derive(Clone, Copy)]
-pub struct SearchField(pub ElementRef);
-
 pub fn panel(ws: Ws) -> AnyElement {
-    let field_ref = use_context::<SearchField>()
-        .map(|field| field.0)
-        .unwrap_or_else(element_ref);
+    let field_ref = ws.search.field;
     // Coming to the tab puts the keyboard in the field.
     set_timeout(std::time::Duration::from_millis(30), move || {
         field_ref.focus()
@@ -600,13 +594,6 @@ fn header(title: &'static str, count: String, detail: Option<String>) -> View {
         )
         .child(count_pill(count))
         .child(detail.map(|detail| text(detail).text_xs().text_color(c("muted-foreground"))))
-}
-
-/// Puts the Search tab's field in reach of ⌘P.
-pub fn provide_field() -> ElementRef {
-    let field = element_ref();
-    provide_context(SearchField(field));
-    field
 }
 
 /// The tab is the Search tab (for the arrow keys).

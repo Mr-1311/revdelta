@@ -46,11 +46,13 @@ pub enum Shown {
     Change(Selection),
     /// A whole file from the file browser.
     File(PathBuf),
-    /// Everything one commit changed.
+    /// One commit, and the file of it whose changes show (none until its
+    /// files are read, or when it changed none).
     Commit {
         repo: PathBuf,
         hash: String,
         subject: String,
+        file: Option<String>,
     },
 }
 

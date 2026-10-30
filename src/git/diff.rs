@@ -42,12 +42,28 @@ pub fn untracked(repo: &Path, path: &str) -> Result<String> {
     )
 }
 
-/// Everything a commit changed.
-pub fn commit(repo: &Path, hash: &str, context: Context) -> Result<String> {
-    run(
-        repo,
-        &["show", "--format=", "--patch", context.flag(), hash, "--"],
-    )
+/// What a commit changed in one file (a merge: against its first parent).
+/// A renamed file names its old path too, so the rename is found.
+pub fn commit_file(
+    repo: &Path,
+    hash: &str,
+    path: &str,
+    orig_path: Option<&str>,
+    context: Context,
+) -> Result<String> {
+    let mut args = vec![
+        "show",
+        "--format=",
+        "--patch",
+        "-M",
+        "--diff-merges=first-parent",
+        context.flag(),
+        hash,
+        "--",
+    ];
+    args.extend(orig_path);
+    args.push(path);
+    run(repo, &args)
 }
 
 #[cfg(test)]
@@ -85,7 +101,7 @@ mod tests {
         let dir = repo();
         write(dir.path(), "a.txt", "one\n");
         commit_all(dir.path(), "init");
-        let patch = commit(dir.path(), "HEAD", Context::Hunks).unwrap();
+        let patch = commit_file(dir.path(), "HEAD", "a.txt", None, Context::Hunks).unwrap();
         assert!(patch.contains("+one"));
     }
 

@@ -427,6 +427,18 @@ fn content(ws: Ws) -> AnyElement {
             super::preview::preview(ws).into_element()
         }
         (Some(Shown::File(_)), None) => file_editor(ws).into_element(),
+        (Some(Shown::Commit { file: None, .. }), None)
+            if ws
+                .commit_files
+                .with(|files| files.as_ref().is_some_and(|f| f.files.is_empty())) =>
+        {
+            empty_state(
+                Icon::GitCommitVertical,
+                "No file changes",
+                Some("This commit changed no files.".into()),
+            )
+            .into_element()
+        }
         (Some(_), None) => diff_pane(ws).into_element(),
     }
 }
@@ -677,13 +689,32 @@ fn file_stepper(ws: Ws, selection: crate::app::Selection) -> View {
         .repos
         .with(|repos| super::state::change_selections(repos));
     let position = selections.iter().position(|row| *row == selection);
-    let many = selections.len() > 1;
+    stepper(ws, position, selections.len())
+}
+
+/// Where the shown file is among its commit's, and the buttons that step
+/// through them.
+fn commit_file_stepper(ws: Ws, repo: &Path, hash: &str, file: &str) -> View {
+    let (position, count) = ws.commit_files.with(|files| {
+        let files = files
+            .as_ref()
+            .filter(|files| files.repo == repo && files.hash == hash)
+            .map(|files| files.files.as_slice())
+            .unwrap_or_default();
+        (files.iter().position(|f| f.path == file), files.len())
+    });
+    stepper(ws, position, count)
+}
+
+/// "2 of 5" and the previous and next file buttons.
+fn stepper(ws: Ws, position: Option<usize>, count: usize) -> View {
+    let many = count > 1;
     view()
         .flex_row()
         .items_center()
         .gap_0p5()
         .child(position.map(|ix| {
-            text(format!("{} of {}", ix + 1, selections.len()))
+            text(format!("{} of {}", ix + 1, count))
                 .px_1()
                 .text_xs()
                 .text_color(c("muted-foreground"))
@@ -727,6 +758,11 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             Shown::Change(selection) => {
                 (selection.repo.join(&selection.path), Some(selection.staged))
             }
+            Shown::Commit {
+                repo,
+                file: Some(file),
+                ..
+            } => (repo.join(file), None),
             Shown::Commit { .. } => return None,
         };
         let info = (!preview.compare)
@@ -843,15 +879,16 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                     .into_element(),
             )
         }
-        Shown::Commit { .. } if ws.diff_error.with(Option::is_none) => {
+        Shown::Commit {
+            repo,
+            hash,
+            file: Some(file),
+            ..
+        } if ws.diff_error.with(Option::is_none) => {
             let diff = ws.diff.get()?;
-            let label = match diff.files {
-                1 => "1 file changed".to_string(),
-                count => format!("{count} files changed"),
-            };
             Some(
                 toolbar()
-                    .child(text(label).text_xs().text_color(c("muted-foreground")))
+                    .child(path_label(ws, &repo.join(&file)))
                     .child(
                         text(format!("+{}", diff.additions))
                             .text_xs()
@@ -864,18 +901,8 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c("red")),
                     )
+                    .child(commit_file_stepper(ws, &repo, &hash, &file))
                     .child(spacer())
-                    .child(icon_button(
-                        Icon::ChevronsDownUp,
-                        "Collapse All Files (⌘[)",
-                        move || ws.set_all_collapsed(true),
-                    ))
-                    .child(icon_button(
-                        Icon::ChevronsUpDown,
-                        "Expand All Files (⌘])",
-                        move || ws.set_all_collapsed(false),
-                    ))
-                    .child(divider())
                     .child(view_toggles(ws, true))
                     .into_element(),
             )

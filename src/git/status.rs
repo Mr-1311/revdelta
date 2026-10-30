@@ -14,7 +14,7 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
-    fn from_code(code: char) -> Option<Self> {
+    pub(crate) fn from_code(code: char) -> Option<Self> {
         Some(match code {
             'M' => Self::Modified,
             'A' => Self::Added,

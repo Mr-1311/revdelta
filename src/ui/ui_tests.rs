@@ -572,7 +572,7 @@ fn editing_a_changed_file_and_saving_it() {
 }
 
 #[test]
-fn commit_diff_folds_and_shows_whole_files() {
+fn commit_file_diff_reveals_its_whole_file() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let text = |last: &str| {
@@ -581,32 +581,92 @@ fn commit_diff_folds_and_shows_whole_files() {
         text
     };
     write(&root, "a.txt", &text("old\n"));
-    write(&root, "b.txt", "one\n");
     commit_all(&root, "init");
     write(&root, "a.txt", &text("new\n"));
-    write(&root, "b.txt", "two\n");
     commit_all(&root, "second");
     let mut ui = open(&root);
     ui.press("id:tab-history");
     ui.press("id:commit-0");
-    ui.until("the commit's diff shows", |ws| {
-        ws.diff.with(|d| d.as_ref().is_some_and(|d| d.files == 2))
+    // The file is fetched whole, so lines far from the change can show.
+    ui.until("the file's diff shows", |ws| {
+        ws.diff
+            .with(|d| d.as_ref().is_some_and(|d| d.patch.contains(" line 1\n")))
     });
-    ui.app.wait_for("text:2 files changed").unwrap();
-    for (label, collapsed) in [
-        ("Collapse All Files (⌘[)", true),
-        ("Expand All Files (⌘])", false),
-    ] {
-        ui.press(&format!("label:{label}"));
-        let files = ui.diff_files();
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|f| f.3 == collapsed), "{files:?}");
-    }
+    ui.app.wait_for("text:1 of 1").unwrap();
     ui.press("label:Show Whole File (⌘⇧W)");
     assert!(ui.ws(|ws| ws.whole_file.get_untracked()));
-    ui.until("the whole files load", |ws| ws.diff.with(Option::is_some));
     assert_eq!(ui.ws(|ws| ws.diff_error.get_untracked()), None);
-    assert_eq!(ui.diff_files().len(), 2);
+    assert_eq!(ui.diff_files().len(), 1);
+}
+
+#[test]
+fn a_commit_lists_its_files_and_shows_one_at_a_time() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    write(&root, "docs/b.md", "# B\n");
+    write(&root, "c.txt", "see\n");
+    commit_all(&root, "three files");
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.until("the history loads", |ws| ws.history.with(|h| h.len() == 2));
+    assert!(!ui.app.screen().shows("a.txt"));
+
+    // The newest commit opens with its files under it, the first shown.
+    ui.press("id:commit-0");
+    ui.app
+        .wait_for("id:commit-files >> id:commit-file-docs/b.md")
+        .unwrap();
+    for path in ["a.txt", "c.txt"] {
+        ui.app
+            .wait_for(&format!("id:commit-files >> id:commit-file-{path}"))
+            .unwrap();
+    }
+    let shown_file = |ui: &mut Ui| {
+        ui.ws(|ws| match ws.shown.get_untracked() {
+            Some(Shown::Commit { file, .. }) => file,
+            _ => None,
+        })
+    };
+    ui.until("the first file shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { file: Some(f), .. }) if f == "a.txt")
+            && ws.diff.with(Option::is_some)
+    });
+    let files = ui.diff_files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].0.as_str(), files[0].1, files[0].2),
+        ("a.txt", 1, 1)
+    );
+
+    // Another file's changes alone.
+    ui.press("id:commit-file-c.txt");
+    ui.until("c.txt shows", |ws| {
+        ws.diff
+            .with(|diff| diff.as_ref().is_some_and(|d| d.patch.contains("+see")))
+    });
+    assert_eq!(shown_file(&mut ui).as_deref(), Some("c.txt"));
+    assert_eq!(ui.diff_files().len(), 1);
+    ui.app.wait_for("text:2 of 3").unwrap();
+
+    // The file keys step through the commit's files, wrapping.
+    ui.key("mod+alt+down");
+    ui.until("docs/b.md shows", |ws| {
+        ws.diff
+            .with(|diff| diff.as_ref().is_some_and(|d| d.patch.contains("+# B")))
+    });
+    assert_eq!(shown_file(&mut ui).as_deref(), Some("docs/b.md"));
+
+    // The older commit closes the newer one's list and opens its own.
+    ui.press("id:commit-1");
+    ui.app.wait_for("id:commit-file-a.txt").unwrap();
+    ui.until("the old commit's file shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { subject, file: Some(f), .. })
+            if subject == "init" && f == "a.txt")
+    });
+    assert!(!ui.app.screen().shows("c.txt"));
 }
 
 #[test]

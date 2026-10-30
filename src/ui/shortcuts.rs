@@ -31,8 +31,6 @@ pub enum Command {
     EditFile,
     ToggleSoftWrap,
     ToggleWholeFile,
-    CollapseAll,
-    ExpandAll,
     ClearSelection,
     PickAll,
     ToggleTerminal,
@@ -42,7 +40,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 29] = [
+    pub const ALL: [Command; 27] = [
         Command::AddProject,
         Command::Refresh,
         Command::ShowChanges,
@@ -64,8 +62,6 @@ impl Command {
         Command::EditFile,
         Command::ToggleSoftWrap,
         Command::ToggleWholeFile,
-        Command::CollapseAll,
-        Command::ExpandAll,
         Command::ClearSelection,
         Command::PickAll,
         Command::ToggleTerminal,
@@ -98,8 +94,6 @@ impl Command {
             Command::EditFile => "mod+e",
             Command::ToggleSoftWrap => "alt+z",
             Command::ToggleWholeFile => "shift+mod+w",
-            Command::CollapseAll => "mod+[",
-            Command::ExpandAll => "mod+]",
             Command::ClearSelection => "escape",
             Command::PickAll => "mod+a",
             Command::ToggleTerminal => "ctrl+`",
@@ -141,8 +135,6 @@ impl Command {
             Command::EditFile => "Edit File / Show Diff",
             Command::ToggleSoftWrap => "Toggle Line Wrap",
             Command::ToggleWholeFile => "Toggle Whole File",
-            Command::CollapseAll => "Collapse All Files",
-            Command::ExpandAll => "Expand All Files",
             Command::ClearSelection => "Clear Selection",
             Command::PickAll => "Select All Rows",
             Command::ToggleTerminal => "Toggle Terminal",
@@ -181,8 +173,6 @@ impl Command {
             Command::EditFile => ws.edit_shown(),
             Command::ToggleSoftWrap => ws.toggle_soft_wrap(),
             Command::ToggleWholeFile => ws.toggle_whole_file(),
-            Command::CollapseAll => ws.set_all_collapsed(true),
-            Command::ExpandAll => ws.set_all_collapsed(false),
             Command::ClearSelection => ws.clear_picks(),
             Command::PickAll => {
                 // In the editor ⌘A selects its text.

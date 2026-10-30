@@ -8,8 +8,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, Size, Tone, btn, c, chip, divider, empty_state, field, icon, item, line, list_row, mono,
-    sub, tip, tok, with_menu,
+    Entry, ROW, Size, Tone, btn, c, chip, divider, empty_state, field, icon, item, line, list_row,
+    mono, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
 use super::state::{BranchPromptKind, SyncKind, Ws};
@@ -17,7 +17,8 @@ use super::workspace::menu_button;
 use crate::app::{Shown, relative_time};
 use crate::git;
 use crate::git::branch::ResetMode;
-use crate::git::log::Commit;
+use crate::git::log::{Commit, CommitFile};
+use crate::git::status::ChangeKind;
 
 /// How a decoration from `git log` reads: its name, and the color that
 /// says what it is.
@@ -132,7 +133,12 @@ fn list(ws: Ws, repo: PathBuf) -> View {
                     let ix = at.index();
                     let last =
                         ix + 1 == ws.history.with_untracked(Vec::len) && !ws.history_more.get();
-                    Some(commit_row(ws, repo.clone(), ix, commit, last, now))
+                    let hash = commit.hash.clone();
+                    Some(
+                        view()
+                            .child(commit_row(ws, repo.clone(), ix, commit, last, now))
+                            .child(commit_files(ws, repo.clone(), hash, last)),
+                    )
                 })
             },
         )
@@ -158,11 +164,7 @@ fn commit_row(
         )
     });
     let selected = move || selected.get();
-    let target = Shown::Commit {
-        repo: repo.clone(),
-        hash: commit.hash.clone(),
-        subject: commit.subject.clone(),
-    };
+    let target = (repo.clone(), commit.hash.clone(), commit.subject.clone());
     let head = commit
         .refs
         .iter()
@@ -206,7 +208,10 @@ fn commit_row(
         .pr_3()
         .test_id(&format!("commit-{ix}"))
         .label(commit.subject.clone())
-        .on_press(move || ws.open(target.clone()))
+        .on_press(move || {
+            let (repo, hash, subject) = target.clone();
+            ws.open_commit(repo, hash, subject)
+        })
         .child(rail)
         .child(dot)
         .child(
@@ -257,6 +262,134 @@ fn commit_row(
     with_menu(row, move || commit_menu(ws, repo.clone(), commit.clone())).into_element()
 }
 
+/// The files the open commit changed, under its row: pressing one shows
+/// its changes.
+fn commit_files(ws: Ws, repo: PathBuf, hash: String, last: bool) -> AnyElement {
+    let (open_repo, open_hash) = (repo.clone(), hash.clone());
+    let open = computed(move || {
+        matches!(
+            ws.shown.get(),
+            Some(Shown::Commit { repo: r, hash: h, .. }) if h == open_hash && r == open_repo
+        )
+    });
+    dynamic(move || {
+        if !open.get() {
+            return None;
+        }
+        let files = ws.commit_files.with(|files| {
+            files
+                .as_ref()
+                .filter(|files| files.repo == repo && files.hash == hash)
+                .map(|files| files.files.clone())
+        })?;
+        // The rail runs on past the files to the next commit.
+        let rail = (!last).then(|| {
+            view()
+                .absolute()
+                .left(px(17.0))
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .w(px(2.0))
+                .bg(c("border"))
+        });
+        let rows = files.into_iter().map(|file| commit_file_row(ws, file));
+        let empty = (rows.len() == 0).then(|| {
+            view().h(px(ROW)).pl(px(34.0)).justify_center().child(
+                text("No file changes")
+                    .text_xs()
+                    .text_color(c("muted-foreground")),
+            )
+        });
+        Some(
+            view()
+                .relative()
+                .pb_1()
+                .test_id("commit-files")
+                .child(rail)
+                .children(rows)
+                .child(empty),
+        )
+    })
+    .into_element()
+}
+
+fn commit_file_row(ws: Ws, file: CommitFile) -> View {
+    let path = file.path.clone();
+    let shown_path = path.clone();
+    let selected = computed(
+        move || matches!(ws.shown.get(), Some(Shown::Commit { file: Some(f), .. }) if f == shown_path),
+    );
+    let selected = move || selected.get();
+    let (letter, color) = match file.kind {
+        kind @ ChangeKind::Added => (kind.letter(), "green"),
+        kind @ ChangeKind::Deleted => (kind.letter(), "red"),
+        kind => (kind.letter(), "yellow"),
+    };
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
+        None => (None, path.clone()),
+    };
+    let deleted = file.kind == ChangeKind::Deleted;
+    let counts = file.added.zip(file.deleted).map(|(added, deleted)| {
+        view()
+            .flex_row()
+            .flex_none()
+            .gap_1()
+            .child((added > 0).then(|| text(format!("+{added}")).text_xs().text_color(c("green"))))
+            .child(
+                (deleted > 0).then(|| text(format!("−{deleted}")).text_xs().text_color(c("red"))),
+            )
+    });
+    let pressed = path.clone();
+    list_row(selected)
+        .h(px(26.0))
+        .pl(px(32.0))
+        .pr_3()
+        .gap_2()
+        .test_id(&format!("commit-file-{path}"))
+        .label(path.clone())
+        .on_press(move || {
+            if let Some(Shown::Commit {
+                repo,
+                hash,
+                subject,
+                ..
+            }) = ws.shown.get_untracked()
+            {
+                ws.open(Shown::Commit {
+                    repo,
+                    hash,
+                    subject,
+                    file: Some(pressed.clone()),
+                });
+            }
+        })
+        .child(status_badge(letter, color))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1p5()
+                .overflow_hidden()
+                .child(
+                    line(name)
+                        .text_sm()
+                        .font_weight(FontWeight::NORMAL)
+                        .style_when(selected, |s| s.font_weight(FontWeight::MEDIUM))
+                        .text_color(if deleted {
+                            c("muted-foreground")
+                        } else {
+                            c("foreground")
+                        })
+                        .style_when(move || deleted, |s| s.line_through()),
+                )
+                .child(dir.map(|dir| line(dir).text_xs().text_color(c("muted-foreground")))),
+        )
+        .child(counts)
+}
+
 /// The right-click menu of a commit in the history.
 fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
     let act = |f: fn(Ws, PathBuf, String)| {
@@ -298,6 +431,7 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
         repo,
         hash,
         subject,
+        ..
     }) = ws.shown.get()
     else {
         return None;

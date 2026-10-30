@@ -21,7 +21,7 @@ use super::kit::{Toasts, choose, confirm};
 use crate::app::{Repo, Selection, Shown, display_name, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
-use crate::git::log::Commit;
+use crate::git::log::{Commit, CommitFile};
 use crate::git::status::ChangeKind;
 use crate::media::{self, MediaKind};
 use crate::search::{self, Options, Results};
@@ -243,6 +243,21 @@ struct Generations {
     diff: u64,
     history: u64,
     load: u64,
+    commit_files: u64,
+}
+
+/// The files a commit changed, as the history lists them under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFiles {
+    pub repo: PathBuf,
+    pub hash: String,
+    pub files: Vec<CommitFile>,
+}
+
+impl CommitFiles {
+    fn of(&self, repo: &Path, hash: &str) -> bool {
+        self.repo == repo && self.hash == hash
+    }
 }
 
 /// The window's state.
@@ -302,6 +317,8 @@ pub struct Ws {
     pub history: Signal<Vec<Commit>>,
     /// Whether older commits remain to be loaded.
     pub history_more: Signal<bool>,
+    /// The files of the commit last opened from the history.
+    pub commit_files: Signal<Option<CommitFiles>>,
     pub branch_prompt: Signal<Option<BranchPrompt>>,
     pub branch_name: Signal<String>,
     /// The remote operation in flight, if any.
@@ -364,6 +381,7 @@ impl Ws {
             amend: signal(false),
             history: signal(Vec::new()),
             history_more: signal(false),
+            commit_files: signal(None),
             branch_prompt: signal(None),
             branch_name: signal(String::new()),
             syncing: signal(None),
@@ -912,7 +930,9 @@ impl Ws {
         match shown {
             Shown::File(path) => media::image_format(path),
             Shown::Change(selection) => media::image_format(Path::new(&selection.path)),
-            Shown::Commit { .. } => None,
+            Shown::Commit { file, .. } => file
+                .as_deref()
+                .and_then(|path| media::image_format(Path::new(path))),
         }
     }
 
@@ -962,11 +982,26 @@ impl Ws {
             return;
         }
         // One file is cheap to fetch whole, which lets its hidden parts be
-        // revealed in place. A commit can span many files, so it is fetched
-        // whole only on request.
-        let context = match &shown {
-            Shown::Commit { .. } if !self.whole_file.get_untracked() => git::diff::Context::Hunks,
-            _ => git::diff::Context::WholeFile,
+        // revealed in place.
+        let context = git::diff::Context::WholeFile;
+        let orig_path = match &shown {
+            Shown::Commit {
+                repo,
+                hash,
+                file: Some(path),
+                ..
+            } => self
+                .commit_file(repo, hash, path)
+                .and_then(|file| file.orig_path),
+            // A commit shows nothing until one of its files is picked.
+            Shown::Commit { file: None, .. } => {
+                batch(|| {
+                    self.diff_error.set(None);
+                    self.diff.set(None);
+                });
+                return;
+            }
+            _ => None,
         };
         self.task(async move {
             let result: Result<String, String> = Self::off(move || match shown {
@@ -978,9 +1013,16 @@ impl Ws {
                     git::diff::unstaged(&selection.repo, &selection.path, context)
                 }
                 .map_err(|err| err.message),
-                Shown::Commit { repo, hash, .. } => {
-                    git::diff::commit(&repo, &hash, context).map_err(|err| err.message)
-                }
+                Shown::Commit {
+                    repo, hash, file, ..
+                } => git::diff::commit_file(
+                    &repo,
+                    &hash,
+                    file.as_deref().unwrap_or_default(),
+                    orig_path.as_deref(),
+                    context,
+                )
+                .map_err(|err| err.message),
                 Shown::File(_) => Ok(String::new()),
             })
             .await;
@@ -1008,7 +1050,18 @@ impl Ws {
 
     /// Loads the picture(s) for `shown` in the background.
     fn load_preview(self, shown: Shown, format: media::ImageFormat, generation: u64) {
-        let compare = matches!(shown, Shown::Change(_));
+        let compare = !matches!(shown, Shown::File(_));
+        let orig_path = match &shown {
+            Shown::Commit {
+                repo,
+                hash,
+                file: Some(path),
+                ..
+            } => self
+                .commit_file(repo, hash, path)
+                .and_then(|file| file.orig_path),
+            _ => None,
+        };
         self.task(async move {
             let loaded = Self::off(
                 move || -> Result<(Option<PreviewSide>, Option<PreviewSide>), String> {
@@ -1031,7 +1084,22 @@ impl Ws {
                                 media::read_version(repo, path, after)?,
                             )
                         }
-                        Shown::Commit { .. } => (None, None),
+                        // The parent's copy (none for a root commit), then
+                        // the commit's.
+                        Shown::Commit {
+                            repo, hash, file, ..
+                        } => {
+                            let path = file.as_deref().unwrap_or_default();
+                            let parent = format!("{hash}^");
+                            (
+                                media::read_version(
+                                    repo,
+                                    orig_path.as_deref().unwrap_or(path),
+                                    media::Version::Commit(&parent),
+                                )?,
+                                media::read_version(repo, path, media::Version::Commit(hash))?,
+                            )
+                        }
                     };
                     Ok((
                         before.map(|bytes| PreviewSide::new(format, bytes)),
@@ -1546,22 +1614,125 @@ impl Ws {
 
     /// Shows the changed file after (or before) the current one, wrapping.
     pub fn step_file(self, forward: bool) {
-        let selections = self.change_selections();
-        if selections.is_empty() {
+        if let Some(Shown::Commit {
+            repo,
+            hash,
+            subject,
+            file,
+        }) = self.shown.get_untracked()
+        {
+            let paths: Vec<String> = self.commit_files.with_untracked(|files| {
+                files
+                    .iter()
+                    .filter(|files| files.of(&repo, &hash))
+                    .flat_map(|files| files.files.iter().map(|file| file.path.clone()))
+                    .collect()
+            });
+            let current = file.and_then(|file| paths.iter().position(|path| *path == file));
+            if let Some(next) = step(current, paths.len(), forward) {
+                self.open(Shown::Commit {
+                    repo,
+                    hash,
+                    subject,
+                    file: Some(paths[next].clone()),
+                });
+            }
             return;
         }
+        let selections = self.change_selections();
         let current = match self.shown.get_untracked() {
             Some(Shown::Change(shown)) => selections.iter().position(|s| *s == shown),
             _ => None,
         };
-        let count = selections.len();
-        let next = match (current, forward) {
-            (None, true) => 0,
-            (None, false) => count - 1,
-            (Some(ix), true) => (ix + 1) % count,
-            (Some(ix), false) => (ix + count - 1) % count,
-        };
-        self.open(Shown::Change(selections[next].clone()));
+        if let Some(next) = step(current, selections.len(), forward) {
+            self.open(Shown::Change(selections[next].clone()));
+        }
+    }
+
+    /// Opens a commit from the history, with its first file, reading its
+    /// files first when they are not known yet.
+    pub fn open_commit(self, repo: PathBuf, hash: String, subject: String) {
+        let open = matches!(
+            self.shown.get_untracked(),
+            Some(Shown::Commit { repo: r, hash: h, .. }) if r == repo && h == hash
+        );
+        if open {
+            return;
+        }
+        let known = self.commit_files.with_untracked(|files| {
+            files
+                .as_ref()
+                .filter(|files| files.of(&repo, &hash))
+                .map(|files| files.files.first().map(|file| file.path.clone()))
+        });
+        if known.is_none() {
+            self.load_commit_files(repo.clone(), hash.clone());
+        }
+        self.open(Shown::Commit {
+            repo,
+            hash,
+            subject,
+            file: known.flatten(),
+        });
+    }
+
+    /// Reads the files `hash` changed, then shows the first one if the
+    /// commit is still open without a file.
+    fn load_commit_files(self, repo: PathBuf, hash: String) {
+        let generation = self.gens.with(|gens| {
+            gens.commit_files += 1;
+            gens.commit_files
+        });
+        let (read_repo, read_hash) = (repo.clone(), hash.clone());
+        self.task(async move {
+            let result = Self::off(move || git::log::commit_files(&read_repo, &read_hash)).await;
+            if self.gens.with(|gens| gens.commit_files) != generation {
+                return;
+            }
+            let files = match result {
+                Ok(files) => files,
+                Err(err) => {
+                    self.error.set(Some(err.message.into()));
+                    return;
+                }
+            };
+            let first = files.first().map(|file| file.path.clone());
+            self.commit_files.set(Some(CommitFiles {
+                repo: repo.clone(),
+                hash: hash.clone(),
+                files,
+            }));
+            if let Some(Shown::Commit {
+                repo: r,
+                hash: h,
+                subject,
+                file: None,
+            }) = self.shown.get_untracked()
+                && r == repo
+                && h == hash
+                && first.is_some()
+            {
+                self.show(Shown::Commit {
+                    repo,
+                    hash,
+                    subject,
+                    file: first,
+                });
+            }
+        });
+    }
+
+    /// What the history knows of `path` in commit `hash`.
+    fn commit_file(self, repo: &Path, hash: &str, path: &str) -> Option<CommitFile> {
+        self.commit_files.with_untracked(|files| {
+            files
+                .as_ref()
+                .filter(|files| files.of(repo, hash))?
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .cloned()
+        })
     }
 
     /// Moves the current branch to `hash`. A hard reset destroys uncommitted
@@ -1647,22 +1818,6 @@ impl Ws {
     /// Shows every line of the diffed files, or only the changed parts again.
     pub fn toggle_whole_file(self) {
         self.whole_file.update(|whole| *whole = !*whole);
-        if matches!(self.shown.get_untracked(), Some(Shown::Commit { .. })) {
-            self.load_shown();
-        }
-    }
-
-    /// Folds every file of the diff to its header, or opens them all.
-    pub fn set_all_collapsed(self, collapsed: bool) {
-        if let Some(api) = self.diff_view.api::<DiffViewApi>() {
-            for file in api.files() {
-                if collapsed {
-                    api.collapse_file(file.path.to_string());
-                } else {
-                    api.expand_file(file.path.to_string());
-                }
-            }
-        }
     }
 
     /// The next (or previous) change in the shown diff.
@@ -1923,6 +2078,20 @@ impl Ws {
             api.focus();
         }
     }
+}
+
+/// The index after (or before) `current` among `count`, wrapping; from
+/// either end without one. `None` when there are none.
+fn step(current: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    Some(match (current, forward) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(ix), true) => (ix + 1) % count,
+        (Some(ix), false) => (ix + count - 1) % count,
+    })
 }
 
 /// Every change row of `repos` in sidebar order.

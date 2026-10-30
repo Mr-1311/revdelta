@@ -207,8 +207,6 @@ fn build(mtm: MainThreadMarker, appearance: Appearance) {
         C(ToggleDiffMode),
         C(ToggleSoftWrap),
         C(ToggleWholeFile),
-        C(CollapseAll),
-        C(ExpandAll),
         S,
         C(ToggleTerminal),
         S,

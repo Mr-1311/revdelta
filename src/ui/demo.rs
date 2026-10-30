@@ -79,13 +79,11 @@ fn step_once(ws: Ws, step: &str) {
                 .history
                 .with_untracked(|history| history.get(index).cloned());
             if let (Some(repo), Some(commit)) = (repo, commit) {
-                ws.open(Shown::Commit {
-                    repo,
-                    hash: commit.hash,
-                    subject: commit.subject,
-                });
+                ws.open_commit(repo, commit.hash, commit.subject);
             }
         }
+        // Steps through the open commit's files.
+        "commit-next" => ws.step_file(true),
         "edit" => ws.edit_shown(),
         "save" => {
             ws.save_file();
@@ -100,8 +98,6 @@ fn step_once(ws: Ws, step: &str) {
         "wrap" => ws.toggle_soft_wrap(),
         "mode" => ws.toggle_diff_mode(),
         "whole" => ws.toggle_whole_file(),
-        "collapse" => ws.set_all_collapsed(true),
-        "expand-all" => ws.set_all_collapsed(false),
         "branch" => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
         "message" => ws.commit_message.set(argument.replace("\\n", "\n")),
         "light" => ws.set_appearance(Appearance::Light),

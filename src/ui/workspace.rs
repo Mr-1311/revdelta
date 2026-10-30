@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 use super::icons::Icon;
 use super::kit::{
     Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block, empty_state,
-    icon, icon_button, line, mono, row_icon, spacer, tip, tok, toolbar,
+    icon, icon_button, line, mono, row_icon, spacer, tip, tok, toolbar, toolbar_end, toolbar_start,
 };
 use super::shell::Shell;
 use super::state::{Tab, Ws};
@@ -599,7 +599,8 @@ fn error_banner(ws: Ws, error: SharedString) -> View {
         .child(icon_button(Icon::X, "Dismiss", move || ws.error.set(None)))
 }
 
-/// A project-relative path: the folder muted, the name in full.
+/// A project-relative path: the folder muted, the name in full. Short of
+/// room, the folder gives way first, then the name.
 pub fn path_label(ws: Ws, path: &Path) -> View {
     let rel = ws
         .project
@@ -627,12 +628,12 @@ pub fn path_label(ws: Ws, path: &Path) -> View {
         ))
         .child(dir.map(|dir| {
             line(format!("{dir}/"))
+                .flex_shrink(1000.0)
                 .text_size(px(13.0))
                 .text_color(c("muted-foreground"))
         }))
         .child(
-            text(name)
-                .number_of_lines(1)
+            line(name)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(c("foreground")),
@@ -651,6 +652,7 @@ fn view_toggles(ws: Ws, diff: bool) -> View {
     };
     view()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap_0p5()
         .child(diff.then(|| {
@@ -741,6 +743,7 @@ fn stepper(ws: Ws, position: Option<usize>, count: usize) -> View {
     let many = count > 1;
     view()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap_0p5()
         .child(position.map(|ix| {
@@ -775,10 +778,12 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
         };
         return Some(
             toolbar()
-                .child(path_label(ws, &path))
-                .child(staged.map(status_chip))
-                .child(spacer())
-                .child(open_button(path))
+                .child(
+                    toolbar_start()
+                        .child(path_label(ws, &path))
+                        .child(staged.map(status_chip)),
+                )
+                .child(toolbar_end().child(open_button(path)))
                 .into_element(),
         );
     }
@@ -803,52 +808,67 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
         let external = path.is_file().then(|| path.clone());
         return Some(
             toolbar()
-                .child(path_label(ws, &path))
-                .child(staged.map(status_chip))
-                .child(info.map(|info| text(info).text_xs().text_color(c("muted-foreground"))))
-                .child(spacer())
-                .child(tip(
-                    btn(
-                        Tone::Ghost,
-                        Size::Tiny,
-                        Some(Icon::Maximize),
-                        None,
-                        move || ws.actual_size.update(|on| *on = !*on),
-                    )
-                    .toggled(move || ws.actual_size.get())
-                    .label("Actual Size"),
-                    "Actual Size",
-                ))
-                .child(preview.compare.then(|| {
-                    tip(
-                        btn(
-                            Tone::Ghost,
-                            Size::Tiny,
-                            Some(if ws.split.get_untracked() {
-                                Icon::Columns2
-                            } else {
-                                Icon::Rows2
-                            }),
-                            None,
-                            move || ws.toggle_diff_mode(),
-                        )
-                        .label("Side by Side or Stacked"),
-                        "Side by Side or Stacked (⌘\\)",
-                    )
-                }))
-                .child(external.map(open_button))
-                .child(changed.then(|| {
-                    view().flex_row().items_center().child(divider()).child(tip(
-                        btn(
-                            Tone::Ghost,
-                            Size::Tiny,
-                            Some(Icon::GitCompare),
-                            Some("Show Changes".into()),
-                            move || ws.edit_shown(),
-                        ),
-                        "Before and after (⌘E)",
-                    ))
-                }))
+                .child(
+                    toolbar_start()
+                        .child(path_label(ws, &path))
+                        .child(staged.map(status_chip))
+                        .child(info.map(|info| {
+                            text(info)
+                                .flex_none()
+                                .text_xs()
+                                .text_color(c("muted-foreground"))
+                        })),
+                )
+                .child(
+                    toolbar_end()
+                        .child(tip(
+                            btn(
+                                Tone::Ghost,
+                                Size::Tiny,
+                                Some(Icon::Maximize),
+                                None,
+                                move || ws.actual_size.update(|on| *on = !*on),
+                            )
+                            .toggled(move || ws.actual_size.get())
+                            .label("Actual Size"),
+                            "Actual Size",
+                        ))
+                        .child(preview.compare.then(|| {
+                            tip(
+                                btn(
+                                    Tone::Ghost,
+                                    Size::Tiny,
+                                    Some(if ws.split.get_untracked() {
+                                        Icon::Columns2
+                                    } else {
+                                        Icon::Rows2
+                                    }),
+                                    None,
+                                    move || ws.toggle_diff_mode(),
+                                )
+                                .label("Side by Side or Stacked"),
+                                "Side by Side or Stacked (⌘\\)",
+                            )
+                        }))
+                        .child(external.map(open_button))
+                        .child(changed.then(|| {
+                            view()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
+                                .child(divider())
+                                .child(tip(
+                                    btn(
+                                        Tone::Ghost,
+                                        Size::Tiny,
+                                        Some(Icon::GitCompare),
+                                        Some("Show Changes".into()),
+                                        move || ws.edit_shown(),
+                                    ),
+                                    "Before and after (⌘E)",
+                                ))
+                        })),
+                )
                 .into_element(),
         );
     }
@@ -864,48 +884,49 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             let dirty = editing.dirty;
             Some(
                 toolbar()
-                    .child(path_label(ws, &path))
-                    .child(state)
-                    .child(spacer())
-                    .child(view_toggles(ws, false))
-                    .child(divider())
-                    .child(changed.then(|| {
-                        tip(
-                            btn(
-                                Tone::Ghost,
-                                Size::Tiny,
-                                Some(Icon::GitCompare),
-                                Some("Show Diff".into()),
-                                move || ws.edit_shown(),
-                            ),
-                            "Back to this file's changes (⌘E)",
-                        )
-                    }))
-                    .child(dirty.then(|| {
-                        tip(
-                            btn(
-                                Tone::Ghost,
-                                Size::Tiny,
-                                Some(Icon::RotateCcw),
-                                Some("Revert".into()),
-                                move || ws.revert_file(),
-                            ),
-                            "Drop unsaved edits",
-                        )
-                    }))
-                    .child(tip(
-                        btn(
-                            Tone::Primary,
-                            Size::Tiny,
-                            Some(Icon::Save),
-                            Some("Save".into()),
-                            move || {
-                                ws.save_file();
-                            },
-                        )
-                        .disabled(!dirty),
-                        "Save (⌘S)",
-                    ))
+                    .child(toolbar_start().child(path_label(ws, &path)).child(state))
+                    .child(
+                        toolbar_end()
+                            .child(view_toggles(ws, false))
+                            .child(divider())
+                            .child(changed.then(|| {
+                                tip(
+                                    btn(
+                                        Tone::Ghost,
+                                        Size::Tiny,
+                                        Some(Icon::GitCompare),
+                                        Some("Show Diff".into()),
+                                        move || ws.edit_shown(),
+                                    ),
+                                    "Back to this file's changes (⌘E)",
+                                )
+                            }))
+                            .child(dirty.then(|| {
+                                tip(
+                                    btn(
+                                        Tone::Ghost,
+                                        Size::Tiny,
+                                        Some(Icon::RotateCcw),
+                                        Some("Revert".into()),
+                                        move || ws.revert_file(),
+                                    ),
+                                    "Drop unsaved edits",
+                                )
+                            }))
+                            .child(tip(
+                                btn(
+                                    Tone::Primary,
+                                    Size::Tiny,
+                                    Some(Icon::Save),
+                                    Some("Save".into()),
+                                    move || {
+                                        ws.save_file();
+                                    },
+                                )
+                                .disabled(!dirty),
+                                "Save (⌘S)",
+                            )),
+                    )
                     .into_element(),
             )
         }
@@ -918,22 +939,26 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             let diff = ws.diff.get()?;
             Some(
                 toolbar()
-                    .child(path_label(ws, &repo.join(&file)))
                     .child(
-                        text(format!("+{}", diff.additions))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c("green")),
+                        toolbar_start()
+                            .child(path_label(ws, &repo.join(&file)))
+                            .child(
+                                text(format!("+{}", diff.additions))
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c("green")),
+                            )
+                            .child(
+                                text(format!("−{}", diff.deletions))
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c("red")),
+                            )
+                            .child(commit_file_stepper(ws, &repo, &hash, &file)),
                     )
-                    .child(
-                        text(format!("−{}", diff.deletions))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c("red")),
-                    )
-                    .child(commit_file_stepper(ws, &repo, &hash, &file))
-                    .child(spacer())
-                    .child(view_toggles(ws, true))
+                    .child(toolbar_end().child(view_toggles(ws, true)))
                     .into_element(),
             )
         }
@@ -942,23 +967,33 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             let exists = path.is_file();
             Some(
                 toolbar()
-                    .child(path_label(ws, &path))
-                    .child(status_chip(selection.staged))
-                    .child(file_stepper(ws, selection))
-                    .child(spacer())
-                    .child(view_toggles(ws, true))
-                    .child(exists.then(|| {
-                        view().flex_row().items_center().child(divider()).child(tip(
-                            btn(
-                                Tone::Ghost,
-                                Size::Tiny,
-                                Some(Icon::Pencil),
-                                Some("Edit File".into()),
-                                move || ws.edit_shown(),
-                            ),
-                            "Open the working-tree file in the editor (⌘E)",
-                        ))
-                    }))
+                    .child(
+                        toolbar_start()
+                            .child(path_label(ws, &path))
+                            .child(status_chip(selection.staged))
+                            .child(file_stepper(ws, selection)),
+                    )
+                    .child(
+                        toolbar_end()
+                            .child(view_toggles(ws, true))
+                            .child(exists.then(|| {
+                                view()
+                                    .flex_row()
+                                    .flex_none()
+                                    .items_center()
+                                    .child(divider())
+                                    .child(tip(
+                                        btn(
+                                            Tone::Ghost,
+                                            Size::Tiny,
+                                            Some(Icon::Pencil),
+                                            Some("Edit File".into()),
+                                            move || ws.edit_shown(),
+                                        ),
+                                        "Open the working-tree file in the editor (⌘E)",
+                                    ))
+                            })),
+                    )
                     .into_element(),
             )
         }

@@ -256,20 +256,43 @@ pub fn spacer() -> View {
     view().flex_1()
 }
 
-/// The strip of controls above the main pane's content.
+/// The strip of controls above the main pane's content: a
+/// [`toolbar_start`], then a [`toolbar_end`], which takes a line of its own
+/// when the two do not fit on one.
 pub fn toolbar() -> View {
     view()
         .flex_row()
+        .flex_wrap()
         .flex_none()
         .items_center()
-        .h(px(38.0))
+        .min_h(px(38.0))
+        .py(px(5.0))
         .pl_3()
         .pr_2()
         .gap_1()
+        .overflow_hidden()
         .border_b_1()
         .border_color(c("border"))
         .bg(c("background"))
 }
+
+/// What a toolbar shows, taking the room its actions leave.
+pub fn toolbar_start() -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_1()
+        .min_w(px(TOOLBAR_START))
+}
+
+/// What a toolbar can do with what it shows.
+pub fn toolbar_end() -> View {
+    view().flex_row().flex_none().items_center().gap_1()
+}
+
+/// The width under which a toolbar's start would squeeze its file name.
+const TOOLBAR_START: f32 = 260.0;
 
 /// A rounded label, such as a branch or tag name.
 pub fn chip(label: impl Into<SharedString>, color: &'static str) -> View {

@@ -8,8 +8,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, ROW, Size, Tone, btn, c, checkbox_row, chip, divider, empty_state, field, icon, item,
-    line, list_row, mono, status_badge, sub, tip, tok, with_menu,
+    Entry, ROW, Size, Tone, btn, c, checkbox_row, chip, empty_state, field, icon, item, line,
+    list_row, mono, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
 use super::state::{BranchPromptKind, SyncKind, Ws};
@@ -486,6 +486,7 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
     Some(
         view()
             .flex_row()
+            .flex_wrap()
             .flex_none()
             .items_center()
             .px_3()
@@ -494,115 +495,133 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
             .border_b_1()
             .border_color(c("border"))
             .bg(c("sidebar"))
+            // The message keeps this much width: past it, the actions take a
+            // line of their own.
             .child(
                 view()
-                    .flex_none()
-                    .p_1p5()
-                    .rounded(px(6.0))
-                    .bg(c("row-active"))
-                    .child(icon(
-                        Icon::GitCommitHorizontal,
-                        15.0,
-                        c("row-active-border"),
-                    )),
-            )
-            .child(
-                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
                     .flex_1()
-                    .min_w(px(0.0))
-                    .gap_0p5()
+                    .min_w(px(240.0))
                     .child(
-                        line(subject)
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .selectable(true),
+                        view()
+                            .flex_none()
+                            .p_1p5()
+                            .rounded(px(6.0))
+                            .bg(c("row-active"))
+                            .child(icon(
+                                Icon::GitCommitHorizontal,
+                                15.0,
+                                c("row-active-border"),
+                            )),
                     )
                     .child(
                         view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(tip(
-                                btn(
-                                    Tone::Ghost,
-                                    Size::Tiny,
-                                    Some(Icon::Copy),
-                                    Some(short(&hash).to_string().into()),
-                                    move || set_clipboard(copied.clone()),
-                                ),
-                                "Copy Full Hash",
-                            ))
-                            .child(details.map(|details| {
-                                line(details).text_xs().text_color(c("muted-foreground"))
-                            })),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_0p5()
+                            .child(
+                                line(subject)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .selectable(true),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(tip(
+                                        btn(
+                                            Tone::Ghost,
+                                            Size::Tiny,
+                                            Some(Icon::Copy),
+                                            Some(short(&hash).to_string().into()),
+                                            move || set_clipboard(copied.clone()),
+                                        ),
+                                        "Copy Full Hash",
+                                    ))
+                                    .child(details.map(|details| {
+                                        line(details).text_xs().text_color(c("muted-foreground"))
+                                    })),
+                            ),
                     ),
             )
-            .child(tip(
-                btn(
-                    Tone::Outline,
-                    Size::Small,
-                    None,
-                    Some("Check Out".into()),
-                    move || {
-                        let (repo, hash) = checkout.clone();
-                        ws.checkout_commit(repo, hash);
-                    },
-                ),
-                "Put the files back to this commit, on no branch",
-            ))
-            .child(tip(
-                btn(
-                    Tone::Outline,
-                    Size::Small,
-                    Some(Icon::GitBranchPlus),
-                    Some("New Branch…".into()),
-                    move || {
-                        let (repo, hash) = branch_from.clone();
-                        ws.branch_from_commit(repo, hash);
-                    },
-                ),
-                "Start a branch at this commit",
-            ))
-            .child(tip(
-                btn(
-                    Tone::Outline,
-                    Size::Small,
-                    Some(Icon::Tag),
-                    Some("New Tag…".into()),
-                    move || {
-                        let (repo, hash) = tag.clone();
-                        ws.tag_commit(repo, hash);
-                    },
-                ),
-                "Tag this commit",
-            ))
-            .child(divider())
-            .child(tip(
-                btn(
-                    Tone::Ghost,
-                    Size::Small,
-                    None,
-                    Some("Soft Reset".into()),
-                    move || {
-                        let (repo, hash) = soft.clone();
-                        ws.reset_to(repo, hash, ResetMode::Soft);
-                    },
-                ),
-                "Move the branch here and keep later changes staged",
-            ))
-            .child(tip(
-                btn(
-                    Tone::DangerOutline,
-                    Size::Small,
-                    None,
-                    Some("Hard Reset".into()),
-                    move || {
-                        let (repo, hash) = hard.clone();
-                        ws.reset_to(repo, hash, ResetMode::Hard);
-                    },
-                ),
-                "Move the branch here and discard all later changes",
-            )),
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .child(tip(
+                        btn(
+                            Tone::Outline,
+                            Size::Small,
+                            None,
+                            Some("Check Out".into()),
+                            move || {
+                                let (repo, hash) = checkout.clone();
+                                ws.checkout_commit(repo, hash);
+                            },
+                        ),
+                        "Put the files back to this commit, on no branch",
+                    ))
+                    .child(tip(
+                        btn(
+                            Tone::Outline,
+                            Size::Small,
+                            Some(Icon::GitBranchPlus),
+                            Some("New Branch…".into()),
+                            move || {
+                                let (repo, hash) = branch_from.clone();
+                                ws.branch_from_commit(repo, hash);
+                            },
+                        ),
+                        "Start a branch at this commit",
+                    ))
+                    .child(tip(
+                        btn(
+                            Tone::Outline,
+                            Size::Small,
+                            Some(Icon::Tag),
+                            Some("New Tag…".into()),
+                            move || {
+                                let (repo, hash) = tag.clone();
+                                ws.tag_commit(repo, hash);
+                            },
+                        ),
+                        "Tag this commit",
+                    ))
+                    .child(tip(
+                        btn(
+                            Tone::Ghost,
+                            Size::Small,
+                            None,
+                            Some("Soft Reset".into()),
+                            move || {
+                                let (repo, hash) = soft.clone();
+                                ws.reset_to(repo, hash, ResetMode::Soft);
+                            },
+                        ),
+                        "Move the branch here and keep later changes staged",
+                    ))
+                    .child(tip(
+                        btn(
+                            Tone::DangerOutline,
+                            Size::Small,
+                            None,
+                            Some("Hard Reset".into()),
+                            move || {
+                                let (repo, hash) = hard.clone();
+                                ws.reset_to(repo, hash, ResetMode::Hard);
+                            },
+                        ),
+                        "Move the branch here and discard all later changes",
+                    )),
+            ),
     )
 }
 
@@ -649,6 +668,7 @@ pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
     Some(
         view()
             .flex_row()
+            .flex_wrap()
             .flex_none()
             .items_center()
             .m_2()
@@ -661,42 +681,60 @@ pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
             .bg(c("row-active"))
             .border_1()
             .border_color(move || tok("row-active-border").opacity(0.45))
-            .child(icon(which, 15.0, c("row-active-border")))
-            .child(text(title).text_sm().font_weight(FontWeight::MEDIUM))
             .child(
-                field(ws.branch_name, placeholder)
-                    .element_ref(&name)
-                    .test_id(id)
-                    .label(label)
-                    .on_submit(move |_: &str| ws.submit_branch_prompt())
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .flex_1()
-                    .h(px(26.0)),
+                    .min_w(px(240.0))
+                    .child(icon(which, 15.0, c("row-active-border")))
+                    .child(line(title).text_sm().font_weight(FontWeight::MEDIUM))
+                    .child(
+                        field(ws.branch_name, placeholder)
+                            .element_ref(&name)
+                            .test_id(id)
+                            .label(label)
+                            .on_submit(move |_: &str| ws.submit_branch_prompt())
+                            .flex_1()
+                            .min_w(px(90.0))
+                            .h(px(26.0)),
+                    ),
             )
-            .child(remote.map(|remote| {
-                tip(
-                    view().child(checkbox_row(
-                        "Push",
-                        move || ws.tag_push.get(),
-                        || false,
-                        move |push| ws.tag_push.set(push),
+            .child(
+                view()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(remote.map(|remote| {
+                        tip(
+                            view().flex_none().child(checkbox_row(
+                                "Push",
+                                move || ws.tag_push.get(),
+                                || false,
+                                move |push| ws.tag_push.set(push),
+                            )),
+                            format!(
+                                "Push the tag to {remote}, which starts any release build it has"
+                            ),
+                        )
+                    }))
+                    .child(btn(
+                        Tone::Ghost,
+                        Size::Small,
+                        None,
+                        Some("Cancel".into()),
+                        move || ws.branch_prompt.set(None),
+                    ))
+                    .child(btn(
+                        Tone::Primary,
+                        Size::Small,
+                        None,
+                        Some(confirm.into()),
+                        move || ws.submit_branch_prompt(),
                     )),
-                    format!("Push the tag to {remote}, which starts any release build it has"),
-                )
-            }))
-            .child(btn(
-                Tone::Ghost,
-                Size::Small,
-                None,
-                Some("Cancel".into()),
-                move || ws.branch_prompt.set(None),
-            ))
-            .child(btn(
-                Tone::Primary,
-                Size::Small,
-                None,
-                Some(confirm.into()),
-                move || ws.submit_branch_prompt(),
-            )),
+            ),
     )
 }
 

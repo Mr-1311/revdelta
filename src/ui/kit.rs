@@ -16,6 +16,9 @@ use super::icons::Icon;
 /// Every row of the sidebar's lists is this tall.
 pub const ROW: f32 = 30.0;
 
+/// How wide a list row's selection bar is.
+pub const ROW_BAR: f32 = 2.0;
+
 /// A color of the theme, by its token: shadcn's (`border`) or the app's own
 /// (`title-bar`, `row-active`, `green`, ...).
 pub fn tok(name: &'static str) -> AdaptiveColor {
@@ -352,7 +355,7 @@ pub fn list_row(selected: impl Fn() -> bool + Clone + 'static) -> View {
         .items_center()
         .h(px(ROW))
         .w_full()
-        .border_l(px(2.0))
+        .border_l(px(ROW_BAR))
         .border_color(move || {
             if selected() {
                 tok("row-active-border")

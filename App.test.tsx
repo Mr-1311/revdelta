@@ -1,6 +1,7 @@
 // The window on the macOS host (`script/test-macos.sh` runs this with
 // `nsh test --target macos`), on a small repository the script makes:
-// `a.txt` changed, `notes.md` new, two commits. `open(".")` starts the
+// `a.txt` changed, `notes.md` new, two commits, the last with a tag and a
+// branch of its own. `open(".")` starts the
 // Rust root (`nsh.json` "root"), which finds the repository and its own
 // store through `REVDELTA_PROJECT` and `REVDELTA_STORE`.
 import { expect, open, test } from "nsh/test";
@@ -44,6 +45,13 @@ test("tags a commit from the history", async () => {
   await app.type("id:tag-name", "v0.1.0");
   await app.press("text:Create Tag");
   await app.waitFor("text:v0.1.0");
+});
+
+test("names the refs a commit row has no room for", async () => {
+  const app = await open(".", window);
+  await app.keyboard.press("mod+3");
+  await app.hover("id:more-refs-0");
+  await app.waitFor("text:side");
 });
 
 test("searches names and text", async () => {

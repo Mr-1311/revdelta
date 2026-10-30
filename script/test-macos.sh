@@ -23,6 +23,8 @@ printf 'one\n' > "$repo/a.txt"
 git -C "$repo" add -A && git -C "$repo" commit -q -m "first commit"
 printf 'two\n' > "$repo/a.txt"
 git -C "$repo" commit -q -am "second commit"
+git -C "$repo" tag v0.0.1
+git -C "$repo" branch side
 printf 'three\n' > "$repo/a.txt"
 printf 'say hello\n' > "$repo/notes.md"
 

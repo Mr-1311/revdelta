@@ -8,8 +8,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, ROW, Size, Tone, btn, c, checkbox_row, chip, empty_state, field, icon, item, line,
-    list_row, mono, status_badge, sub, tip, tok, with_menu,
+    Entry, ROW, ROW_BAR, Size, Tone, btn, c, checkbox_row, chip, empty_state, field, icon, item,
+    line, list_row, mono, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
 use super::state::{BranchPromptKind, SyncKind, Ws};
@@ -45,6 +45,18 @@ fn now() -> i64 {
 
 /// Height of one commit in the history list.
 const COMMIT_ROW: f32 = 48.0;
+
+/// Where the line through the commits runs, from the list's edge.
+const RAIL_X: f32 = 19.0;
+
+/// A stretch of that line, plain enough to show on a selected row too.
+fn rail() -> View {
+    view()
+        .absolute()
+        .w(px(2.0))
+        .bg(move || tok("muted-foreground").opacity(0.4))
+        .pointer_events(PointerEvents::None)
+}
 
 pub fn panel(ws: Ws) -> AnyElement {
     dynamic(move || {
@@ -170,11 +182,9 @@ fn commit_row(
         .iter()
         .any(|name| name == "HEAD" || name.starts_with("HEAD -> "));
     // The line through every dot, broken off past the first and last.
-    let rail = view()
-        .absolute()
-        .left(px(17.0))
-        .w(px(2.0))
-        .bg(c("border"))
+    let rail = rail()
+        // A row's own children start past its selection bar.
+        .left(px(RAIL_X - ROW_BAR))
         .top(px(if ix == 0 { COMMIT_ROW / 2.0 } else { 0.0 }))
         // Half a row at either end of the history; none for a lone commit.
         .h(px(match (ix == 0, last) {
@@ -184,7 +194,7 @@ fn commit_row(
         }));
     let dot = view()
         .absolute()
-        .left(px(13.0))
+        .left(px(RAIL_X - ROW_BAR - 4.0))
         .top(px(COMMIT_ROW / 2.0 - 5.0))
         .size(px(10.0))
         .rounded_full()
@@ -199,8 +209,17 @@ fn commit_row(
         let (name, color) = ref_style(name);
         chip(name, color)
     });
-    let more_refs = (commit.refs.len() > 2)
-        .then(|| chip(format!("+{}", commit.refs.len() - 2), "muted-foreground"));
+    let more_refs = (commit.refs.len() > 2).then(|| {
+        let names: Vec<String> = commit.refs[2..]
+            .iter()
+            .map(|name| ref_style(name).0)
+            .collect();
+        tip(
+            chip(format!("+{}", names.len()), "muted-foreground")
+                .test_id(&format!("more-refs-{ix}")),
+            names.join("\n"),
+        )
+    });
     let row = list_row(selected)
         .relative()
         .h(px(COMMIT_ROW))
@@ -282,16 +301,9 @@ fn commit_files(ws: Ws, repo: PathBuf, hash: String, last: bool) -> AnyElement {
                 .filter(|files| files.repo == repo && files.hash == hash)
                 .map(|files| files.files.clone())
         })?;
-        // The rail runs on past the files to the next commit.
-        let rail = (!last).then(|| {
-            view()
-                .absolute()
-                .left(px(17.0))
-                .top(px(0.0))
-                .bottom(px(0.0))
-                .w(px(2.0))
-                .bg(c("border"))
-        });
+        // The rail runs on past the files to the next commit, over their
+        // rows' tint.
+        let rail = (!last).then(|| rail().left(px(RAIL_X)).top(px(0.0)).bottom(px(0.0)));
         let rows = files.into_iter().map(|file| commit_file_row(ws, file));
         let empty = (rows.len() == 0).then(|| {
             view().h(px(ROW)).pl(px(34.0)).justify_center().child(
@@ -305,9 +317,9 @@ fn commit_files(ws: Ws, repo: PathBuf, hash: String, last: bool) -> AnyElement {
                 .relative()
                 .pb_1()
                 .test_id("commit-files")
-                .child(rail)
                 .children(rows)
-                .child(empty),
+                .child(empty)
+                .child(rail),
         )
     })
     .into_element()

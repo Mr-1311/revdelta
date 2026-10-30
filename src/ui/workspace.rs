@@ -14,7 +14,7 @@ use super::kit::{
     icon, icon_button, item, line, mono, row_icon, spacer, tip, tok, toolbar,
 };
 use super::state::{Tab, Ws};
-use super::{changes_panel, dialogs, files_panel, history_panel, search_panel};
+use super::{changes_panel, dialogs, diff_ruler, files_panel, history_panel, search_panel};
 use crate::app::{Shown, display_name, language_for};
 use crate::store::{Appearance, Store};
 
@@ -480,34 +480,45 @@ fn diff_pane(ws: Ws) -> AnyElement {
     dynamic(move || {
         let diff = ws.diff.get()?;
         let two_sided = diff.additions > 0 && diff.deletions > 0;
+        let split = move || ws.split.get() && two_sided;
+        let hunks = signal(Vec::new());
         // A selectable view, so the code selects and copies across lines as
-        // a page's text does; the gutter and headers stay out of it.
+        // a page's text does; the gutter and headers stay out of it. The
+        // ruler beside it marks the changes.
         Some(
-            view().selectable(true).flex_1().child(
-                diff_view()
-                    .component_ref(&ws.diff_view)
-                    .patch(Some(diff.patch.clone()))
-                    .layout(move || {
-                        if ws.split.get() && two_sided {
-                            DiffLayout::Split
-                        } else {
-                            DiffLayout::Unified
-                        }
-                    })
-                    .expand_all(move || ws.whole_file.get())
-                    .soft_wrap(move || ws.soft_wrap.get())
-                    .font_family(Some(mono()))
-                    .font_size(px(12.5))
-                    .line_height(px(20.0))
-                    .styles(diff_styles())
-                    .classes(diff_classes())
-                    .on_line_number_press(move |line: &nsh_base::DiffLine| {
-                        if line.side == nsh_base::DiffSide::New {
-                            ws.edit_at_line(line.line as usize);
-                        }
-                    })
-                    .flex_1(),
-            ),
+            view()
+                .flex_row()
+                .flex_1()
+                .child(
+                    view().selectable(true).flex_1().child(
+                        diff_view()
+                            .component_ref(&ws.diff_view)
+                            .patch(Some(diff.patch.clone()))
+                            .layout(move || {
+                                if split() {
+                                    DiffLayout::Split
+                                } else {
+                                    DiffLayout::Unified
+                                }
+                            })
+                            .soft_wrap(move || ws.soft_wrap.get())
+                            .font_family(Some(mono()))
+                            .font_size(px(12.5))
+                            .line_height(px(20.0))
+                            .styles(diff_styles())
+                            .classes(diff_classes())
+                            .on_line_number_press(move |line: &nsh_base::DiffLine| {
+                                if line.side == nsh_base::DiffSide::New {
+                                    ws.edit_at_line(line.line as usize);
+                                }
+                            })
+                            .on_stats_change(move |_: &nsh_base::DiffStats| {
+                                diff_ruler::read_hunks(ws, hunks)
+                            })
+                            .flex_1(),
+                    ),
+                )
+                .child(diff_ruler::ruler(ws, &diff.patch, hunks, split)),
         )
     })
 }

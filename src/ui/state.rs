@@ -981,9 +981,13 @@ impl Ws {
             self.load_file(path, generation);
             return;
         }
-        // One file is cheap to fetch whole, which lets its hidden parts be
-        // revealed in place.
-        let context = git::diff::Context::WholeFile;
+        // The view shows every line of a patch, so the unchanged lines are
+        // left out of it unless asked for.
+        let context = if self.whole_file.get_untracked() {
+            git::diff::Context::WholeFile
+        } else {
+            git::diff::Context::Hunks
+        };
         let orig_path = match &shown {
             Shown::Commit {
                 repo,
@@ -1818,6 +1822,12 @@ impl Ws {
     /// Shows every line of the diffed files, or only the changed parts again.
     pub fn toggle_whole_file(self) {
         self.whole_file.update(|whole| *whole = !*whole);
+        if matches!(
+            self.shown.get_untracked(),
+            Some(Shown::Change(_) | Shown::Commit { .. })
+        ) {
+            self.load_shown();
+        }
     }
 
     /// The next (or previous) change in the shown diff.

@@ -587,16 +587,30 @@ fn commit_file_diff_reveals_its_whole_file() {
     let mut ui = open(&root);
     ui.press("id:tab-history");
     ui.press("id:commit-0");
-    // The file is fetched whole, so lines far from the change can show.
+    // The lines around the change only, then the whole file on request.
     ui.until("the file's diff shows", |ws| {
         ws.diff
-            .with(|d| d.as_ref().is_some_and(|d| d.patch.contains(" line 1\n")))
+            .with(|d| d.as_ref().is_some_and(|d| d.patch.contains("+new")))
     });
+    let far = |ui: &mut Ui| {
+        ui.ws(|ws| {
+            ws.diff
+                .with_untracked(|d| d.as_ref().is_some_and(|d| d.patch.contains(" line 1\n")))
+        })
+    };
+    assert!(!far(&mut ui));
     ui.app.wait_for("text:1 of 1").unwrap();
     ui.press("label:Show Whole File (⌘⇧W)");
     assert!(ui.ws(|ws| ws.whole_file.get_untracked()));
+    ui.until("the whole file shows", |ws| {
+        ws.diff
+            .with(|d| d.as_ref().is_some_and(|d| d.patch.contains(" line 1\n")))
+    });
     assert_eq!(ui.ws(|ws| ws.diff_error.get_untracked()), None);
     assert_eq!(ui.diff_files().len(), 1);
+    // The ruler marks the one change.
+    ui.app.wait_for("id:diff-ruler >> id:diff-mark-0").unwrap();
+    assert_eq!(ui.app.screen().count("id:diff-mark-1").unwrap(), 0);
 }
 
 #[test]
@@ -878,4 +892,32 @@ fn right_click_menus_act_on_their_row() {
         .map(|(path, _, _)| path)
         .collect();
     assert_eq!(staged, ["b.txt"]);
+}
+
+#[test]
+fn the_ruler_marks_each_change_and_goes_to_one() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    let text = |first: &str, last: &str| {
+        let mut text = format!("{first}\n");
+        text.extend((1..=60).map(|n| format!("line {n}\n")));
+        text.push_str(last);
+        text
+    };
+    write(&root, "a.txt", &text("old", "old\n"));
+    commit_all(&root, "init");
+    write(&root, "a.txt", &text("new", "new\n"));
+    let mut ui = open(&root);
+    ui.press("id:change-u-a.txt");
+    ui.app.wait_for("id:diff-ruler >> id:diff-mark-1").unwrap();
+    assert_eq!(ui.app.screen().count("id:diff-mark-2").unwrap(), 0);
+    // Both changes sit near the top of the short diff; the middle of the
+    // strip is nearest the second.
+    ui.press("id:diff-ruler");
+    let current = ui.ws(|ws| {
+        ws.diff_view
+            .api::<nsh_base::DiffViewApi>()
+            .and_then(|api| api.current_hunk())
+    });
+    assert_eq!(current, Some(1));
 }

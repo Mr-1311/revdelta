@@ -7,6 +7,7 @@ pub mod changes_panel;
 #[cfg(debug_assertions)]
 mod demo;
 pub mod dialogs;
+pub mod diff_ruler;
 pub mod files_panel;
 pub mod history_panel;
 pub mod icons;

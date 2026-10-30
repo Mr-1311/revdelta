@@ -8,6 +8,7 @@ pub mod log;
 pub mod remote;
 pub mod status;
 pub mod sync;
+pub mod tag;
 
 use std::fmt;
 use std::io::Write;

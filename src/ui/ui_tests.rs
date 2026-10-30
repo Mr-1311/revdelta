@@ -14,7 +14,7 @@ use nsh_engine::{EngineConfig, Root};
 use nsh_testing::{DialogAnswer, Headless};
 
 use super::shell::Shell;
-use super::state::{Dialog, RemoteFormKind, Tab, Ws};
+use super::state::{BranchPromptKind, Dialog, RemoteFormKind, Tab, Ws};
 use super::workspace::{App, AppProps, test_hook};
 use crate::app::{Selection, Shown};
 use crate::git;
@@ -802,6 +802,162 @@ fn new_branch_from_a_commit() {
         ws.history.with(|h| h.len() == 1)
     });
     assert_eq!(read(&root, "a.txt"), "1\n");
+}
+
+/// A repository pushed to a bare one, which it returns with the checkout.
+fn with_remote() -> (tempfile::TempDir, tempfile::TempDir) {
+    let remote = tempfile::tempdir().unwrap();
+    git::run(remote.path(), &["init", "-q", "--bare", "-b", "main"]).unwrap();
+    let dir = repo();
+    write(dir.path(), "a.txt", "1\n");
+    commit_all(dir.path(), "first");
+    let url = remote.path().to_str().unwrap();
+    git::run(dir.path(), &["remote", "add", "origin", url]).unwrap();
+    git::run(dir.path(), &["push", "-q", "-u", "origin", "main"]).unwrap();
+    (dir, remote)
+}
+
+fn has_ref(repo: &Path, name: &str) -> bool {
+    git::run(repo, &["rev-parse", "-q", "--verify", name]).is_ok()
+}
+
+#[test]
+fn tagging_a_commit_from_the_history_keeps_it_here() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    for n in 1..=2 {
+        write(&root, "a.txt", &format!("{n}\n"));
+        commit_all(&root, &format!("commit {n}"));
+    }
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.press("id:commit-1");
+    ui.press("text:New Tag…");
+    ui.type_into("id:tag-name", "v0.1.0");
+    ui.press("text:Create Tag");
+    ui.until("the history shows the tag", |ws| {
+        ws.history
+            .with(|h| h[1].refs.contains(&"tag: v0.1.0".to_string()))
+    });
+    assert_eq!(ui.error(), None);
+    assert!(ui.ws(|ws| ws.branch_prompt.get_untracked().is_none()));
+}
+
+/// Stages a change, turns the Tag option on, names the tag and commits.
+fn commit_with_tag(ui: &mut Ui, root: &Path, tag: &str) {
+    write(root, "a.txt", "2\n");
+    ui.ws(|ws| ws.refresh());
+    ui.until("the change shows", |ws| {
+        ws.repos.with(|r| !r[0].status.entries.is_empty())
+    });
+    ui.press("text:Stage All");
+    ui.until("the change is staged", |ws| {
+        ws.repos.with(|r| r[0].status.entries[0].staged.is_some())
+    });
+    ui.ws(|ws| ws.commit_message.set("second".to_string()));
+    ui.press("text:Tag");
+    ui.type_into("id:commit-tag", tag);
+    ui.press("text:Commit and Tag");
+}
+
+fn tagged_subject(repo: &Path, tag: &str) -> String {
+    git::run(repo, &["log", "-1", "--format=%s", tag])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn the_tag_option_tags_the_new_commit() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "1\n");
+    commit_all(&root, "first");
+    let mut ui = open(&root);
+    commit_with_tag(&mut ui, &root, "v0.2.0");
+    let tagged = root.clone();
+    ui.until("the tag is made", move |_| {
+        has_ref(&tagged, "refs/tags/v0.2.0")
+    });
+    // On the commit just made, not the one before it.
+    assert_eq!(tagged_subject(&root, "v0.2.0"), "second");
+    assert_eq!(ui.error(), None);
+    // The option is for one commit.
+    assert!(ui.ws(|ws| !ws.commit_tag_on.get_untracked()));
+    assert_eq!(ui.ws(|ws| ws.commit_tag.get_untracked()), "");
+}
+
+#[test]
+fn a_taken_tag_stops_the_commit() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "1\n");
+    commit_all(&root, "first");
+    git::tag::create(&root, "v0.1.0", None).unwrap();
+    let mut ui = open(&root);
+    commit_with_tag(&mut ui, &root, "v0.1.0");
+    ui.until("the error shows", |ws| ws.error.with(Option::is_some));
+    assert_eq!(tagged_subject(&root, "HEAD"), "first");
+    // What was typed stays, to be changed.
+    assert!(ui.ws(|ws| ws.commit_tag_on.get_untracked()));
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "second");
+}
+
+#[test]
+fn committing_with_a_tag_pushes_both_after_asking() {
+    let (dir, remote) = with_remote();
+    let root = dir.path().canonicalize().unwrap();
+    let mut ui = open(&root);
+    ui.until("the remote is known", |ws| {
+        ws.repos.with(|r| !r[0].remotes.is_empty())
+    });
+    ui.app
+        .on_dialog(|_| DialogAnswer::Press("Push Both".into()));
+    commit_with_tag(&mut ui, &root, "v1.0.0");
+    let bare = remote.path().to_path_buf();
+    ui.until("the tag is pushed", move |_| {
+        has_ref(&bare, "refs/tags/v1.0.0")
+    });
+    assert_eq!(tagged_subject(remote.path(), "v1.0.0"), "second");
+    assert_eq!(tagged_subject(remote.path(), "main"), "second");
+}
+
+#[test]
+fn refusing_to_push_the_branch_keeps_the_tag_here() {
+    let (dir, remote) = with_remote();
+    let root = dir.path().canonicalize().unwrap();
+    let main = git::run(remote.path(), &["rev-parse", "main"]).unwrap();
+    let mut ui = open(&root);
+    ui.until("the remote is known", |ws| {
+        ws.repos.with(|r| !r[0].remotes.is_empty())
+    });
+    ui.app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    commit_with_tag(&mut ui, &root, "v1.0.0");
+    ui.app.wait_for("text:v1.0.0 was not pushed").unwrap();
+    assert!(has_ref(&root, "refs/tags/v1.0.0"));
+    assert!(!has_ref(remote.path(), "refs/tags/v1.0.0"));
+    assert_eq!(
+        git::run(remote.path(), &["rev-parse", "main"]).unwrap(),
+        main
+    );
+}
+
+#[test]
+fn a_pushed_commit_tagged_later_needs_no_question() {
+    let (dir, remote) = with_remote();
+    let root = dir.path().canonicalize().unwrap();
+    let mut ui = open(&root);
+    ui.until("the remote is known", |ws| {
+        ws.repos.with(|r| !r[0].remotes.is_empty())
+    });
+    ui.ws(|ws| ws.begin_branch_prompt(BranchPromptKind::Tag { start: None }));
+    ui.type_into("id:tag-name", "v1.0.0");
+    ui.press("text:Create Tag");
+    let bare = remote.path().to_path_buf();
+    ui.until("the tag is pushed", move |_| {
+        has_ref(&bare, "refs/tags/v1.0.0")
+    });
+    assert_eq!(ui.error(), None);
 }
 
 #[test]

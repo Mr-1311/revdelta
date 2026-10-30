@@ -237,7 +237,15 @@ fn build(mtm: MainThreadMarker, appearance: Appearance) {
         C(NextTab),
         C(PreviousTab),
     ];
-    let repository = vec![C(Commit), C(NewBranch), S, C(Fetch), C(Pull), C(Push)];
+    let repository = vec![
+        C(Commit),
+        C(NewBranch),
+        C(NewTag),
+        S,
+        C(Fetch),
+        C(Pull),
+        C(Push),
+    ];
     // After the app menu: File; after Edit: View and Repository.
     let edit_at = (0..bar.numberOfItems()).find(|&index| {
         bar.itemAtIndex(index)

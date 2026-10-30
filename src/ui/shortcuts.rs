@@ -30,6 +30,7 @@ pub enum Command {
     PreviousFile,
     Commit,
     NewBranch,
+    NewTag,
     Fetch,
     Pull,
     Push,
@@ -46,7 +47,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 40] = [
+    pub const ALL: [Command; 41] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -74,6 +75,7 @@ impl Command {
         Command::PreviousFile,
         Command::Commit,
         Command::NewBranch,
+        Command::NewTag,
         Command::Fetch,
         Command::Pull,
         Command::Push,
@@ -129,7 +131,8 @@ impl Command {
             Command::ClearSelection => "escape",
             Command::PickAll => "mod+a",
             Command::ToggleTerminal => "ctrl+`",
-            Command::UseSystemAppearance
+            Command::NewTag
+            | Command::UseSystemAppearance
             | Command::UseLightAppearance
             | Command::UseDarkAppearance => return None,
         })
@@ -173,6 +176,7 @@ impl Command {
             Command::PreviousFile => "Previous File",
             Command::Commit => "Commit",
             Command::NewBranch => "New Branch…",
+            Command::NewTag => "New Tag…",
             Command::Fetch => "Fetch",
             Command::Pull => "Pull",
             Command::Push => "Push",
@@ -228,6 +232,7 @@ impl Command {
             Command::PreviousFile => ws.step_file(false),
             Command::Commit => ws.commit(),
             Command::NewBranch => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
+            Command::NewTag => ws.begin_branch_prompt(BranchPromptKind::Tag { start: None }),
             Command::Fetch => ws.sync(SyncKind::Fetch),
             Command::Pull => ws.sync(SyncKind::Pull),
             Command::Push => ws.sync(SyncKind::Push),

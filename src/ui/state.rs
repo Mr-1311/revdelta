@@ -67,6 +67,10 @@ pub enum BranchPromptKind {
     Rename {
         old: String,
     },
+    /// Tag this commit; HEAD when `None`.
+    Tag {
+        start: Option<String>,
+    },
 }
 
 /// The file open in the editor.
@@ -320,6 +324,11 @@ pub struct Ws {
     pub commit_files: Signal<Option<CommitFiles>>,
     pub branch_prompt: Signal<Option<BranchPrompt>>,
     pub branch_name: Signal<String>,
+    /// Whether the tag being named is pushed once it is made.
+    pub tag_push: Signal<bool>,
+    /// Whether the next commit gets `commit_tag`.
+    pub commit_tag_on: Signal<bool>,
+    pub commit_tag: Signal<String>,
     /// The remote operation in flight, if any.
     pub syncing: Signal<Option<SyncKind>>,
     pub terminal_open: Signal<bool>,
@@ -377,6 +386,9 @@ impl Ws {
             commit_files: signal(None),
             branch_prompt: signal(None),
             branch_name: signal(String::new()),
+            tag_push: signal(true),
+            commit_tag_on: signal(false),
+            commit_tag: signal(String::new()),
             syncing: signal(None),
             terminal_cwd: signal(None),
             search: SearchState {
@@ -1361,9 +1373,25 @@ impl Ws {
             self.error.set(Some("Enter a commit message first.".into()));
             return;
         }
+        let tag = self
+            .commit_tag_on
+            .get_untracked()
+            .then(|| self.commit_tag.get_untracked().trim().to_string());
+        if tag.as_deref() == Some("") {
+            self.error.set(Some("Enter a tag name first.".into()));
+            return;
+        }
         let amend = self.amend.get_untracked();
+        let (path, name) = (repo.clone(), tag.clone());
         self.task(async move {
-            let result = Self::off(move || git::commit::commit(&repo, &message, amend)).await;
+            let result = Self::off(move || {
+                // A tag that cannot be made stops the commit it was meant for.
+                if let Some(name) = name {
+                    git::tag::check_name(&path, &name)?;
+                }
+                git::commit::commit(&path, &message, amend)
+            })
+            .await;
             match result {
                 Ok(()) => {
                     self.error.set(None);
@@ -1374,6 +1402,11 @@ impl Ws {
                     });
                     self.amend.set(false);
                     self.commit_message.set(String::new());
+                    self.commit_tag_on.set(false);
+                    self.commit_tag.set(String::new());
+                    if let Some(name) = tag {
+                        self.create_tag(repo, name, None);
+                    }
                 }
                 Err(err) => self.error.set(Some(err.message.into())),
             }
@@ -1475,7 +1508,7 @@ impl Ws {
             return;
         };
         let initial = match &kind {
-            BranchPromptKind::Create { .. } => String::new(),
+            BranchPromptKind::Create { .. } | BranchPromptKind::Tag { .. } => String::new(),
             BranchPromptKind::Rename { old } => old.clone(),
         };
         self.branch_name.set(initial);
@@ -1491,11 +1524,111 @@ impl Ws {
             return;
         }
         self.branch_prompt.set(None);
-        self.run_git(move || match &prompt.kind {
+        let repo = prompt.repo;
+        match prompt.kind {
             BranchPromptKind::Create { start } => {
-                git::branch::create(&prompt.repo, &name, start.as_deref())
+                self.run_git(move || git::branch::create(&repo, &name, start.as_deref()));
             }
-            BranchPromptKind::Rename { old } => git::branch::rename(&prompt.repo, old, &name),
+            BranchPromptKind::Rename { old } => {
+                self.run_git(move || git::branch::rename(&repo, &old, &name));
+            }
+            BranchPromptKind::Tag { start } => self.create_tag(repo, name, start),
+        }
+    }
+
+    /// Tags `start` (HEAD when `None`), then pushes the tag if the prompt
+    /// said so.
+    fn create_tag(self, repo: PathBuf, name: String, start: Option<String>) {
+        let push = self.tag_push.get_untracked()
+            && self.repos.with_untracked(|repos| {
+                repos
+                    .iter()
+                    .any(|r| r.path == repo && !r.remotes.is_empty())
+            });
+        let (path, tag) = (repo.clone(), name.clone());
+        self.task(async move {
+            let result = Self::off(move || git::tag::create(&path, &tag, start.as_deref())).await;
+            match result {
+                Ok(()) => {
+                    self.error.set(None);
+                    if push {
+                        self.push_tag(repo, name);
+                    } else {
+                        self.toasts.push(format!("Tagged {name}"));
+                    }
+                }
+                Err(err) => self.error.set(Some(err.message.into())),
+            }
+            self.refresh();
+        });
+    }
+
+    /// Pushes tag `name`. A commit its branch has not brought to the remote
+    /// yet would land there on no branch, so the branch goes along once the
+    /// user agrees.
+    pub fn push_tag(self, repo: PathBuf, name: String) {
+        let Some(repo) = self
+            .repos
+            .with_untracked(|repos| repos.iter().find(|r| r.path == repo).cloned())
+        else {
+            return;
+        };
+        let Some(remote) = repo.push_remote().map(|remote| remote.name.clone()) else {
+            self.error.set(Some(
+                "This repository has no remote. Add one from the remote menu.".into(),
+            ));
+            return;
+        };
+        let upstream = repo.status.upstream.clone();
+        let branch = repo
+            .status
+            .branch
+            .clone()
+            .filter(|branch| upstream.as_deref() == Some(&format!("{remote}/{branch}")));
+        let path = repo.path;
+        self.task(async move {
+            let ahead = match upstream.filter(|_| branch.is_some()) {
+                Some(upstream) => {
+                    let (path, tag) = (path.clone(), name.clone());
+                    Self::off(move || git::tag::ahead_of(&path, &tag, &upstream)).await
+                }
+                None => Ok(false),
+            };
+            let branch = match ahead {
+                Ok(ahead) => branch.filter(|_| ahead),
+                Err(err) => {
+                    self.error.set(Some(err.message.into()));
+                    return;
+                }
+            };
+            if let Some(branch) = &branch
+                && !confirm(
+                    format!("Push {branch} too?"),
+                    format!(
+                        "The tagged commit is not on {remote} yet. Pushed alone, the tag would \
+                         put it there on no branch."
+                    ),
+                    "Push Both",
+                    false,
+                )
+                .await
+            {
+                self.toasts.push(format!("{name} was not pushed"));
+                return;
+            }
+            let done = format!("Pushed {name} to {remote}");
+            self.syncing.set(Some(SyncKind::Push));
+            let result =
+                Self::off(move || git::tag::push(&path, &remote, &name, branch.as_deref())).await;
+            self.syncing.set(None);
+            match result {
+                Ok(()) => {
+                    self.error.set(None);
+                    self.toasts.push(done);
+                }
+                Err(err) => self.error.set(Some(err.message.into())),
+            }
+            self.refresh();
         });
     }
 
@@ -1506,6 +1639,11 @@ impl Ws {
     pub fn branch_from_commit(self, repo: PathBuf, hash: String) {
         self.set_active_repo(repo);
         self.begin_branch_prompt(BranchPromptKind::Create { start: Some(hash) });
+    }
+
+    pub fn tag_commit(self, repo: PathBuf, hash: String) {
+        self.set_active_repo(repo);
+        self.begin_branch_prompt(BranchPromptKind::Tag { start: Some(hash) });
     }
 
     /// Every change row in sidebar order, for stepping through files.

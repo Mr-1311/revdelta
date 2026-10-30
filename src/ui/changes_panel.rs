@@ -8,8 +8,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Clickable as _, Entry, ROW, Size, Tone, btn, c, checkbox_row, count_pill, empty_state, icon,
-    icon_button, item, line, list_row, row_icon, status_badge, tip, tok, with_menu,
+    Clickable as _, Entry, ROW, Size, Tone, btn, c, checkbox_row, count_pill, empty_state, field,
+    icon, icon_button, item, line, list_row, row_icon, status_badge, tip, tok, with_menu,
 };
 use super::state::Ws;
 use super::workspace::{open_externally, reveal, reveal_label};
@@ -575,14 +575,18 @@ pub fn commit_box(ws: Ws) -> AnyElement {
         let several = ws.repos.with(|repos| repos.len() > 1);
         let name = repo.name.clone();
         let label = move || -> SharedString {
-            match (ws.amend.get(), staged) {
-                (true, _) => "Amend Commit".into(),
-                (false, 0) => "Commit".into(),
-                (false, 1) => "Commit 1 File".into(),
-                (false, n) => format!("Commit {n} Files").into(),
+            match (ws.commit_tag_on.get(), ws.amend.get(), staged) {
+                (true, true, _) => "Amend and Tag".into(),
+                (true, false, _) => "Commit and Tag".into(),
+                (false, true, _) => "Amend Commit".into(),
+                (false, false, 0) => "Commit".into(),
+                (false, false, 1) => "Commit 1 File".into(),
+                (false, false, n) => format!("Commit {n} Files").into(),
             }
         };
         let can_commit = move || staged > 0 || ws.amend.get();
+        let remote = repo.push_remote().map(|remote| remote.name.clone());
+        let tag_field = element_ref();
         Some(
             view()
                 .flex_none()
@@ -624,6 +628,36 @@ pub fn commit_box(ws: Ws) -> AnyElement {
                         .bg(c("background"))
                         .focus(|s| s.border_color(c("ring"))),
                 )
+                // The new commit's tag, between the message and its options
+                // so that the options stay where they were pressed.
+                .child(when(
+                    move || ws.commit_tag_on.get(),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                field(ws.commit_tag, "v1.2.3")
+                                    .element_ref(&tag_field)
+                                    .test_id("commit-tag")
+                                    .label("Tag name")
+                                    .flex_1()
+                                    .h(px(28.0)),
+                            )
+                            .child(remote.clone().map(|remote| {
+                                tip(
+                                    view().child(checkbox_row(
+                                        "Push",
+                                        move || ws.tag_push.get(),
+                                        || false,
+                                        move |push| ws.tag_push.set(push),
+                                    )),
+                                    format!("Push the new commit and its tag to {remote}"),
+                                )
+                            }))
+                    },
+                ))
                 .child(
                     view()
                         .flex_row()
@@ -638,6 +672,20 @@ pub fn commit_box(ws: Ws) -> AnyElement {
                                 move |_| ws.toggle_amend(),
                             )),
                             "Replace the last commit instead of adding one",
+                        ))
+                        .child(checkbox_row(
+                            "Tag",
+                            move || ws.commit_tag_on.get(),
+                            || false,
+                            move |on| {
+                                ws.commit_tag_on.set(on);
+                                if on {
+                                    // The field takes the keyboard as it shows.
+                                    set_timeout(std::time::Duration::from_millis(50), move || {
+                                        tag_field.focus()
+                                    });
+                                }
+                            },
                         ))
                         .child(view().flex_1())
                         .child(tip(

@@ -36,6 +36,16 @@ test("switches tabs with the keyboard", async () => {
   await app.waitFor("id:change-u-a.txt");
 });
 
+test("tags a commit from the history", async () => {
+  const app = await open(".", window);
+  await app.keyboard.press("mod+3");
+  await app.press("id:commit-1");
+  await app.press("text:New Tag…");
+  await app.type("id:tag-name", "v0.1.0");
+  await app.press("text:Create Tag");
+  await app.waitFor("text:v0.1.0");
+});
+
 test("searches names and text", async () => {
   const app = await open(".", window);
   await app.keyboard.press("mod+f");

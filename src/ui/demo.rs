@@ -118,6 +118,7 @@ fn step_once(shell: Shell, step: &str) {
         "mode" => ws.toggle_diff_mode(),
         "whole" => ws.toggle_whole_file(),
         "branch" => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
+        "tag" => ws.begin_branch_prompt(BranchPromptKind::Tag { start: None }),
         "message" => ws.commit_message.set(argument.replace("\\n", "\n")),
         _ => log::warn!("unknown demo step: {step}"),
     }

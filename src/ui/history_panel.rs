@@ -8,8 +8,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, ROW, Size, Tone, btn, c, chip, divider, empty_state, field, icon, item, line, list_row,
-    mono, status_badge, sub, tip, tok, with_menu,
+    Entry, ROW, Size, Tone, btn, c, checkbox_row, chip, divider, empty_state, field, icon, item,
+    line, list_row, mono, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
 use super::state::{BranchPromptKind, SyncKind, Ws};
@@ -396,8 +396,23 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
         let (repo, hash) = (repo.clone(), commit.hash.clone());
         move || f(ws, repo.clone(), hash.clone())
     };
+    let tags = |f: fn(Ws, PathBuf, String)| -> Vec<Entry> {
+        commit
+            .refs
+            .iter()
+            .filter_map(|name| name.strip_prefix("tag: "))
+            .map(|name| {
+                let (repo, name) = (repo.clone(), name.to_string());
+                item(name.clone(), move || f(ws, repo.clone(), name.clone()))
+            })
+            .collect()
+    };
+    let push_tags = tags(|ws, repo, name| ws.push_tag(repo, name));
+    let delete_tags = tags(|ws, repo, name| {
+        ws.run_git(move || git::tag::delete(&repo, &name));
+    });
     let (hash, subject) = (commit.hash.clone(), commit.subject.clone());
-    vec![
+    let mut entries = vec![
         item(
             "Check Out",
             act(|ws, repo, hash| ws.checkout_commit(repo, hash)),
@@ -408,6 +423,19 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
             act(|ws, repo, hash| ws.branch_from_commit(repo, hash)),
         )
         .icon(Icon::GitBranchPlus),
+        item(
+            "New Tag Here…",
+            act(|ws, repo, hash| ws.tag_commit(repo, hash)),
+        )
+        .icon(Icon::Tag),
+    ];
+    if !push_tags.is_empty() {
+        if !ws.active_remote_names().is_empty() {
+            entries.push(sub("Push Tag", push_tags).icon(Icon::ArrowUpFromLine));
+        }
+        entries.push(sub("Delete Local Tag", delete_tags).icon(Icon::Trash));
+    }
+    entries.extend([
         Entry::Separator,
         item(
             "Soft Reset to Here",
@@ -422,7 +450,8 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
         Entry::Separator,
         item("Copy Hash", move || set_clipboard(hash.clone())).icon(Icon::Copy),
         item("Copy Message", move || set_clipboard(subject.clone())),
-    ]
+    ]);
+    entries
 }
 
 /// The shown commit's message and actions, above its diff.
@@ -450,6 +479,7 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
     });
     let checkout = (repo.clone(), hash.clone());
     let branch_from = (repo.clone(), hash.clone());
+    let tag = (repo.clone(), hash.clone());
     let soft = (repo.clone(), hash.clone());
     let hard = (repo, hash.clone());
     let copied = hash.clone();
@@ -533,6 +563,19 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
                 ),
                 "Start a branch at this commit",
             ))
+            .child(tip(
+                btn(
+                    Tone::Outline,
+                    Size::Small,
+                    Some(Icon::Tag),
+                    Some("New Tag…".into()),
+                    move || {
+                        let (repo, hash) = tag.clone();
+                        ws.tag_commit(repo, hash);
+                    },
+                ),
+                "Tag this commit",
+            ))
             .child(divider())
             .child(tip(
                 btn(
@@ -563,7 +606,8 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
     )
 }
 
-/// The name field shown while a branch is being created or renamed.
+/// The name field shown while a branch is being created or renamed, or a
+/// tag created.
 pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
     let prompt = ws.branch_prompt.get()?;
     let (title, confirm) = match &prompt.kind {
@@ -572,11 +616,33 @@ pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
         }
         BranchPromptKind::Create { start: None } => ("New branch".to_string(), "Create Branch"),
         BranchPromptKind::Rename { old } => (format!("Rename “{old}” to"), "Rename Branch"),
+        BranchPromptKind::Tag { start: Some(hash) } => {
+            (format!("New tag at {}", short(hash)), "Create Tag")
+        }
+        BranchPromptKind::Tag { start: None } => {
+            ("New tag on the last commit".into(), "Create Tag")
+        }
     };
+    let is_tag = matches!(prompt.kind, BranchPromptKind::Tag { .. });
     let which = match prompt.kind {
         BranchPromptKind::Create { .. } => Icon::GitBranchPlus,
         BranchPromptKind::Rename { .. } => Icon::Pencil,
+        BranchPromptKind::Tag { .. } => Icon::Tag,
     };
+    let (id, label, placeholder) = if is_tag {
+        ("tag-name", "Tag name", "v1.2.3")
+    } else {
+        ("branch-name", "Branch name", "Branch name")
+    };
+    // The remote the tag would go to, for a repository that has one.
+    let remote = ws
+        .repos
+        .get_untracked()
+        .iter()
+        .find(|repo| repo.path == prompt.repo)
+        .and_then(|repo| repo.push_remote())
+        .map(|remote| remote.name.clone())
+        .filter(|_| is_tag);
     let name = element_ref();
     // The field takes the keyboard as it shows.
     set_timeout(std::time::Duration::from_millis(50), move || name.focus());
@@ -598,14 +664,25 @@ pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
             .child(icon(which, 15.0, c("row-active-border")))
             .child(text(title).text_sm().font_weight(FontWeight::MEDIUM))
             .child(
-                field(ws.branch_name, "Branch name")
+                field(ws.branch_name, placeholder)
                     .element_ref(&name)
-                    .test_id("branch-name")
-                    .label("Branch name")
+                    .test_id(id)
+                    .label(label)
                     .on_submit(move |_: &str| ws.submit_branch_prompt())
                     .flex_1()
                     .h(px(26.0)),
             )
+            .child(remote.map(|remote| {
+                tip(
+                    view().child(checkbox_row(
+                        "Push",
+                        move || ws.tag_push.get(),
+                        || false,
+                        move |push| ws.tag_push.set(push),
+                    )),
+                    format!("Push the tag to {remote}, which starts any release build it has"),
+                )
+            }))
             .child(btn(
                 Tone::Ghost,
                 Size::Small,

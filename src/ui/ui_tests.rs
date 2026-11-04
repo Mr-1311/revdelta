@@ -543,6 +543,7 @@ fn several_repos_list_each_and_show_one_at_a_time() {
     sub_repo(&root, "alpha", false);
     let beta = sub_repo(&root, "beta", true);
     let gamma = sub_repo(&root, "gamma", true);
+    write(&gamma, "gamma2.txt", "new\n");
     let mut ui = open(&root);
     // Every repository is listed, the clean one too; the first with
     // changes shows, alone.
@@ -561,11 +562,16 @@ fn several_repos_list_each_and_show_one_at_a_time() {
         .unwrap();
     assert_eq!(active_path(&mut ui), Some(gamma.clone()));
     ui.app.wait_for("text:gamma · main").unwrap();
-    // Stepping through files still reaches the others' and follows them.
+    // Stepping through files stays in the shown repository, wrapping.
     ui.key("mod+alt+down");
-    assert_eq!(ui.shown_path().as_deref(), Some("beta.txt"));
-    ui.app.wait_for("id:change-u-beta.txt").unwrap();
-    assert_eq!(active_path(&mut ui), Some(beta));
+    assert_eq!(ui.shown_path().as_deref(), Some("gamma.txt"));
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("gamma2.txt"));
+    ui.app.wait_for("text:2 of 2").unwrap();
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("gamma.txt"));
+    assert_eq!(active_path(&mut ui), Some(gamma));
+    assert!(!ui.app.shows("id:change-u-beta.txt"));
     // A clean one says so under the list.
     ui.press("id:repo-alpha");
     ui.app.wait_for("text:No changes").unwrap();

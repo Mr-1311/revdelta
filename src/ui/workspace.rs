@@ -739,11 +739,15 @@ fn open_button(path: PathBuf) -> AnyElement {
     .into_element()
 }
 
-/// "2 of 5" and the arrows that step through the changed files.
+/// "2 of 5" and the arrows that step through the changed files of the
+/// shown change's repository.
 fn file_stepper(ws: Ws, selection: crate::app::Selection) -> View {
-    let selections = ws
+    let selections: Vec<_> = ws
         .repos
-        .with(|repos| super::state::change_selections(repos));
+        .with(|repos| super::state::change_selections(repos))
+        .into_iter()
+        .filter(|row| row.repo == selection.repo)
+        .collect();
     let position = selections.iter().position(|row| *row == selection);
     stepper(ws, position, selections.len())
 }

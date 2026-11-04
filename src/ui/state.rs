@@ -1854,11 +1854,25 @@ impl Ws {
             }
             return;
         }
-        let selections = self.change_selections();
-        let current = match self.shown.get_untracked() {
-            Some(Shown::Change(shown)) => selections.iter().position(|s| *s == shown),
+        // Through the repository the Changes tab shows: the shown change's,
+        // else the active one.
+        let shown = match self.shown.get_untracked() {
+            Some(Shown::Change(shown)) => Some(shown),
             _ => None,
         };
+        let Some(repo) = shown
+            .as_ref()
+            .map(|shown| shown.repo.clone())
+            .or_else(|| self.active_untracked().map(|repo| repo.path))
+        else {
+            return;
+        };
+        let selections: Vec<Selection> = self
+            .change_selections()
+            .into_iter()
+            .filter(|selection| selection.repo == repo)
+            .collect();
+        let current = shown.and_then(|shown| selections.iter().position(|s| *s == shown));
         if let Some(next) = step(current, selections.len(), forward) {
             self.open(Shown::Change(selections[next].clone()));
         }

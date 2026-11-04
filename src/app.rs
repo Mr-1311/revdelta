@@ -151,6 +151,16 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Whether a file is Markdown (`.md`, `.markdown`), which opens in the rich
+/// editor.
+pub fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+        })
+}
+
 /// The syntax-highlighting language for a file, by its name.
 pub fn language_for(path: &Path) -> &'static str {
     let extension = path
@@ -204,7 +214,7 @@ pub fn relative_time(timestamp: i64, now: i64) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{matches_filter, relative_time, tab_titles, tilde_path};
+    use super::{is_markdown, matches_filter, relative_time, tab_titles, tilde_path};
 
     #[test]
     fn tabs_of_the_same_name_show_their_parents() {
@@ -227,6 +237,16 @@ mod tests {
         assert!(matches_filter(path, " revd "));
         assert!(matches_filter(path, ""));
         assert!(!matches_filter(path, "oxigen"));
+    }
+
+    #[test]
+    fn markdown_goes_by_extension_in_any_case() {
+        for name in ["README.md", "notes.MD", "guide.Markdown"] {
+            assert!(is_markdown(Path::new(name)), "{name}");
+        }
+        for name in ["page.mdx", "md", "notes.txt", "markdown"] {
+            assert!(!is_markdown(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

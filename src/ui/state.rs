@@ -14,12 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use nsh_base::rich_editor::view::{EditorSession, RichEditor, RichEditorApi};
 use nsh_base::{DiffView, DiffViewApi, Editor, EditorApi, EditorPosition, EditorSelection};
 use nsh_core::prelude::*;
 
 use super::kit::{Toasts, choose, confirm};
+use super::markdown_view::RichDoc;
 use super::shell::Shell;
-use crate::app::{Repo, Selection, Shown, display_name, load_repos};
+use crate::app::{Repo, Selection, Shown, display_name, is_markdown, load_repos};
 use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::{Commit, CommitFile};
@@ -82,8 +84,10 @@ pub struct Editing {
     pub dirty: bool,
     /// The file changed on disk while it had unsaved edits.
     pub stale: bool,
-    /// Bumped when the editor should start over with `saved`.
+    /// Bumped when the editor should start over with what it holds.
     pub load: u64,
+    /// A Markdown file shows in the rich editor rather than as its text.
+    pub rich: bool,
 }
 
 /// The diff the main pane shows.
@@ -292,9 +296,12 @@ pub struct Ws {
     pub diff: Signal<Option<DiffShown>>,
     pub diff_view: ComponentRef<DiffView>,
     pub editing: Signal<Option<Editing>>,
-    /// What the editor holds now.
+    /// What the editor holds now (the rich editor's Markdown, for it).
     editor_text: Stored<SharedString>,
     pub editor: ComponentRef<Editor>,
+    /// The document of a Markdown file in the rich editor.
+    rich: Stored<Option<RichDoc>>,
+    pub rich_editor: ComponentRef<RichEditor>,
     /// The search the editor marks (a file opened from the Search tab).
     pub editor_search: Signal<Option<nsh_base::EditorSearch>>,
     pub preview: Signal<Option<Preview>>,
@@ -371,6 +378,8 @@ impl Ws {
             editing: signal(None),
             editor_text: stored(SharedString::default()),
             editor: component_ref::<Editor>(),
+            rich: stored(None),
+            rich_editor: component_ref::<RichEditor>(),
             editor_search: signal(None),
             preview: signal(None),
             media: signal(None),
@@ -608,9 +617,19 @@ impl Ws {
     }
 
     /// What the editor holds now.
-    #[cfg(test)]
     pub fn editor_value(self) -> SharedString {
         self.editor_text.with(|text| text.clone())
+    }
+
+    /// The rich editor's session, while a Markdown file shows in it.
+    pub fn rich_session(self) -> Option<EditorSession> {
+        self.rich
+            .with(|rich| rich.as_ref().map(|rich| rich.session.clone()))
+    }
+
+    fn shows_rich(self) -> bool {
+        self.editing
+            .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.rich))
     }
 
     pub fn is_dirty(self) -> bool {
@@ -634,7 +653,7 @@ impl Ws {
         )
         .await;
         match answer.as_deref() {
-            Some("Save") => self.save_file(),
+            Some("Save") => self.save_edits().await,
             Some(_) => {
                 self.editing.set(None);
                 true
@@ -661,11 +680,17 @@ impl Ws {
 
     /// Updates the dirty mark from the editor's text.
     pub fn editor_changed(self, value: &SharedString) {
+        self.follow_editor(value, false);
+    }
+
+    /// Takes the editor's text; `unwritten`: it has edits the text does
+    /// not show, which leave it unsaved too.
+    fn follow_editor(self, value: &SharedString, unwritten: bool) {
         self.editor_text.with(|text| *text = value.clone());
         let flips = self.editing.with_untracked(|editing| {
             editing
                 .as_ref()
-                .is_some_and(|editing| (*value != editing.saved) != editing.dirty)
+                .is_some_and(|editing| (*value != editing.saved || unwritten) != editing.dirty)
         });
         if flips {
             self.editing.update(|editing| {
@@ -676,8 +701,114 @@ impl Ws {
         }
     }
 
+    /// Follows an edit in the rich editor: its Markdown is the file's text.
+    pub fn rich_changed(self) {
+        let changed = self
+            .rich
+            .with(|rich| rich.as_ref().map(|doc| (doc.text(), doc.has_unwritable())));
+        if let Some((text, unwritable)) = changed {
+            self.follow_editor(&text, unwritable);
+        }
+    }
+
+    /// Switches a Markdown file between the rich editor and its text,
+    /// unsaved edits and all.
+    pub fn toggle_raw(self) {
+        let rich = self.editing.with_untracked(|editing| {
+            editing
+                .as_ref()
+                .filter(|e| is_markdown(&e.path))
+                .map(|e| e.rich)
+        });
+        match rich {
+            Some(true) => self.show_raw(),
+            Some(false) => {
+                if self.read_rich(&self.editor_value()) {
+                    self.restart_editor(true);
+                } else {
+                    self.error
+                        .set(Some("This file could not be read as Markdown.".into()));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Shows the open file as its text, in the code editor.
+    pub fn show_raw(self) {
+        self.rich.with(|rich| *rich = None);
+        self.restart_editor(false);
+    }
+
+    /// Reads `text` into the rich editor's document: false when it cannot
+    /// be read as Markdown.
+    fn read_rich(self, text: &SharedString) -> bool {
+        let doc = RichDoc::read(text);
+        let read = doc.is_some();
+        self.rich.with(|rich| *rich = doc);
+        read
+    }
+
+    /// Starts the editor over with what it holds, rich or as text.
+    fn restart_editor(self, rich: bool) {
+        let load = self.gens.with(|gens| {
+            gens.load += 1;
+            gens.load
+        });
+        self.editing.update(|editing| {
+            if let Some(editing) = editing {
+                editing.rich = rich;
+                editing.load = load;
+            }
+        });
+    }
+
+    /// Saves the open file (⌘S).
+    pub fn save(self) {
+        self.task(async move {
+            self.save_edits().await;
+        });
+    }
+
+    /// Saves the open file, first asking when the rich editor's Markdown
+    /// would drop part of what the file had. False when the user cancelled
+    /// or went to the text instead, or saving failed.
+    pub async fn save_edits(self) -> bool {
+        let losses = if self.shows_rich() {
+            self.rich
+                .with(|rich| rich.as_ref().map(RichDoc::losses))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !losses.is_empty() {
+            let name = self
+                .editing
+                .with_untracked(|editing| editing.as_ref().map(|e| display_name(&e.path)))
+                .unwrap_or_default();
+            let answer = choose(
+                format!("Save “{name}” from the rich editor?"),
+                format!(
+                    "The rich editor writes the file without its {}. To keep them, switch to Raw and edit the text instead.",
+                    in_words(&losses)
+                ),
+                &["Save Anyway", "Switch to Raw"],
+            )
+            .await;
+            match answer.as_deref() {
+                Some("Save Anyway") => {}
+                Some(_) => {
+                    self.show_raw();
+                    return false;
+                }
+                None => return false,
+            }
+        }
+        self.save_file()
+    }
+
     /// Writes the editor's text to its file. False when that failed.
-    pub fn save_file(self) -> bool {
+    fn save_file(self) -> bool {
         let Some(path) = self
             .editing
             .with_untracked(|editing| editing.as_ref().map(|e| e.path.clone()))
@@ -1096,9 +1227,16 @@ impl Ws {
                         }
                     } else if editing.saved != text {
                         self.editor_text.with(|t| *t = text.clone());
+                        // The rich editor starts over on the new text; the
+                        // code editor takes it in place.
+                        let rich = editing.rich && self.read_rich(&text);
                         self.editing.update(|e| {
                             if let Some(e) = e {
                                 e.saved = text.clone();
+                                if editing.rich {
+                                    e.rich = rich;
+                                    e.load = load;
+                                }
                             }
                         });
                         if let Some(api) = self.editor.api::<EditorApi>() {
@@ -1117,6 +1255,15 @@ impl Ws {
                     if !from_search {
                         self.editor_search.set(None);
                     }
+                    // Markdown reads in the rich editor, unless a line of
+                    // it is to be shown: lines are the code editor's.
+                    let to_line = self
+                        .reveal
+                        .with(|reveal| reveal.as_ref().is_some_and(|r| r.path == path));
+                    let rich = is_markdown(&path) && !to_line && self.read_rich(&text);
+                    if !rich {
+                        self.rich.with(|r| *r = None);
+                    }
                     self.editor_text.with(|t| *t = text.clone());
                     self.editing.set(Some(Editing {
                         path: path.clone(),
@@ -1124,6 +1271,7 @@ impl Ws {
                         dirty: false,
                         stale: false,
                         load,
+                        rich,
                     }));
                 }
             }
@@ -2086,8 +2234,8 @@ impl Ws {
                 self.reveal.with(|reveal| *reveal = None);
                 let shown = Shown::File(path);
                 if self.shown.get_untracked().as_ref() == Some(&shown) {
-                    if focus && let Some(api) = self.editor.api::<EditorApi>() {
-                        api.focus();
+                    if focus {
+                        self.focus_editor();
                     }
                 } else {
                     self.open(shown);
@@ -2105,12 +2253,30 @@ impl Ws {
                         focus,
                     })
                 });
-                if loaded {
+                if loaded && self.shows_rich() {
+                    // Lines are the code editor's: the file shows as text.
+                    self.show_raw();
+                    self.task(async move {
+                        timer(Duration::from_millis(30)).await;
+                        self.apply_reveal();
+                    });
+                } else if loaded {
                     self.apply_reveal();
                 } else {
                     self.open(Shown::File(path));
                 }
             }
+        }
+    }
+
+    /// Moves focus into the editor the open file shows in.
+    fn focus_editor(self) {
+        if self.shows_rich() {
+            if let Some(api) = self.rich_editor.api::<RichEditorApi>() {
+                api.focus();
+            }
+        } else if let Some(api) = self.editor.api::<EditorApi>() {
+            api.focus();
         }
     }
 
@@ -2150,6 +2316,15 @@ impl Ws {
         if reveal.focus {
             api.focus();
         }
+    }
+}
+
+/// `["a", "b", "c"]` as "a, b and c".
+fn in_words(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 

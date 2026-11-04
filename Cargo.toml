@@ -24,6 +24,9 @@ ignore = "0.4.33"
 # Image sizes, and pictures the system cannot draw (PNM) turned into PNG.
 image = { version = "0.25", default-features = false, features = ["png", "pnm"] }
 log = "0.4"
+# Markdown's syntax tree, the one NSH's rich editor reads files with: what a
+# file has that the editor cannot keep (front matter, HTML) is found in it.
+markdown = "=1.0.0"
 notify = "8.2.0"
 # NSH's core (elements, signals, layout) and its unstyled components. Its
 # Editor and DiffView highlight code with syntect's grammars.

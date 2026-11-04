@@ -236,9 +236,7 @@ impl Command {
             Command::Fetch => ws.sync(SyncKind::Fetch),
             Command::Pull => ws.sync(SyncKind::Pull),
             Command::Push => ws.sync(SyncKind::Push),
-            Command::SaveFile => {
-                ws.save_file();
-            }
+            Command::SaveFile => ws.save(),
             Command::EditFile => ws.edit_shown(),
             Command::ToggleWholeFile => ws.toggle_whole_file(),
             Command::ClearSelection => ws.clear_picks(),

@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use nsh_base::DiffViewApi;
+use nsh_base::rich_editor::state::TextSelection;
+use nsh_base::{DiffViewApi, EditorApi};
 use nsh_core::keymap::Modifiers;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
@@ -1449,4 +1450,304 @@ fn a_tab_closes_from_its_button() {
         assert!(Instant::now() < deadline, "the tab never closed");
     }
     assert_eq!(ui.showing(), Some(a));
+}
+
+// --- Markdown in the rich editor ---------------------------------------------
+
+/// Opens the file at `path` and waits for it in the editor.
+fn open_file(ui: &mut Ui, path: &Path) {
+    let file = path.to_path_buf();
+    ui.ws(move |ws| ws.open(Shown::File(file)));
+    let file = path.to_path_buf();
+    ui.until("the file opens", move |ws| {
+        ws.editing
+            .with(|e| e.as_ref().is_some_and(|e| e.path == file))
+    });
+}
+
+fn shows_rich(ui: &mut Ui) -> bool {
+    ui.ws(|ws| {
+        ws.editing
+            .with_untracked(|e| e.as_ref().is_some_and(|e| e.rich))
+    })
+}
+
+/// Inserts `text` at `pos` of the rich editor's document, as typing there
+/// does; the editor reports the change as it does a typed one.
+fn rich_insert(ui: &mut Ui, pos: usize, text: &'static str) {
+    ui.ws(move |ws| {
+        let session = ws.rich_session().expect("the rich editor shows");
+        let mut tr = session.state().tr();
+        tr.insert_text(text, Some(pos), None);
+        session.dispatch(tr).unwrap();
+    });
+}
+
+/// The rich editor's document as text, blocks separated by `|`.
+fn rich_text(ui: &mut Ui) -> String {
+    ui.ws(|ws| {
+        let doc = ws
+            .rich_session()
+            .expect("the rich editor shows")
+            .state()
+            .doc()
+            .clone();
+        doc.text_between(0, doc.content().size(), Some("|"), None)
+    })
+}
+
+#[test]
+fn markdown_opens_in_the_rich_editor_and_other_files_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // A setext heading and `*` bullets: the editor writes them otherwise.
+    let source = "Title\n=====\n\n* one\n* two\n";
+    write(&root, "README.md", source);
+    write(&root, "notes.txt", "plain\n");
+    let mut ui = open(&root);
+    ui.press("id:tab-files");
+    ui.press("id:tree-README.md");
+    ui.until("the rich editor opens", |ws| {
+        ws.editing.with(|e| e.as_ref().is_some_and(|e| e.rich))
+    });
+    ui.app.wait_for("id:rich-editor").unwrap();
+    ui.app.wait_for("id:raw-toggle").unwrap();
+    assert!(ui.ws(|ws| ws.editor.api::<EditorApi>().is_none()));
+    assert_eq!(rich_text(&mut ui), "Title|one|two");
+
+    // Reading it is no edit: the text is the file's, unsaved nothing, and
+    // moving the caret changes neither.
+    assert_eq!(ui.ws(|ws| ws.editor_value()), source);
+    ui.ws(|ws| {
+        let session = ws.rich_session().unwrap();
+        let state = session.state();
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), 3, None));
+        session.dispatch(tr).unwrap();
+    });
+    ui.app.idle(Duration::from_millis(100)).ok();
+    assert!(!ui.ws(|ws| ws.is_dirty()));
+    assert_eq!(ui.app.screen().count("text:Unsaved").unwrap(), 0);
+    // ⌘S leaves it as it was.
+    ui.key("mod+s");
+    ui.app.idle(Duration::from_millis(100)).ok();
+    assert_eq!(read(&root, "README.md"), source);
+
+    // A clean file follows the disk, still in the rich editor.
+    write(&root, "README.md", "# Changed\n");
+    ui.ws(|ws| ws.refresh());
+    ui.until("the editor follows the disk", |ws| {
+        ws.editor_value() == "# Changed\n"
+    });
+    assert!(shows_rich(&mut ui));
+    assert_eq!(rich_text(&mut ui), "Changed");
+    assert!(!ui.ws(|ws| ws.is_dirty()));
+
+    // Other files keep the code editor, with no toggle.
+    ui.press("id:tree-notes.txt");
+    ui.until("the code editor opens", |ws| {
+        ws.editing.with(|e| {
+            e.as_ref()
+                .is_some_and(|e| e.path.ends_with("notes.txt") && !e.rich)
+        }) && ws.editor.api::<EditorApi>().is_some()
+    });
+    assert_eq!(ui.app.screen().count("id:raw-toggle").unwrap(), 0);
+    assert_eq!(ui.app.screen().count("id:rich-editor").unwrap(), 0);
+}
+
+#[test]
+fn typing_in_the_rich_editor_and_saving_writes_its_markdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let source = "Title\n=====\n\nSome *text*.\n";
+    write(&root, "README.md", source);
+    let mut ui = open(&root);
+    open_file(&mut ui, &root.join("README.md"));
+    ui.until("the rich editor opens", |ws| ws.rich_session().is_some());
+
+    // Typed as the user would: a press in the editor, then keys.
+    ui.type_into("id:rich-editor", "zz");
+    ui.until("the edit marks the file", |ws| ws.is_dirty());
+    ui.app.wait_for("text:Unsaved").unwrap();
+    assert!(rich_text(&mut ui).contains("zz"));
+    assert_eq!(read(&root, "README.md"), source);
+
+    ui.press("text:Save");
+    ui.until("the file is saved", |ws| !ws.is_dirty());
+    // The press put the caret where the platform put it; the heading is
+    // written as Markdown writes it now.
+    let saved = read(&root, "README.md");
+    assert!(saved.starts_with("# "), "{saved:?}");
+    assert!(saved.ends_with("\n\nSome *text*.\n"), "{saved:?}");
+    assert!(saved.contains("zz"), "{saved:?}");
+    assert_eq!(ui.ws(|ws| ws.editor_value()), saved.as_str());
+}
+
+#[test]
+fn the_raw_toggle_switches_editors_and_keeps_unsaved_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "README.md", "# Notes\n\n* a\n");
+    let mut ui = open(&root);
+    open_file(&mut ui, &root.join("README.md"));
+    ui.until("the rich editor opens", |ws| ws.rich_session().is_some());
+
+    // An edit in the rich editor goes to the code editor as its Markdown.
+    rich_insert(&mut ui, 1, "My ");
+    ui.until("the edit marks the file", |ws| ws.is_dirty());
+    let edited = "# My Notes\n\n- a\n";
+    assert_eq!(ui.ws(|ws| ws.editor_value()), edited);
+    ui.press("id:raw-toggle");
+    ui.until("the code editor opens", |ws| {
+        ws.editor.api::<EditorApi>().is_some()
+    });
+    assert!(!shows_rich(&mut ui));
+    assert_eq!(ui.app.screen().count("id:rich-editor").unwrap(), 0);
+    assert_eq!(
+        ui.ws(|ws| ws.editor.api::<EditorApi>().unwrap().value()),
+        edited
+    );
+    assert!(ui.ws(|ws| ws.is_dirty()));
+
+    // And back: the text's edit is read into the document.
+    ui.ws(|ws| ws.editor_changed(&"# My Notes\n\n* a\n* b\n".into()));
+    ui.press("id:raw-toggle");
+    ui.until("the rich editor opens", |ws| ws.rich_session().is_some());
+    assert!(shows_rich(&mut ui));
+    assert_eq!(rich_text(&mut ui), "My Notes|a|b");
+    assert!(ui.ws(|ws| ws.is_dirty()));
+    // Not edited in the rich editor, the text stays as typed.
+    assert_eq!(ui.ws(|ws| ws.editor_value()), "# My Notes\n\n* a\n* b\n");
+    assert_eq!(read(&root, "README.md"), "# Notes\n\n* a\n");
+
+    ui.press("text:Save");
+    ui.until("the file is saved", |ws| !ws.is_dirty());
+    assert_eq!(read(&root, "README.md"), "# My Notes\n\n* a\n* b\n");
+}
+
+#[test]
+fn saving_what_markdown_cannot_keep_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "other.txt", "x\n");
+    let source = "---\ntitle: Notes\n---\n\nText<br>more.\n";
+    write(&root, "README.md", source);
+    let file = root.join("README.md");
+    let mut ui = open(&root);
+    open_file(&mut ui, &file);
+    ui.until("the rich editor opens", |ws| ws.rich_session().is_some());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = asked.clone();
+    let answer = std::sync::Arc::new(std::sync::Mutex::new("Cancel"));
+    let chosen = answer.clone();
+    ui.app.on_dialog(move |dialog| {
+        log.lock().unwrap().push(format!(
+            "{} {}",
+            dialog.title.clone().unwrap_or_default(),
+            dialog.message.clone().unwrap_or_default()
+        ));
+        DialogAnswer::Press(chosen.lock().unwrap().to_string())
+    });
+    // Before an edit the file is written as it was: nothing to ask.
+    ui.key("mod+s");
+    ui.app.idle(Duration::from_millis(100)).ok();
+    assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(read(&root, "README.md"), source);
+
+    // The front matter reads as a rule and a heading; an edit there.
+    rich_insert(&mut ui, 2, "My ");
+    ui.until("the edit marks the file", |ws| ws.is_dirty());
+
+    // Cancel: nothing written, nothing changed.
+    ui.key("mod+s");
+    let deadline = Instant::now() + PATIENCE;
+    while asked.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "nothing was asked");
+        ui.app.idle(Duration::from_millis(20)).ok();
+    }
+    let question = asked.lock().unwrap()[0].clone();
+    assert!(
+        question.contains("Save “README.md” from the rich editor?"),
+        "{question}"
+    );
+    assert!(
+        question.contains("without its front matter and HTML"),
+        "{question}"
+    );
+    ui.app.idle(Duration::from_millis(100)).ok();
+    assert_eq!(read(&root, "README.md"), source);
+    assert!(ui.ws(|ws| ws.is_dirty()));
+    assert!(shows_rich(&mut ui));
+
+    // Switch to Raw: the edit goes on in the code editor, unsaved.
+    let edited = ui.ws(|ws| ws.editor_value());
+    *answer.lock().unwrap() = "Switch to Raw";
+    ui.press("text:Save");
+    ui.until("the code editor opens", |ws| {
+        ws.editor.api::<EditorApi>().is_some()
+    });
+    assert!(!shows_rich(&mut ui));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    assert_eq!(read(&root, "README.md"), source);
+    assert!(ui.ws(|ws| ws.is_dirty()));
+    assert_eq!(ui.ws(|ws| ws.editor_value()), edited);
+
+    // Reverting reads the file into the rich editor again.
+    ui.press("text:Revert");
+    ui.until("the file is read again", |ws| {
+        ws.rich_session().is_some() && !ws.is_dirty()
+    });
+    assert_eq!(ui.ws(|ws| ws.editor_value()), source);
+
+    // Leaving the file with the edit unsaved: Save in the first prompt
+    // asks about the losses too; Switch to Raw stays on the file.
+    rich_insert(&mut ui, 2, "My ");
+    ui.until("the edit marks the file", |ws| ws.is_dirty());
+    ui.app.on_dialog({
+        let log = asked.clone();
+        move |dialog| {
+            let title = dialog.title.clone().unwrap_or_default();
+            log.lock().unwrap().push(title.clone());
+            DialogAnswer::Press(if title.starts_with("Save changes") {
+                "Save".into()
+            } else {
+                "Switch to Raw".into()
+            })
+        }
+    });
+    // Dialogs are answered in steps: the file is left from the tree.
+    ui.press("id:tab-files");
+    ui.press("id:tree-other.txt");
+    ui.until("the code editor opens", |ws| {
+        ws.editor.api::<EditorApi>().is_some()
+    });
+    assert_eq!(ui.shown(), Some(Shown::File(file.clone())));
+    assert_eq!(asked.lock().unwrap().len(), 4);
+    assert_eq!(read(&root, "README.md"), source);
+
+    // Save Anyway writes the editor's Markdown, front matter and HTML gone.
+    ui.press("text:Revert");
+    ui.until("the file is read again", |ws| {
+        ws.rich_session().is_some() && !ws.is_dirty()
+    });
+    rich_insert(&mut ui, 2, "Our ");
+    ui.until("the edit marks the file", |ws| {
+        ws.is_dirty() && ws.editor_value().contains("Our ")
+    });
+    let expected = ui.ws(|ws| ws.editor_value());
+    ui.app.on_dialog({
+        let log = asked.clone();
+        move |dialog| {
+            log.lock()
+                .unwrap()
+                .push(dialog.title.clone().unwrap_or_default());
+            DialogAnswer::Press("Save Anyway".into())
+        }
+    });
+    ui.key("mod+s");
+    ui.until("the file is saved", |ws| !ws.is_dirty());
+    assert_eq!(asked.lock().unwrap().len(), 5);
+    let saved = read(&root, "README.md");
+    assert_eq!(saved, expected.as_str());
+    assert_eq!(saved, "---\n\n## Our title: Notes\n\nText\\<br>more.\n");
 }

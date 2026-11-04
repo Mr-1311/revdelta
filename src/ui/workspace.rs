@@ -18,9 +18,10 @@ use super::shell::Shell;
 use super::state::{Tab, Ws};
 use super::tab_strip::{self, TITLE_BAR};
 use super::{
-    changes_panel, dialogs, diff_ruler, files_panel, history_panel, new_tab, search_panel,
+    changes_panel, dialogs, diff_ruler, files_panel, history_panel, markdown_view, new_tab,
+    search_panel,
 };
-use crate::app::{Shown, display_name, language_for};
+use crate::app::{Shown, display_name, is_markdown, language_for};
 use crate::store::{Appearance, Store};
 
 /// The bar under the tabs.
@@ -463,22 +464,23 @@ fn content(ws: Ws) -> AnyElement {
 }
 
 fn file_editor(ws: Ws) -> AnyElement {
-    // A new file (or one reloaded from disk) starts a new editor; typing
-    // does not.
+    // A new file (or one reloaded from disk, or switched between the rich
+    // editor and its text) starts a new editor; typing does not.
     let key = computed(move || {
         ws.editing
-            .with(|editing| editing.as_ref().map(|e| (e.path.clone(), e.load)))
+            .with(|editing| editing.as_ref().map(|e| (e.path.clone(), e.load, e.rich)))
     });
     dynamic(move || {
-        let (path, _) = key.get()?;
-        let saved = ws
-            .editing
-            .with_untracked(|editing| editing.as_ref().map(|e| e.saved.clone()))?;
+        let (path, _, rich) = key.get()?;
+        if rich {
+            let session = ws.rich_session()?;
+            return Some(markdown_view::rich_view(ws, session).into_element());
+        }
         let language = language_for(&path);
         Some(
             editor()
                 .component_ref(&ws.editor)
-                .default_value(Some(saved))
+                .default_value(Some(ws.editor_value()))
                 .language(Some(SharedString::from(language)))
                 .soft_wrap(move || ws.soft_wrap.get())
                 .line_numbers(true)
@@ -490,7 +492,8 @@ fn file_editor(ws: Ws) -> AnyElement {
                 .line_height(px(20.0))
                 .search(move || ws.editor_search.get())
                 .on_change(move |value: &SharedString| ws.editor_changed(value))
-                .flex_1(),
+                .flex_1()
+                .into_element(),
         )
     })
 }
@@ -701,6 +704,26 @@ fn view_toggles(ws: Ws, diff: bool) -> View {
         ))
 }
 
+/// Switches a Markdown file between the rich editor and its text.
+fn raw_toggle(ws: Ws, rich: bool) -> View {
+    tip(
+        btn(
+            Tone::Ghost,
+            Size::Tiny,
+            Some(Icon::FileCode),
+            Some("Raw".into()),
+            move || ws.toggle_raw(),
+        )
+        .toggled(move || !rich)
+        .test_id("raw-toggle"),
+        if rich {
+            "Edit the Markdown as text"
+        } else {
+            "Back to the rich editor"
+        },
+    )
+}
+
 fn status_chip(staged: bool) -> View {
     if staged {
         chip("Staged", "green")
@@ -883,12 +906,15 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             };
             let changed = untracked(|| ws.change_for(&path)).is_some();
             let dirty = editing.dirty;
+            let rich = editing.rich;
             Some(
                 toolbar()
                     .child(toolbar_start().child(path_label(ws, &path)).child(state))
                     .child(
                         toolbar_end()
-                            .child(view_toggles(ws, false))
+                            .child(is_markdown(&path).then(|| raw_toggle(ws, rich)))
+                            // The rich editor wraps its text itself.
+                            .child((!rich).then(|| view_toggles(ws, false)))
                             .child(divider())
                             .child(changed.then(|| {
                                 tip(
@@ -920,9 +946,7 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                                     Size::Tiny,
                                     Some(Icon::Save),
                                     Some("Save".into()),
-                                    move || {
-                                        ws.save_file();
-                                    },
+                                    move || ws.save(),
                                 )
                                 .disabled(!dirty),
                                 "Save (⌘S)",

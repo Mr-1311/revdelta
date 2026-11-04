@@ -13,6 +13,7 @@ pub mod files_panel;
 pub mod history_panel;
 pub mod icons;
 pub mod kit;
+pub mod markdown_view;
 pub mod media_view;
 #[cfg(all(target_os = "macos", not(test)))]
 mod menu_bar;

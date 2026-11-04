@@ -105,9 +105,7 @@ fn step_once(shell: Shell, step: &str) {
         // Steps through the open commit's files.
         "commit-next" => ws.step_file(true),
         "edit" => ws.edit_shown(),
-        "save" => {
-            ws.save_file();
-        }
+        "save" => ws.save(),
         // Types a query into the Search tab.
         "search" => {
             ws.focus_search();

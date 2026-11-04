@@ -3445,6 +3445,7 @@ dependencies = [
  "ignore",
  "image",
  "log",
+ "markdown",
  "notify",
  "nsh-base",
  "nsh-core",

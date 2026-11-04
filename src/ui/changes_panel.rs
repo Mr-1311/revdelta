@@ -1,5 +1,5 @@
-//! The Changes tab: every repository's staged and unstaged files, and the
-//! commit box.
+//! The Changes tab: the project's repositories, the active one's staged and
+//! unstaged files, and the commit box.
 
 use std::path::PathBuf;
 
@@ -11,7 +11,7 @@ use super::kit::{
     Clickable as _, Entry, ROW, Size, Tone, btn, c, checkbox_row, count_pill, empty_state, field,
     icon, icon_button, item, line, list_row, row_icon, status_badge, tip, tok, with_menu,
 };
-use super::state::Ws;
+use super::state::{Ws, active_index};
 use super::workspace::{open_externally, reveal, reveal_label};
 use crate::app::{Repo, Selection, Shown};
 use crate::git;
@@ -21,9 +21,13 @@ use crate::git::status::ChangeKind;
 /// indexes that repository's status entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChangeRow {
+    Repos {
+        count: usize,
+    },
     Repo {
         repo: usize,
     },
+    Divider,
     Error {
         repo: usize,
     },
@@ -40,50 +44,55 @@ enum ChangeRow {
     },
 }
 
-fn change_rows(repos: &[Repo]) -> Vec<ChangeRow> {
+/// The rows of the Changes list: with several repositories, one row each,
+/// then the files of the `active` one alone.
+fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
     let mut rows = Vec::new();
-    for (repo_ix, repo) in repos.iter().enumerate() {
-        // One repository needs no header: the title bar names it.
-        if repos.len() > 1 {
-            rows.push(ChangeRow::Repo { repo: repo_ix });
-        }
-        if repo.error.is_some() {
-            rows.push(ChangeRow::Error { repo: repo_ix });
+    // One repository needs no list: the title bar names it.
+    if repos.len() > 1 {
+        rows.push(ChangeRow::Repos { count: repos.len() });
+        rows.extend((0..repos.len()).map(|repo| ChangeRow::Repo { repo }));
+        rows.push(ChangeRow::Divider);
+    }
+    let Some((repo_ix, repo)) = active.and_then(|ix| Some((ix, repos.get(ix)?))) else {
+        return rows;
+    };
+    if repo.error.is_some() {
+        rows.push(ChangeRow::Error { repo: repo_ix });
+        return rows;
+    }
+    let before = rows.len();
+    for staged in [true, false] {
+        let files: Vec<usize> = repo
+            .status
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                if staged {
+                    entry.staged.is_some()
+                } else {
+                    entry.unstaged.is_some()
+                }
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        if files.is_empty() {
             continue;
         }
-        let before = rows.len();
-        for staged in [true, false] {
-            let files: Vec<usize> = repo
-                .status
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| {
-                    if staged {
-                        entry.staged.is_some()
-                    } else {
-                        entry.unstaged.is_some()
-                    }
-                })
-                .map(|(ix, _)| ix)
-                .collect();
-            if files.is_empty() {
-                continue;
-            }
-            rows.push(ChangeRow::Section {
-                repo: repo_ix,
-                staged,
-                count: files.len(),
-            });
-            rows.extend(files.into_iter().map(|entry| ChangeRow::File {
-                repo: repo_ix,
-                entry,
-                staged,
-            }));
-        }
-        if rows.len() == before {
-            rows.push(ChangeRow::NoChanges);
-        }
+        rows.push(ChangeRow::Section {
+            repo: repo_ix,
+            staged,
+            count: files.len(),
+        });
+        rows.extend(files.into_iter().map(|entry| ChangeRow::File {
+            repo: repo_ix,
+            entry,
+            staged,
+        }));
+    }
+    if rows.len() == before {
+        rows.push(ChangeRow::NoChanges);
     }
     rows
 }
@@ -123,7 +132,11 @@ pub fn panel(ws: Ws) -> AnyElement {
 }
 
 fn list(ws: Ws) -> View {
-    let rows = computed(move || ws.repos.with(|repos| change_rows(repos)));
+    let rows = computed(move || {
+        let chosen = ws.active_repo.get();
+        ws.repos
+            .with(|repos| change_rows(repos, active_index(repos, chosen.as_deref())))
+    });
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -215,7 +228,28 @@ fn render_row(ws: Ws, row: ChangeRow) -> Option<AnyElement> {
             .into_element()
     };
     Some(match row {
-        ChangeRow::Repo { repo } => repo_header(ws, repo)?,
+        ChangeRow::Repos { count } => view()
+            .flex_row()
+            .items_center()
+            .h(px(ROW))
+            .w_full()
+            .px_3()
+            .gap_1p5()
+            .child(
+                text("Repositories")
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c("muted-foreground")),
+            )
+            .child(count_pill(count.to_string()))
+            .into_element(),
+        ChangeRow::Repo { repo } => repo_row(ws, repo)?,
+        ChangeRow::Divider => view()
+            .w_full()
+            .py_1()
+            .px_3()
+            .child(view().h(px(1.0)).w_full().bg(c("sidebar-border")))
+            .into_element(),
         ChangeRow::Error { repo } => note(
             Icon::CircleAlert,
             ws.repos
@@ -236,8 +270,11 @@ fn render_row(ws: Ws, row: ChangeRow) -> Option<AnyElement> {
     })
 }
 
-fn repo_header(ws: Ws, ix: usize) -> Option<AnyElement> {
-    let repo = ws.repos.with_untracked(|repos| repos.get(ix).cloned())?;
+/// A repository in the list above the files: picking it shows its files
+/// and makes it the one to commit to.
+fn repo_row(ws: Ws, ix: usize) -> Option<AnyElement> {
+    // Tracked: the row follows the repository's branch and count.
+    let repo = ws.repos.with(|repos| repos.get(ix).cloned())?;
     let status = &repo.status;
     let branch = match (&status.branch, &status.head) {
         (Some(branch), _) => branch.clone(),
@@ -251,52 +288,71 @@ fn repo_header(ws: Ws, ix: usize) -> Option<AnyElement> {
     if status.behind > 0 {
         sync.push_str(&format!(" ↓{}", status.behind));
     }
+    let changed = status.entries.len();
+    // A clean repository stays listed, quieter.
+    let failed = repo.error.is_some();
+    let clean = changed == 0 && !failed;
     let path = repo.path.clone();
     let active_path = repo.path.clone();
-    let active = move || ws.active().is_some_and(|active| active.path == active_path);
-    let active_weight = active.clone();
-    let row = view()
-        .flex_row()
-        .items_center()
-        .h(px(ROW))
-        .w_full()
-        .px_3()
+    let active = computed(move || {
+        let chosen = ws.active_repo.get();
+        ws.repos.with(|repos| {
+            active_index(repos, chosen.as_deref())
+                .is_some_and(|active| repos[active].path == active_path)
+        })
+    });
+    let active = move || active.get();
+    let row = list_row(active)
+        .pl(px(10.0))
+        .pr_3()
         .gap_2()
-        .cursor(Cursor::Pointer)
-        .style_when(
-            move || ix > 0,
-            |s| s.border_t_1().border_color(c("sidebar-border")),
-        )
-        .hover(|s| s.bg(c("hover")))
+        .test_id(&format!("repo-{}", repo.name))
+        .label(repo.name.clone())
         .on_press(move || ws.set_active_repo(path.clone()))
-        .child(row_icon(Icon::FolderGit2, move || {
-            if active() {
-                tok("row-active-border")
+        .child(row_icon(
+            if failed {
+                Icon::CircleAlert
             } else {
-                tok("muted-foreground")
-            }
-        }))
+                Icon::FolderGit2
+            },
+            move || {
+                if failed {
+                    tok("danger")
+                } else if active() {
+                    tok("row-active-border")
+                } else {
+                    tok("muted-foreground")
+                }
+            },
+        ))
         .child(
             line(repo.name.clone())
                 .flex_1()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .style_when(active_weight, |s| s.font_weight(FontWeight::SEMIBOLD)),
+                .text_color(if clean {
+                    c("muted-foreground")
+                } else {
+                    c("foreground")
+                })
+                .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD)),
         )
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .flex_none()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .gap_1()
                 .child(icon(Icon::GitBranch, 12.0, c("muted-foreground")))
                 .child(
-                    text(format!("{branch}{sync}"))
+                    line(format!("{branch}{sync}"))
                         .text_xs()
                         .text_color(c("muted-foreground")),
                 ),
-        );
-    Some(tip(row, "Make this the repository to commit to").into_element())
+        )
+        .child(count_pill(changed.to_string()));
+    Some(tip(row, "Show this repository's changes and commit to it").into_element())
 }
 
 fn section_header(ws: Ws, ix: usize, staged: bool, count: usize) -> Option<AnyElement> {

@@ -312,7 +312,8 @@ pub struct Ws {
     pub diff_error: Signal<Option<SharedString>>,
     /// Git's message from the last failed action.
     pub error: Signal<Option<SharedString>>,
-    /// The repository the commit box targets; the first one when unset.
+    /// The repository the commit box targets and the Changes tab shows;
+    /// see [`active_index`] when unset.
     pub active_repo: Signal<Option<PathBuf>>,
     pub commit_message: Signal<String>,
     pub amend: Signal<bool>,
@@ -493,6 +494,7 @@ impl Ws {
             batch(|| {
                 self.repos.set(repos);
                 self.loading.set(false);
+                self.reconcile_active();
                 self.reconcile_shown();
                 self.reconcile_picks();
             });
@@ -501,6 +503,25 @@ impl Ws {
                 self.load_history(false);
             }
         });
+    }
+
+    /// Keeps the repository the fallback picked once it has changes, so
+    /// that committing them does not switch the Changes tab to another.
+    fn reconcile_active(self) {
+        let chosen = self.active_repo.get_untracked();
+        let fallback = self.repos.with_untracked(|repos| {
+            if chosen
+                .as_ref()
+                .is_some_and(|path| repos.iter().any(|repo| repo.path == *path))
+            {
+                return None;
+            }
+            let repo = &repos[active_index(repos, None)?];
+            (!repo.status.entries.is_empty()).then(|| repo.path.clone())
+        });
+        if let Some(path) = fallback {
+            self.active_repo.set(Some(path));
+        }
     }
 
     /// Stops showing a change that no longer exists or a file that is gone.
@@ -574,16 +595,12 @@ impl Ws {
         self.tree_anchor.with(|anchor| *anchor = None);
     }
 
-    /// The active repository (tracked): the chosen one, else the first.
+    /// The active repository (tracked): the chosen one, else the first
+    /// with changes, else the first.
     pub fn active(self) -> Option<Repo> {
-        let active = self.active_repo.get();
-        self.repos.with(|repos| {
-            active
-                .as_ref()
-                .and_then(|path| repos.iter().find(|repo| repo.path == *path))
-                .or_else(|| repos.first())
-                .cloned()
-        })
+        let chosen = self.active_repo.get();
+        self.repos
+            .with(|repos| Some(repos[active_index(repos, chosen.as_deref())?].clone()))
     }
 
     fn active_untracked(self) -> Option<Repo> {
@@ -1440,13 +1457,24 @@ impl Ws {
 
     /// Makes `repo` the target of the commit box, branch menu and history.
     pub fn set_active_repo(self, repo: PathBuf) {
-        if self
+        let same = self
             .active_untracked()
-            .is_some_and(|active| active.path == repo)
-        {
+            .is_some_and(|active| active.path == repo);
+        // Picking the fallback keeps it.
+        if self.active_repo.get_untracked().as_ref() != Some(&repo) {
+            self.active_repo.set(Some(repo.clone()));
+        }
+        if same {
             return;
         }
-        self.active_repo.set(Some(repo));
+        // The Changes tab hides the other repositories' rows.
+        self.picked
+            .update(|picked| picked.retain(|selection| selection.repo == repo));
+        self.picked_anchor.with(|anchor| {
+            if anchor.as_ref().is_some_and(|anchor| anchor.repo != repo) {
+                *anchor = None;
+            }
+        });
         self.history.set(Vec::new());
         self.history_more.set(false);
         if self.tab.get_untracked() == Tab::History {
@@ -2137,6 +2165,19 @@ fn step(current: Option<usize>, count: usize, forward: bool) -> Option<usize> {
         (Some(ix), true) => (ix + 1) % count,
         (Some(ix), false) => (ix + count - 1) % count,
     })
+}
+
+/// Which of `repos` is active: the `chosen` one, else the first with
+/// changes, else the first. `None` when there are none.
+pub fn active_index(repos: &[Repo], chosen: Option<&Path>) -> Option<usize> {
+    chosen
+        .and_then(|path| repos.iter().position(|repo| repo.path == path))
+        .or_else(|| {
+            repos
+                .iter()
+                .position(|repo| !repo.status.entries.is_empty())
+        })
+        .or_else(|| (!repos.is_empty()).then_some(0))
 }
 
 /// Every change row of `repos` in sidebar order.

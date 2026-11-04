@@ -509,6 +509,79 @@ fn folder_of_repos_lists_each_and_remembers_project() {
     assert_eq!(store.last_project.as_deref(), Some(root.as_path()));
 }
 
+/// A repository at `root/name` with a committed `<name>.txt`, which
+/// `changed` then edits.
+fn sub_repo(root: &Path, name: &str, changed: bool) -> PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git::run(&path, args).unwrap();
+    }
+    let file = format!("{name}.txt");
+    write(&path, &file, "one\n");
+    commit_all(&path, "init");
+    if changed {
+        write(&path, &file, "two\n");
+    }
+    path
+}
+
+fn active_path(ui: &mut Ui) -> Option<PathBuf> {
+    ui.ws(|ws| untracked(|| ws.active()).map(|repo| repo.path))
+}
+
+#[test]
+fn several_repos_list_each_and_show_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", true);
+    let gamma = sub_repo(&root, "gamma", true);
+    let mut ui = open(&root);
+    // Every repository is listed, the clean one too; the first with
+    // changes shows, alone.
+    ui.app.wait_for("text:Repositories").unwrap();
+    for name in ["alpha", "beta", "gamma"] {
+        ui.app.wait_for(&format!("id:repo-{name}")).unwrap();
+    }
+    assert_eq!(active_path(&mut ui), Some(beta.clone()));
+    ui.app.wait_for("id:change-u-beta.txt").unwrap();
+    assert!(!ui.app.shows("id:change-u-gamma.txt"));
+    // Picking another shows its files instead and commits to it.
+    ui.press("id:repo-gamma");
+    ui.app.wait_for("id:change-u-gamma.txt").unwrap();
+    ui.app
+        .wait_for_gone("id:change-u-beta.txt", PATIENCE)
+        .unwrap();
+    assert_eq!(active_path(&mut ui), Some(gamma.clone()));
+    ui.app.wait_for("text:gamma · main").unwrap();
+    // Stepping through files still reaches the others' and follows them.
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("beta.txt"));
+    ui.app.wait_for("id:change-u-beta.txt").unwrap();
+    assert_eq!(active_path(&mut ui), Some(beta));
+    // A clean one says so under the list.
+    ui.press("id:repo-alpha");
+    ui.app.wait_for("text:No changes").unwrap();
+    assert!(!ui.app.shows("id:change-u-beta.txt"));
+    assert!(!ui.app.shows("id:change-u-gamma.txt"));
+    assert!(!ui.app.shows("text:Working tree clean"));
+}
+
+#[test]
+fn one_repo_lists_no_repositories() {
+    let (_dir, root) = project();
+    write(&root, "a.txt", "two\n");
+    let mut ui = open(&root);
+    ui.app.wait_for("id:change-u-a.txt").unwrap();
+    assert!(!ui.app.shows("text:Repositories"));
+}
+
 #[test]
 fn stage_then_commit_from_the_sidebar() {
     let dir = repo();

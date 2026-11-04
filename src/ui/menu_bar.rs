@@ -1,8 +1,8 @@
 //! The macOS menu bar: File, View and Repository menus beside the app,
 //! Edit and Window menus NSH makes, and the window's minimum size.
 //!
-//! NSH 0.3.0 has no Rust API for the application menu, so the menus are
-//! built with AppKit here. A chosen item sends its command over a channel
+//! The menus are built with AppKit here (NSH had no Rust API for the
+//! application menu when they were written). A chosen item sends its command over a channel
 //! to a task on the engine's thread, which runs it as a shortcut would.
 
 use std::sync::OnceLock;

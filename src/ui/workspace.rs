@@ -500,7 +500,7 @@ fn diff_pane(ws: Ws) -> AnyElement {
         let diff = ws.diff.get()?;
         let two_sided = diff.additions > 0 && diff.deletions > 0;
         let split = move || ws.split.get() && two_sided;
-        let hunks = signal(Vec::new());
+        let ruler = diff_ruler::Ruler::new();
         // A selectable view, so the code selects and copies across lines as
         // a page's text does; the gutter and headers stay out of it. The
         // ruler beside it marks the changes.
@@ -531,13 +531,14 @@ fn diff_pane(ws: Ws) -> AnyElement {
                                     ws.edit_at_line(line.line as usize);
                                 }
                             })
-                            .on_stats_change(move |_: &nsh_base::DiffStats| {
-                                diff_ruler::read_hunks(ws, hunks)
+                            .on_scroll(move |e: &nsh_base::DiffViewEvent| ruler.scrolled(e))
+                            .on_hunk_bounds_change(move |bounds: &Vec<nsh_base::DiffHunkBounds>| {
+                                ruler.moved(ws, bounds)
                             })
                             .flex_1(),
                     ),
                 )
-                .child(diff_ruler::ruler(ws, &diff.patch, hunks, split)),
+                .child(diff_ruler::ruler(ws, ruler)),
         )
     })
 }
@@ -557,11 +558,11 @@ fn diff_classes() -> nsh_base::DiffViewClasses {
 /// column to the text's digits exactly, which cuts the widest numbers short
 /// with an ellipsis at the same size.
 fn diff_styles() -> nsh_base::DiffViewStyles {
-    use nsh_core::{PatchValue, StyleKey};
+    use nsh_core::{PropertyValue, StyleKey};
     let mut styles = nsh_base::DiffViewStyles::default();
     // The view reads a part's style declarations only, not typed styles.
-    let number =
-        nsh_core::element::Style::default().with(StyleKey::FontSize, PatchValue::Number(11.5));
+    let number = nsh_core::element::Style::default()
+        .with(StyleKey::FontSize, PropertyValue::Number(11.5.into()));
     styles.line_number = Some(number.into());
     styles
 }

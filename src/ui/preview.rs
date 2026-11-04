@@ -71,7 +71,7 @@ fn side(
                                 shown
                                     .absolute()
                                     .inset(px(16.0))
-                                    .resize_mode(ResizeMode::Contain),
+                                    .object_fit(ResizeMode::Contain),
                             )
                             .into_element(),
                     }

@@ -130,7 +130,7 @@ pub fn pdf(path: PathBuf) -> AnyElement {
                                         image(uri)
                                             .absolute()
                                             .inset_0()
-                                            .resize_mode(ResizeMode::Stretch),
+                                            .object_fit(ResizeMode::Stretch),
                                     )
                                 })),
                         )

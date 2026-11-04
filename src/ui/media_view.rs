@@ -460,7 +460,7 @@ fn player(file: String) -> View {
                 None => video(file.clone())
                     .element_ref(&video_ref)
                     .paused(move || paused.get())
-                    .resize_mode(ResizeMode::Contain)
+                    .object_fit(ResizeMode::Contain)
                     .absolute()
                     .inset(px(8.0))
                     .test_id("video")

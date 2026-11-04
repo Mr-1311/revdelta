@@ -1090,12 +1090,12 @@ fn right_click_menus_act_on_their_row() {
 }
 
 #[test]
-fn the_ruler_marks_each_change_and_goes_to_one() {
+fn the_ruler_marks_each_change_and_scrolls_the_diff() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let text = |first: &str, last: &str| {
         let mut text = format!("{first}\n");
-        text.extend((1..=60).map(|n| format!("line {n}\n")));
+        text.extend((1..=300).map(|n| format!("line {n}\n")));
         text.push_str(last);
         text
     };
@@ -1104,17 +1104,38 @@ fn the_ruler_marks_each_change_and_goes_to_one() {
     write(&root, "a.txt", &text("new", "new\n"));
     let mut ui = open(&root);
     ui.press("id:change-u-a.txt");
+    // The whole file is taller than the pane: the thumb shows its top.
+    ui.press("label:Show Whole File (⌘⇧W)");
     ui.app.wait_for("id:diff-ruler >> id:diff-mark-1").unwrap();
     assert_eq!(ui.app.screen().count("id:diff-mark-2").unwrap(), 0);
-    // Both changes sit near the top of the short diff; the middle of the
-    // strip is nearest the second.
-    ui.press("id:diff-ruler");
+    ui.app.wait_for("id:diff-ruler >> id:diff-thumb").unwrap();
+    // Pressing the last change's mark goes to it.
+    ui.app
+        .press_at("id:diff-mark-1", point(px(2.0), px(1.0)))
+        .unwrap();
     let current = ui.ws(|ws| {
         ws.diff_view
             .api::<nsh_base::DiffViewApi>()
             .and_then(|api| api.current_hunk())
     });
     assert_eq!(current, Some(1));
+    // Dragging the thumb scrolls the rows at once.
+    ui.app
+        .drag("id:diff-thumb", point(px(0.0), px(60.0)))
+        .unwrap();
+    let scrolled: Vec<f32> = ui
+        .app
+        .screen()
+        .commands()
+        .iter()
+        .filter_map(|(_, command)| match command {
+            nsh_core::Command::ScrollTo {
+                y, animated: false, ..
+            } => Some(y.0),
+            _ => None,
+        })
+        .collect();
+    assert!(scrolled.last().is_some_and(|y| *y > 0.0), "{scrolled:?}");
 }
 
 /// A repository with one commit in a folder of its own.

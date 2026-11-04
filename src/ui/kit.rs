@@ -675,13 +675,13 @@ pub async fn confirm(
     let dialog = alert_dialog()
         .title(title)
         .description(detail)
-        .cancel("Cancel");
+        .cancel("cancel", "Cancel");
     let dialog = if destructive {
-        dialog.destructive(confirm)
+        dialog.destructive(confirm, confirm)
     } else {
-        dialog.action(confirm)
+        dialog.action(confirm, confirm)
     };
-    matches!(dialog.show().await, Ok(Some(label)) if label == confirm)
+    matches!(dialog.show().await, Ok(result) if result.action.as_deref() == Some(confirm))
 }
 
 /// Asks `title` with `detail` and answers which of `actions` was chosen
@@ -693,15 +693,15 @@ pub async fn choose(
 ) -> Option<SharedString> {
     let mut dialog = alert_dialog().title(title).description(detail);
     for action in actions {
-        dialog = dialog.action(*action);
+        dialog = dialog.action(*action, *action);
     }
     dialog
-        .cancel("Cancel")
+        .cancel("cancel", "Cancel")
         .show()
         .await
         .ok()
-        .flatten()
-        .filter(|label| label != "Cancel")
+        .and_then(|result| result.action)
+        .filter(|id| id != "cancel")
 }
 
 /// A brief note in the corner that something went through.

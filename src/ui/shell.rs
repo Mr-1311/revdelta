@@ -253,15 +253,17 @@ impl Shell {
     /// Asks for a folder and opens it as a project.
     pub fn add_project(self) {
         self.task(async move {
-            let picked = blocking(|| {
-                rfd::FileDialog::new()
-                    .set_title("Add Project")
-                    .pick_folder()
-            })
-            .await
-            .expect("background work panicked");
-            if let Some(path) = picked {
-                self.open(path);
+            let dialog = nsh_core::file_dialog::OpenDialog::folders()
+                .title("Add Project")
+                .button_label("Add Project");
+            match nsh_core::element::pick_paths(dialog).await {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        self.open(path);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => log::warn!("could not show the folder picker: {err}"),
             }
         });
     }

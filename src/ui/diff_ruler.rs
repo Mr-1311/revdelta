@@ -1,28 +1,80 @@
-//! The strip beside a diff that marks where its changes are, as an editor's
-//! scroll bar does; pressing it goes to the change nearest the press.
+//! The strip beside a diff that marks where its changes are and which part
+//! of it shows, as an editor's overview ruler does. Pressing a mark goes to
+//! that change, pressing elsewhere centers the diff there, and dragging the
+//! thumb scrolls it.
 //!
-//! The diff view does not tell where its rows are, so the marks follow its
-//! layout of a patch: every line the patch shows is a row, each `@@`
-//! header a separator row before its lines, and a change takes its deleted
-//! then added lines stacked, or about its longer side side by side (the
-//! view pairs similar lines, which can take a row or two more). Wrapped
-//! lines move the real rows a little from the marks.
+//! The diff view reports its rows' scroll (`onScroll`) and each change's
+//! box in them (`onHunkBoundsChange`), so the marks follow wrapped lines
+//! and collapsed parts; the strip maps the rows' height onto its own.
 
-use nsh_base::{DiffHunk, DiffViewApi};
+use nsh_base::{DiffHunk, DiffHunkBounds, DiffViewApi, DiffViewEvent};
 use nsh_core::prelude::*;
 
 use super::kit::{Clickable, c, tok};
 use super::state::Ws;
 
-/// The diff's row height (`diff_pane`'s line height).
-const ROW_HEIGHT: f32 = 20.0;
 /// The thinnest a mark gets, so a one-line change still shows.
 const MIN_MARK: f32 = 3.0;
+/// The shortest the thumb gets, so it stays easy to grab.
+const MIN_THUMB: f32 = 24.0;
+/// How far from a mark a press still takes it.
+const MARK_SLOP: f32 = 4.0;
 const WIDTH: f32 = 12.0;
 
-thread_local! {
-    /// The height the strip was last laid out at.
-    static LAST_HEIGHT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+/// Where the diff's rows are scrolled, as its `onScroll` reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Geometry {
+    pub offset: f32,
+    pub content: f32,
+    pub viewport: f32,
+}
+
+impl Geometry {
+    /// Points of the strip (as tall as the viewport) per point of rows.
+    fn scale(self) -> f32 {
+        if self.viewport <= 0.0 {
+            0.0
+        } else {
+            self.viewport / self.content.max(self.viewport)
+        }
+    }
+
+    /// How far the rows scroll.
+    fn range(self) -> f32 {
+        (self.content - self.viewport).max(0.0)
+    }
+
+    /// The thumb's top and height, while the rows are taller than the view.
+    pub fn thumb(self) -> Option<(f32, f32)> {
+        if self.range() <= 0.0 {
+            return None;
+        }
+        let height = (self.viewport * self.scale())
+            .max(MIN_THUMB)
+            .min(self.viewport);
+        let top = self.offset.clamp(0.0, self.range()) / self.range() * (self.viewport - height);
+        Some((top, height))
+    }
+
+    /// The offset that centers the rows at `y` on the strip.
+    pub fn centered_at(self, y: f32) -> f32 {
+        let scale = self.scale();
+        if scale <= 0.0 {
+            return 0.0;
+        }
+        (y / scale - self.viewport / 2.0).clamp(0.0, self.range())
+    }
+
+    /// The offset after the thumb, grabbed at `from`, moved `delta` points.
+    pub fn dragged(self, from: f32, delta: f32) -> f32 {
+        let travel = self
+            .thumb()
+            .map_or(0.0, |(_, height)| self.viewport - height);
+        if travel <= 0.0 {
+            return from;
+        }
+        (from + delta * self.range() / travel).clamp(0.0, self.range())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,122 +84,142 @@ pub enum MarkKind {
     Modified,
 }
 
-/// A change's rows: from `row`, `rows` tall.
+/// A change's place on the strip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mark {
     pub hunk: u32,
-    pub row: usize,
-    pub rows: usize,
-    pub kind: MarkKind,
+    pub top: f32,
+    pub height: f32,
 }
 
-/// What the diff view shows of a one-file patch: its old and new texts'
-/// line counts, and where each `@@` header's lines start in them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PatchShape {
-    pub old_lines: usize,
-    pub new_lines: usize,
-    pub headers: Vec<(usize, usize)>,
+/// The marks of the changes at `bounds` in the rows.
+pub fn marks(bounds: &[DiffHunkBounds], geometry: Geometry) -> Vec<Mark> {
+    let scale = geometry.scale();
+    bounds
+        .iter()
+        .map(|b| Mark {
+            hunk: b.index,
+            top: b.bounds.origin.y.0 * scale,
+            height: (b.bounds.size.height.0 * scale).max(MIN_MARK),
+        })
+        .collect()
 }
 
-impl PatchShape {
-    pub fn of(patch: &str) -> Self {
-        let mut shape = PatchShape::default();
-        let mut in_hunk = false;
-        for line in patch.lines() {
-            if line.starts_with("@@") {
-                in_hunk = true;
-                shape.headers.push((shape.old_lines, shape.new_lines));
-                continue;
-            }
-            if !in_hunk {
-                continue;
-            }
-            match line.as_bytes().first() {
-                Some(b' ') | None => {
-                    shape.old_lines += 1;
-                    shape.new_lines += 1;
-                }
-                Some(b'-') => shape.old_lines += 1,
-                Some(b'+') => shape.new_lines += 1,
-                // "\ No newline at end of file", or the next file.
-                _ => {}
-            }
-        }
-        shape
-    }
-}
-
-/// The marks of the view's `hunks` (lines counted in the patch's texts) and
-/// the diff's row count.
-pub fn marks(hunks: &[DiffHunk], shape: &PatchShape, split: bool) -> (Vec<Mark>, usize) {
-    let rows_of = |hunk: &DiffHunk| {
-        let (old, new) = (hunk.old_lines as usize, hunk.new_lines as usize);
-        if split { old.max(new) } else { old + new }
-    };
-    let mut marks = Vec::with_capacity(hunks.len());
-    // Rows and old lines of the changes so far.
-    let (mut changed_rows, mut changed_old) = (0, 0);
-    for hunk in hunks {
-        let (old_start, new_start) = (hunk.old_start as usize, hunk.new_start as usize);
-        let unchanged = old_start.saturating_sub(changed_old);
-        let headers = shape
-            .headers
-            .iter()
-            .filter(|&&(old, new)| old <= old_start || new <= new_start)
-            .count();
-        let rows = rows_of(hunk);
-        marks.push(Mark {
-            hunk: hunk.index,
-            row: headers + unchanged + changed_rows,
-            rows,
-            kind: match (hunk.old_lines, hunk.new_lines) {
-                (0, _) => MarkKind::Added,
-                (_, 0) => MarkKind::Deleted,
-                _ => MarkKind::Modified,
-            },
-        });
-        changed_rows += rows;
-        changed_old += hunk.old_lines as usize;
-    }
-    let unchanged = shape.old_lines.saturating_sub(changed_old);
-    (marks, shape.headers.len() + unchanged + changed_rows)
-}
-
-/// Reads the shown diff view's changes into `hunks`, once its event has
-/// returned (the view may still be on its way into its ref).
-pub fn read_hunks(ws: Ws, hunks: Signal<Vec<DiffHunk>>) {
-    set_timeout(std::time::Duration::ZERO, move || {
-        if let Some(api) = ws.diff_view.api::<DiffViewApi>() {
-            hunks.set(api.hunks());
-        }
-    });
-}
-
-/// The strip for the shown diff, whose changes `read_hunks` puts in
-/// `hunks`. `split`: the diff lays out side by side.
-pub fn ruler(
-    ws: Ws,
-    patch: &str,
-    hunks: Signal<Vec<DiffHunk>>,
-    split: impl Fn() -> bool + 'static,
-) -> View {
-    let shape = PatchShape::of(patch);
-    // A new strip in the place of the last one reports no layout (its frame
-    // is the same), so it starts from the last one's height.
-    let height = signal(LAST_HEIGHT.get());
-    let layout = computed(move || {
-        let (marks, total) = hunks.with(|hunks| marks(hunks, &shape, split()));
-        // A diff shorter than the pane puts its rows where they are; a
-        // longer one fits them in.
-        let content = total as f32 * ROW_HEIGHT;
-        let scale = if content > height.get() && content > 0.0 {
-            height.get() / content
+/// The mark under `y`, or the nearest within a few points of it.
+pub fn mark_at(marks: &[Mark], y: f32) -> Option<&Mark> {
+    let distance = |mark: &Mark| {
+        if y < mark.top {
+            mark.top - y
         } else {
-            1.0
-        };
-        (marks, scale)
+            (y - mark.top - mark.height).max(0.0)
+        }
+    };
+    marks
+        .iter()
+        .filter(|mark| distance(mark) <= MARK_SLOP)
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+}
+
+fn kind(hunk: &DiffHunk) -> MarkKind {
+    match (hunk.old_lines, hunk.new_lines) {
+        (0, _) => MarkKind::Added,
+        (_, 0) => MarkKind::Deleted,
+        _ => MarkKind::Modified,
+    }
+}
+
+/// What the strip shows: the diff view's reports, which the pane gives it.
+#[derive(Clone, Copy)]
+pub struct Ruler {
+    geometry: Signal<Geometry>,
+    bounds: Signal<Vec<DiffHunkBounds>>,
+    hunks: Signal<Vec<DiffHunk>>,
+}
+
+impl Default for Ruler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ruler {
+    pub fn new() -> Self {
+        Self {
+            geometry: signal(Geometry::default()),
+            bounds: signal(Vec::new()),
+            hunks: signal(Vec::new()),
+        }
+    }
+
+    /// The diff view's `onScroll`.
+    pub fn scrolled(self, event: &DiffViewEvent) {
+        if let DiffViewEvent::Scroll(offset, content, size) = event {
+            self.geometry.set(Geometry {
+                offset: offset.y.0,
+                content: content.height.0,
+                viewport: size.height.0,
+            });
+        }
+    }
+
+    /// The diff view's `onHunkBoundsChange`: reads the changes' kinds too,
+    /// once the event has returned (the view may still be on its way into
+    /// its ref).
+    pub fn moved(self, ws: Ws, bounds: &[DiffHunkBounds]) {
+        self.bounds.set(bounds.to_vec());
+        set_timeout(std::time::Duration::ZERO, move || {
+            if let Some(api) = ws.diff_view.api::<DiffViewApi>() {
+                self.hunks.set(api.hunks());
+            }
+        });
+    }
+}
+
+/// The strip for the shown diff, from what `ruler` holds of it.
+pub fn ruler(ws: Ws, ruler: Ruler) -> View {
+    let marks = computed(move || {
+        ruler
+            .bounds
+            .with(|bounds| marks(bounds, ruler.geometry.get()))
     });
+    let scroll_to = move |offset: f32| {
+        if let Some(api) = ws.diff_view.api::<DiffViewApi>() {
+            api.set_scroll_offset(point(px(0.0), px(offset)));
+        }
+    };
+    // Where the rows were when the thumb was grabbed.
+    let grabbed = signal(None::<f32>);
+    let thumb = move || ruler.geometry.get().thumb();
+    let thumb_view = view()
+        .absolute()
+        .left(px(1.0))
+        .right(px(1.0))
+        .top(move || px(thumb().map_or(0.0, |(top, _)| top)))
+        .h(move || px(thumb().map_or(0.0, |(_, height)| height)))
+        .opacity(move || if thumb().is_some() { 1.0_f32 } else { 0.0 })
+        .rounded(px(2.0))
+        .bg(move || {
+            let alpha = if grabbed.get().is_some() { 0.5 } else { 0.3 };
+            tok("muted-foreground").opacity(alpha)
+        })
+        .test_id("diff-thumb")
+        .claim_touches(TouchClaim::on_start().ask(|request: &ClaimRequest| request.claim()))
+        .keep_touches(true)
+        .on_responder_grant(move |_: &ResponderEvent| {
+            grabbed.set(Some(ruler.geometry.get_untracked().offset));
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            if let Some(from) = grabbed.get_untracked() {
+                scroll_to(
+                    ruler
+                        .geometry
+                        .get_untracked()
+                        .dragged(from, e.gesture.delta.y.0),
+                );
+            }
+        })
+        .on_responder_release(move |_: &ResponderEvent| grabbed.set(None))
+        .on_responder_terminate(move |_: &ResponderEvent| grabbed.set(None));
     view()
         .relative()
         .flex_none()
@@ -158,43 +230,35 @@ pub fn ruler(
         .cursor(Cursor::Pointer)
         .test_id("diff-ruler")
         .label("Changes in this file")
-        .on_layout(move |bounds: &Bounds<Points>| {
-            LAST_HEIGHT.set(bounds.size.height.0);
-            height.set(bounds.size.height.0);
-        })
         .on_click(move |press: &PressEvent| {
-            let (marks, scale) = layout.get_untracked();
             let y = press.position.y.0;
-            let nearest = marks.iter().min_by(|a, b| {
-                let distance = |mark: &Mark| {
-                    let top = mark.row as f32 * ROW_HEIGHT * scale;
-                    let bottom = top + (mark.rows as f32 * ROW_HEIGHT * scale).max(MIN_MARK);
-                    if y < top {
-                        top - y
-                    } else {
-                        (y - bottom).max(0.0)
-                    }
-                };
-                distance(a).total_cmp(&distance(b))
-            });
-            if let (Some(mark), Some(api)) = (nearest, ws.diff_view.api::<DiffViewApi>()) {
-                api.go_to_hunk(mark.hunk);
+            let geometry = ruler.geometry.get_untracked();
+            // A press on the thumb is its drag's.
+            if let Some((top, height)) = geometry.thumb()
+                && (top..=top + height).contains(&y)
+            {
+                return;
+            }
+            let hunk = marks.with_untracked(|marks| mark_at(marks, y).map(|mark| mark.hunk));
+            match (hunk, ws.diff_view.api::<DiffViewApi>()) {
+                (Some(hunk), Some(api)) => api.go_to_hunk(hunk),
+                _ => scroll_to(geometry.centered_at(y)),
             }
         })
         .child(dynamic(move || {
-            let (marks, scale) = layout.get();
-            let views = marks.into_iter().map(move |mark| {
-                let color = match mark.kind {
-                    MarkKind::Added => "green",
-                    MarkKind::Deleted => "red",
-                    MarkKind::Modified => "row-active-border",
+            let hunks = ruler.hunks.get();
+            let views = marks.get().into_iter().map(|mark| {
+                let color = match hunks.iter().find(|h| h.index == mark.hunk).map(kind) {
+                    Some(MarkKind::Added) => "green",
+                    Some(MarkKind::Deleted) => "red",
+                    _ => "row-active-border",
                 };
                 view()
                     .absolute()
                     .left(px(2.0))
                     .right(px(2.0))
-                    .top(px(mark.row as f32 * ROW_HEIGHT * scale))
-                    .h(px((mark.rows as f32 * ROW_HEIGHT * scale).max(MIN_MARK)))
+                    .top(px(mark.top))
+                    .h(px(mark.height))
                     .rounded(px(1.0))
                     .bg(move || tok(color).opacity(0.85))
                     .test_id(&format!("diff-mark-{}", mark.hunk))
@@ -204,69 +268,73 @@ pub fn ruler(
                 .inset_0()
                 .children(views.collect::<Vec<_>>())
         }))
+        .child(thumb_view)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn hunk(
-        index: u32,
-        old_start: u32,
-        old_lines: u32,
-        new_start: u32,
-        new_lines: u32,
-    ) -> DiffHunk {
-        let mut hunk = DiffHunk::default();
-        hunk.index = index;
-        hunk.old_start = old_start;
-        hunk.old_lines = old_lines;
-        hunk.new_start = new_start;
-        hunk.new_lines = new_lines;
-        hunk
+    fn bounds(index: u32, top: f32, height: f32) -> DiffHunkBounds {
+        let mut b = DiffHunkBounds::default();
+        b.index = index;
+        b.bounds = Bounds {
+            origin: point(px(0.0), px(top)),
+            size: size(px(600.0), px(height)),
+        };
+        b
     }
 
-    const PATCH: &str = "\
-diff --git a/a b/a
---- a/a
-+++ b/a
-@@ -1,4 +1,5 @@
- one
--two
-+2
-+3
- three
- four
-@@ -20,3 +21,2 @@ fn main
- x
--y
- z
-\\ No newline at end of file
-";
+    const LONG: Geometry = Geometry {
+        offset: 0.0,
+        content: 4000.0,
+        viewport: 400.0,
+    };
 
     #[test]
-    fn reads_a_patchs_shape() {
-        let shape = PatchShape::of(PATCH);
-        assert_eq!((shape.old_lines, shape.new_lines), (7, 7));
-        assert_eq!(shape.headers, [(0, 0), (4, 5)]);
+    fn a_short_diff_marks_its_changes_where_they_are() {
+        let short = Geometry {
+            offset: 0.0,
+            content: 300.0,
+            viewport: 400.0,
+        };
+        let marks = marks(&[bounds(0, 40.0, 60.0), bounds(1, 200.0, 1.0)], short);
+        assert_eq!((marks[0].top, marks[0].height), (40.0, 60.0));
+        // A one-line change still shows.
+        assert_eq!((marks[1].top, marks[1].height), (200.0, MIN_MARK));
+        assert_eq!(short.thumb(), None);
     }
 
     #[test]
-    fn places_each_change_after_its_header_and_the_lines_above() {
-        let shape = PatchShape::of(PATCH);
-        // In the texts: `two` became `2`, `3`; then `y` went.
-        let hunks = [hunk(0, 1, 1, 1, 2), hunk(1, 5, 1, 6, 0)];
-        let (marks, total) = marks(&hunks, &shape, false);
-        // Header, `one`, then the change's 3 rows.
-        assert_eq!((marks[0].row, marks[0].rows), (2, 3));
-        assert_eq!(marks[0].kind, MarkKind::Modified);
-        // ... `three`, `four`, the second header, `x`.
-        assert_eq!((marks[1].row, marks[1].rows), (9, 1));
-        assert_eq!(marks[1].kind, MarkKind::Deleted);
-        assert_eq!(total, 11);
-        // Side by side, a change takes its longer side.
-        let (marks, total) = super::marks(&hunks, &shape, true);
-        assert_eq!((marks[0].rows, marks[1].row), (2, 8));
-        assert_eq!(total, 10);
+    fn a_long_diff_fits_its_marks_and_shows_its_viewport() {
+        let marks = marks(&[bounds(0, 2000.0, 400.0)], LONG);
+        assert_eq!((marks[0].top, marks[0].height), (200.0, 40.0));
+        assert_eq!(LONG.thumb(), Some((0.0, 40.0)));
+        let end = Geometry {
+            offset: 3600.0,
+            ..LONG
+        };
+        assert_eq!(end.thumb(), Some((360.0, 40.0)));
+    }
+
+    #[test]
+    fn presses_take_the_mark_under_them_or_center_there() {
+        let marks = marks(&[bounds(0, 400.0, 100.0), bounds(1, 3000.0, 20.0)], LONG);
+        assert_eq!(mark_at(&marks, 45.0).map(|m| m.hunk), Some(0));
+        // A few points off the thin second mark still takes it.
+        assert_eq!(mark_at(&marks, 297.0).map(|m| m.hunk), Some(1));
+        assert_eq!(mark_at(&marks, 150.0), None);
+        // The middle of the strip centers the middle of the rows.
+        assert_eq!(LONG.centered_at(200.0), 1800.0);
+        assert_eq!(LONG.centered_at(0.0), 0.0);
+        assert_eq!(LONG.centered_at(400.0), 3600.0);
+    }
+
+    #[test]
+    fn a_drag_moves_the_rows_as_far_as_the_thumb() {
+        // The thumb travels 360 points over 3600 points of rows.
+        assert_eq!(LONG.dragged(0.0, 36.0), 360.0);
+        assert_eq!(LONG.dragged(3000.0, 360.0), 3600.0);
+        assert_eq!(LONG.dragged(100.0, -50.0), 0.0);
     }
 }

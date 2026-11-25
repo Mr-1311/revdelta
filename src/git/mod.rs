@@ -6,6 +6,7 @@ pub mod commit;
 pub mod diff;
 pub mod log;
 pub mod remote;
+pub mod stats;
 pub mod status;
 pub mod sync;
 pub mod tag;
@@ -81,6 +82,57 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
 pub fn run_allowing(repo: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String> {
     let out = command(repo, args).output().map_err(spawn_error)?;
     finish(out, ok_codes)
+}
+
+/// Runs git in `repo` and hands each line of stdout (without its newline)
+/// to `line` as it comes, for output too long to hold whole (the history
+/// of a big repository). `line` returning false stops git there.
+pub fn run_lines(repo: &Path, args: &[&str], mut line: impl FnMut(&str) -> bool) -> Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut child = command(repo, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    // Read apart, so a chatty stderr cannot stall stdout.
+    let stderr = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    });
+    let mut reader = BufReader::with_capacity(1 << 16, child.stdout.take().expect("piped"));
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                if !line(&String::from_utf8_lossy(&buf)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(());
+                }
+            }
+            Err(err) => return Err(spawn_error(err)),
+        }
+    }
+    let status = child.wait().map_err(spawn_error)?;
+    let stderr = stderr
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(GitError {
+            message: stderr.trim().to_string(),
+        })
+    }
 }
 
 /// Runs git with `input` on stdin.

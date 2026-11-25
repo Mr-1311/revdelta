@@ -23,6 +23,7 @@ pub mod search_panel;
 pub mod shell;
 pub mod shortcuts;
 pub mod state;
+pub mod stats_charts;
 pub mod stats_panel;
 pub mod tab_strip;
 pub mod terminal_view;

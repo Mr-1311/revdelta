@@ -1137,6 +1137,79 @@ fn the_stats_tab_shows_its_page_in_place_of_the_diff() {
 }
 
 #[test]
+fn the_stats_tab_sums_up_the_history() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\ntwo\nthree\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "one\n2\nthree\n");
+    write(
+        &root,
+        "src/b.rs",
+        "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n",
+    );
+    git::run(&root, &["add", "-A"]).unwrap();
+    git::run(
+        &root,
+        &[
+            "-c",
+            "user.name=Ada",
+            "-c",
+            "user.email=ada@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "second",
+        ],
+    )
+    .unwrap();
+    let mut ui = open(&root);
+    ui.key("mod+5");
+    ui.app.wait_for("id:stats-page").unwrap();
+    ui.until("the numbers are summed up", |ws| {
+        ws.stats
+            .summary
+            .with(|s| s.as_ref().is_some_and(|s| s.commits == 2))
+    });
+    // The tiles: two commits by two authors, +8 −1 over two files.
+    ui.app.wait_for("id:stats-commits").unwrap();
+    ui.app.wait_for("text:+8").unwrap();
+    ui.app.wait_for("text:−1").unwrap();
+    ui.app.wait_for("id:stats-calendar").unwrap();
+    ui.app.wait_for("id:stats-hotspots").unwrap();
+    assert!(ui.app.screen().shows("Ada"));
+    let (authors, files) = ui.ws(|ws| {
+        ws.stats.summary.with_untracked(|s| {
+            let s = s.as_ref().unwrap();
+            (s.authors, s.files)
+        })
+    });
+    assert_eq!((authors, files), (2, 2));
+
+    // One author's: Ada's commit alone.
+    ui.ws(|ws| ws.stats.author.set(Some("Ada".into())));
+    ui.until("Ada's numbers show", |ws| {
+        ws.stats
+            .summary
+            .with(|s| s.as_ref().is_some_and(|s| s.commits == 1 && s.added == 5))
+    });
+    ui.app.wait_for("text:+5").unwrap();
+
+    // Another span, from its button; today's commits are in it.
+    ui.press("id:stats-span-30d");
+    assert_eq!(
+        ui.ws(|ws| ws.stats.span.get_untracked()),
+        git::stats::Span::Month
+    );
+    ui.until("the month is summed up", |ws| {
+        ws.stats.summary.with(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.commits == 1 && s.calendar.weeks <= 6)
+        })
+    });
+}
+
+#[test]
 fn shortcuts_switch_tabs_and_step_through_files() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

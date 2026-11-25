@@ -355,6 +355,8 @@ pub struct Ws {
     /// The folder the terminal's shell runs in; a new project starts a new one.
     pub terminal_cwd: Signal<Option<PathBuf>>,
     pub search: SearchState,
+    /// The Stats tab's filters, history and numbers.
+    pub stats: super::stats_panel::StatsState,
     reveal: Stored<Option<Reveal>>,
     pub dialog: Signal<Option<Dialog>>,
     pub toasts: Toasts,
@@ -427,6 +429,7 @@ impl Ws {
                 cancel: stored(Arc::new(AtomicBool::new(false))),
                 generation: stored(0),
             },
+            stats: super::stats_panel::StatsState::new(),
             reveal: stored(None),
             dialog: signal(None),
             toasts: Toasts::new(),

@@ -12,7 +12,7 @@ use super::changes_panel::file_menu_items;
 use super::icons::Icon;
 use super::kit::{
     Clickable as _, Clip, ROW, Size, Toggled as _, Tone, btn, c, count_pill, empty_state, icon,
-    icon_button, line, list_row, mono, row_icon, tip, tok, with_menu,
+    icon_button, line, list_row, mono, row_icon, tip, tip_live, tok, with_menu,
 };
 use super::state::{Hit, Tab, Ws};
 use crate::app::Shown;
@@ -93,6 +93,7 @@ pub fn panel(ws: Ws) -> AnyElement {
     });
     let search = ws.search;
     let focused = signal(false);
+    let several = computed(move || ws.repos.with(|repos| repos.len() > 1));
     let toggle =
         |which: Icon, hint: &'static str, on: fn(&Options) -> bool, flip: fn(&mut Options)| {
             tip(
@@ -182,6 +183,7 @@ pub fn panel(ws: Ws) -> AnyElement {
                 .pb_2()
                 .gap_1p5()
                 .child(field)
+                .child(dynamic(move || several.get().then(|| scope_toggle(ws))))
                 .child(dynamic(move || {
                     search.error.get().map(|error| {
                         view()
@@ -196,6 +198,70 @@ pub fn panel(ws: Ws) -> AnyElement {
         )
         .child(dynamic(move || results(ws)))
         .into_element()
+}
+
+/// In a project of several repositories: whether the search looks
+/// through the selected one's files or the whole project's.
+fn scope_toggle(ws: Ws) -> View {
+    let this_repo = ws.search.this_repo;
+    let name = computed(move || ws.active().map(|repo| repo.name).unwrap_or_default());
+    let segment = move |label: &'static str, this: bool, id: &'static str| {
+        let on = move || this_repo.get() == this;
+        let hint = move || -> SharedString {
+            if this {
+                format!("Search only {}'s files", name.get()).into()
+            } else {
+                "Search every repository of the project".into()
+            }
+        };
+        tip_live(
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .h(px(22.0))
+                .px_2()
+                .rounded(px(4.0))
+                .cursor(Cursor::Pointer)
+                .role(AccessibilityRole::Button)
+                .label(label)
+                .test_id(id)
+                .toggled(on)
+                .hover(|s| s.bg(c("hover")))
+                .style_when(on, |s| {
+                    s.bg(c("background")).border_1().border_color(c("border"))
+                })
+                .on_press(move || {
+                    if this_repo.get_untracked() != this {
+                        this_repo.set(this);
+                        ws.schedule_search(false);
+                    }
+                })
+                .child(
+                    text(label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if on() {
+                                tok("foreground")
+                            } else {
+                                tok("muted-foreground")
+                            }
+                        }),
+                ),
+            hint,
+            Placement::Bottom,
+        )
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .p(px(2.0))
+        .gap_0p5()
+        .rounded(px(6.0))
+        .bg(c("muted"))
+        .child(segment("This repository", true, "scope-this"))
+        .child(segment("All", false, "scope-all"))
 }
 
 fn results(ws: Ws) -> AnyElement {

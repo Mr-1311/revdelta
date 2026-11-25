@@ -566,17 +566,17 @@ fn several_repos_list_each_and_show_one_at_a_time() {
     let gamma = sub_repo(&root, "gamma", true);
     write(&gamma, "gamma2.txt", "new\n");
     let mut ui = open(&root);
-    // Every repository is listed, the clean one too; the first with
-    // changes shows, alone.
-    ui.app.wait_for("text:Repositories").unwrap();
-    for name in ["alpha", "beta", "gamma"] {
-        ui.app.wait_for(&format!("id:repo-{name}")).unwrap();
-    }
+    // The first with changes shows, alone.
     assert_eq!(active_path(&mut ui), Some(beta.clone()));
     ui.app.wait_for("id:change-u-beta.txt").unwrap();
     assert!(!ui.app.shows("id:change-u-gamma.txt"));
+    // The bar's menu lists every repository, the clean one too.
+    ui.press("id:repo-button");
+    for name in ["alpha", "beta", "gamma"] {
+        ui.app.wait_for(&format!("id:repo-item-{name}")).unwrap();
+    }
     // Picking another shows its files instead and commits to it.
-    ui.press("id:repo-gamma");
+    ui.press("id:repo-item-gamma");
     ui.app.wait_for("id:change-u-gamma.txt").unwrap();
     ui.app
         .wait_for_gone("id:change-u-beta.txt", PATIENCE)
@@ -593,12 +593,24 @@ fn several_repos_list_each_and_show_one_at_a_time() {
     assert_eq!(ui.shown_path().as_deref(), Some("gamma.txt"));
     assert_eq!(active_path(&mut ui), Some(gamma));
     assert!(!ui.app.shows("id:change-u-beta.txt"));
-    // A clean one says so under the list.
-    ui.press("id:repo-alpha");
-    ui.app.wait_for("text:No changes").unwrap();
+    // A clean one says so, and the others' changes stay a press away.
+    pick_repo(&mut ui, "alpha");
+    ui.app.wait_for("text:No changes in alpha").unwrap();
     assert!(!ui.app.shows("id:change-u-beta.txt"));
     assert!(!ui.app.shows("id:change-u-gamma.txt"));
     assert!(!ui.app.shows("text:Working tree clean"));
+    ui.app.wait_for("id:also-beta").unwrap();
+    ui.app.wait_for("id:also-gamma").unwrap();
+}
+
+/// Picks the repository `name` from the bar's menu.
+fn pick_repo(ui: &mut Ui, name: &str) {
+    ui.press("id:repo-button");
+    ui.press(&format!("id:repo-item-{name}"));
+    let name = name.to_string();
+    ui.until("the repository is selected", move |ws| {
+        ws.active().is_some_and(|repo| repo.name == name)
+    });
 }
 
 #[test]
@@ -607,7 +619,11 @@ fn one_repo_lists_no_repositories() {
     write(&root, "a.txt", "two\n");
     let mut ui = open(&root);
     ui.app.wait_for("id:change-u-a.txt").unwrap();
-    assert!(!ui.app.shows("text:Repositories"));
+    // The bar shows the branch alone, as it names no repository.
+    ui.app.wait_for("id:branch-button").unwrap();
+    assert!(!ui.app.shows("id:repo-button"));
+    assert!(!ui.app.shows("id:also-changed"));
+    assert!(!ui.app.shows("id:scope-this"));
 }
 
 #[test]
@@ -2419,7 +2435,7 @@ fn next_file_stays_in_the_selected_repository() {
     let mut ui = open(&root);
     ui.key("mod+alt+down");
     assert_eq!(ui.shown_path().as_deref(), Some("alpha.txt"));
-    ui.press("id:repo-beta");
+    pick_repo(&mut ui, "beta");
     assert_eq!(active_path(&mut ui), Some(beta.clone()));
     // alpha's change no longer shows; the next file is beta's.
     assert_eq!(ui.shown(), None);
@@ -2515,7 +2531,7 @@ fn the_selected_repository_is_remembered_per_project() {
     let gamma = sub_repo(&root, "gamma", false);
     let mut ui = open(&root);
     assert_eq!(active_path(&mut ui), Some(beta));
-    ui.press("id:repo-gamma");
+    pick_repo(&mut ui, "gamma");
     assert_eq!(active_path(&mut ui), Some(gamma.clone()));
     let store = Store::load(&ui.store);
     assert_eq!(store.selected_repo.get(&root), Some(&gamma));
@@ -2673,4 +2689,243 @@ fn a_branch_without_upstream_offers_to_publish() {
     ui.ws(|ws| ws.error.set(None));
     ui.ws(|ws| ws.sync(super::state::SyncKind::Push));
     assert!(ui.error().unwrap_or_default().contains("detached"));
+}
+
+// --- The bar's repository and branch menus ----------------------------------
+
+fn history_subjects(ui: &mut Ui) -> Vec<String> {
+    ui.ws(|ws| {
+        ws.history
+            .with_untracked(|h| h.iter().map(|c| c.subject.clone()).collect())
+    })
+}
+
+#[test]
+fn picking_a_repository_in_the_bar_reloads_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", false);
+    commit_message_to(&alpha, "alpha message");
+    commit_message_to(&beta, "beta message");
+    let mut ui = open(&root);
+    // Picked from the bar, wherever the sidebar is: here on History.
+    ui.key("mod+3");
+    ui.until("alpha's history loads", |ws| {
+        ws.history
+            .with(|h| h.first().is_some_and(|c| c.subject == "alpha message"))
+    });
+    ui.app.wait_for("text:alpha message").unwrap();
+    // The History tab has no picker of its own any more.
+    assert!(!ui.app.shows("text:Repositories"));
+    pick_repo(&mut ui, "beta");
+    ui.until("beta's history loads", |ws| {
+        ws.history
+            .with(|h| h.first().is_some_and(|c| c.subject == "beta message"))
+    });
+    ui.app.wait_for("text:beta message").unwrap();
+    assert!(!history_subjects(&mut ui).contains(&"alpha message".to_string()));
+    // The branch button names the branch alone.
+    ui.app.wait_for("label:main").unwrap();
+    assert!(!ui.app.shows("text:beta · main"));
+}
+
+#[test]
+fn the_repository_menu_filters_past_a_few() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let names = [
+        "app-one",
+        "app-two",
+        "app-three",
+        "app-four",
+        "app-five",
+        "app-six",
+        "app-seven",
+        "lib",
+    ];
+    for name in names {
+        sub_repo(&root, name, false);
+    }
+    let mut ui = open(&root);
+    // ⇧⌘R opens it; typing filters the list.
+    ui.key("shift+mod+r");
+    ui.app.wait_for("id:repo-filter").unwrap();
+    ui.app.wait_for("id:repo-item-lib").unwrap();
+    ui.type_into("id:repo-filter", "lib");
+    ui.app
+        .wait_for_gone("id:repo-item-app-one", PATIENCE)
+        .unwrap();
+    ui.app.wait_for("id:repo-item-lib").unwrap();
+    ui.key("enter");
+    ui.until("lib is selected", |ws| {
+        ws.active().is_some_and(|repo| repo.name == "lib")
+    });
+    ui.app.wait_for_gone("id:repo-filter", PATIENCE).unwrap();
+    // ↓ moves past the first left; ↩ picks it.
+    ui.press("id:repo-button");
+    ui.type_into("id:repo-filter", "app-t");
+    ui.app.wait_for_gone("id:repo-item-lib", PATIENCE).unwrap();
+    ui.key("down");
+    ui.key("enter");
+    ui.until("the second app-t is selected", |ws| {
+        ws.active().is_some_and(|repo| repo.name == "app-two")
+    });
+    // Nothing found says so.
+    ui.press("id:repo-button");
+    ui.type_into("id:repo-filter", "zzz");
+    ui.app.wait_for("text:No matches").unwrap();
+    ui.key("escape");
+    ui.app.wait_for_gone("id:repo-filter", PATIENCE).unwrap();
+}
+
+#[test]
+fn the_branch_menu_filters_too() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    for n in 1..=8 {
+        git::run(&root, &["branch", &format!("feature-{n}")]).unwrap();
+    }
+    let mut ui = open(&root);
+    ui.key("shift+mod+b");
+    ui.app.wait_for("id:branch-filter").unwrap();
+    ui.app.wait_for("id:branch-item-feature-1").unwrap();
+    ui.type_into("id:branch-filter", "feature-7");
+    ui.app
+        .wait_for_gone("id:branch-item-feature-1", PATIENCE)
+        .unwrap();
+    ui.app.wait_for("id:branch-item-feature-7").unwrap();
+    // The actions stay under the filtered branches.
+    ui.app.wait_for("text:New Branch…").unwrap();
+    ui.key("enter");
+    ui.until("feature-7 is checked out", |ws| {
+        ws.repos
+            .with(|r| r[0].status.branch.as_deref() == Some("feature-7"))
+    });
+}
+
+#[test]
+fn keys_step_through_the_repositories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", false);
+    let gamma = sub_repo(&root, "gamma", false);
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(alpha.clone()));
+    let next = super::shortcuts::Command::NextRepository
+        .keystroke()
+        .unwrap();
+    let previous = super::shortcuts::Command::PreviousRepository
+        .keystroke()
+        .unwrap();
+    for expected in [&beta, &gamma, &alpha] {
+        ui.key(next);
+        assert_eq!(active_path(&mut ui).as_ref(), Some(expected));
+    }
+    ui.key(previous);
+    assert_eq!(active_path(&mut ui), Some(gamma));
+}
+
+#[test]
+fn the_overview_lists_every_repository_and_selects_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let remotes = tempfile::tempdir().unwrap();
+    sub_repo_with_remote(&root, remotes.path(), "alpha");
+    let beta = sub_repo(&root, "beta", true);
+    let gamma = sub_repo_with_remote(&root, remotes.path(), "gamma");
+    commit_message_to(&gamma, "ahead");
+    let mut ui = open(&root);
+    ui.press("id:repo-button");
+    ui.press("id:all-repositories");
+    ui.app.wait_for("id:repos-overview").unwrap();
+    for name in ["alpha", "beta", "gamma"] {
+        ui.app.wait_for(&format!("id:overview-{name}")).unwrap();
+    }
+    ui.app.wait_for("text:↑1").unwrap();
+    ui.app.wait_for("text:no remote").unwrap();
+    // Esc closes it.
+    ui.key("escape");
+    ui.app.wait_for_gone("id:repos-overview", PATIENCE).unwrap();
+    // A press on a row selects its repository and closes it.
+    ui.ws(|ws| ws.show_overview(true));
+    ui.press("id:overview-gamma");
+    assert_eq!(active_path(&mut ui), Some(gamma));
+    ui.app.wait_for_gone("id:repos-overview", PATIENCE).unwrap();
+    // So does opening a change.
+    ui.ws(|ws| ws.show_overview(true));
+    ui.app.wait_for("id:repos-overview").unwrap();
+    ui.press("id:also-beta");
+    assert_eq!(active_path(&mut ui), Some(beta));
+    ui.app.wait_for_gone("id:repos-overview", PATIENCE).unwrap();
+    ui.ws(|ws| ws.show_overview(true));
+    ui.press("id:change-u-beta.txt");
+    ui.app.wait_for_gone("id:repos-overview", PATIENCE).unwrap();
+}
+
+#[test]
+fn other_repositories_changes_are_a_press_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", true);
+    let gamma = sub_repo(&root, "gamma", true);
+    write(&gamma, "gamma2.txt", "new\n");
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(beta.clone()));
+    // Only beta's files, and a line naming the others with changes.
+    ui.app.wait_for("id:change-u-beta.txt").unwrap();
+    ui.app.wait_for("id:also-gamma").unwrap();
+    assert!(!ui.app.shows("id:also-beta"));
+    assert!(!ui.app.shows("id:also-alpha"));
+    ui.app.wait_for("text:Also changed:").unwrap();
+    // The rail counts beta's changes, with a dot for the others.
+    ui.app.wait_for("id:changes-elsewhere").unwrap();
+    ui.press("id:also-gamma");
+    assert_eq!(active_path(&mut ui), Some(gamma));
+    ui.app.wait_for("id:change-u-gamma2.txt").unwrap();
+    ui.app.wait_for("id:also-beta").unwrap();
+    // The terminal starts in the selected repository.
+    ui.ws(|ws| ws.toggle_terminal());
+    assert_eq!(
+        ui.ws(|ws| ws.terminal_cwd.get_untracked()),
+        Some(root.join("gamma"))
+    );
+    ui.ws(|ws| ws.toggle_terminal());
+}
+
+#[test]
+fn search_looks_through_this_repository_or_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", false);
+    write(&alpha, "notes.txt", "a needle here\n");
+    write(&beta, "notes.txt", "another needle\n");
+    let mut ui = open(&root);
+    ui.key("mod+4");
+    ui.type_into("id:search-field", "needle");
+    ui.until("both repositories' lines come", |ws| {
+        ws.search.results.with(|r| r.files.len() == 2)
+    });
+    ui.press("id:scope-this");
+    ui.until("only alpha's come", |ws| {
+        ws.search
+            .results
+            .with(|r| r.files.len() == 1 && r.files[0].rel == "alpha/notes.txt")
+    });
+    // The scope follows the selection.
+    pick_repo(&mut ui, "beta");
+    ui.until("only beta's come", |ws| {
+        ws.search
+            .results
+            .with(|r| r.files.len() == 1 && r.files[0].rel == "beta/notes.txt")
+    });
+    ui.press("id:scope-all");
+    ui.until("both come again", |ws| {
+        ws.search.results.with(|r| r.files.len() == 2)
+    });
 }

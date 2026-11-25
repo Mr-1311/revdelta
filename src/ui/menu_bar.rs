@@ -106,6 +106,11 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
                 item(FetchAll),
                 item(Pull),
                 item(Push),
+                sep(),
+                item(SwitchRepository),
+                item(PreviousRepository),
+                item(NextRepository),
+                item(SwitchBranch),
             ],
         ),
         MenuItem::submenu(
@@ -205,6 +210,11 @@ mod tests {
             "Fetch from the remote (⇧⌘T)"
         );
         assert_eq!(Command::FetchAll.key_label().as_deref(), Some("⌥⇧⌘T"));
+        assert_eq!(Command::NextRepository.key_label().as_deref(), Some("⌃⌘↓"));
+        assert_eq!(
+            Command::SwitchRepository.key_label().as_deref(),
+            Some("⇧⌘R")
+        );
         assert_eq!(Command::NewTag.hint("New Tag"), "New Tag");
     }
 

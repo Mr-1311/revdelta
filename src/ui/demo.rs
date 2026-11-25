@@ -127,6 +127,15 @@ fn step_once(shell: Shell, step: &str) {
         "tag" => ws.begin_branch_prompt(BranchPromptKind::Tag { start: None }),
         "message" => ws.commit_message.set(argument.replace("\\n", "\n")),
         "fetch-all" => ws.fetch_all(),
+        // The bar's menus, the overview of repositories, stepping them.
+        "repo-menu" => ws.open_repo_menu(),
+        "branch-menu" => ws.open_branch_menu(),
+        "overview" => ws.show_overview(true),
+        "next-repo" => ws.step_repo(true),
+        "search-scope" => {
+            ws.search.this_repo.set(argument == "this");
+            ws.schedule_search(false);
+        }
         // Selects the repository of that name.
         "select" => {
             let repo = ws.repos.with_untracked(|repos| {

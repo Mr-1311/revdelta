@@ -8,6 +8,7 @@ use nsh_base::{
     DiffLayout, diff_view, editor, h_resizable, resizable_panel, tab, tabs, v_resizable,
 };
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::Reactive;
 use nsh_core::element::desktop::{self, set_quit_mode};
 use nsh_core::geometry::{Axis, size};
 use nsh_core::prelude::*;
@@ -15,8 +16,8 @@ use nsh_core::prelude::*;
 use super::icons::Icon;
 use super::kit::{
     Clip, Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block,
-    empty_state, icon, icon_button, mono, row_icon, spacer, tip, tip_toward, tok, toolbar,
-    toolbar_end, toolbar_start,
+    empty_state, filter_dropdown, icon, icon_button, mono, row_icon, spacer, tip, tip_live, tok,
+    toolbar, toolbar_end, toolbar_start,
 };
 use super::shell::Shell;
 use super::state::{Look, Tab, Ws};
@@ -206,9 +207,12 @@ fn project_page(ws: Ws) -> View {
 
 // --- Bar ----------------------------------------------------------------------
 
-/// What acts on the active repository, under the tabs: its branch on the
-/// left, its remote and the terminal on the right.
+/// What acts on the selected repository, under the tabs: on the left the
+/// repository (in a project of several) and its branch, as a breadcrumb;
+/// its remote and the terminal on the right.
 fn bar(ws: Ws) -> View {
+    let several = computed(move || ws.repos.with(|repos| repos.len() > 1));
+    let any = computed(move || ws.repos.with(|repos| !repos.is_empty()));
     view()
         .flex_row()
         .flex_none()
@@ -219,7 +223,23 @@ fn bar(ws: Ws) -> View {
         .bg(c("background"))
         .border_b_1()
         .border_color(c("border"))
-        .child(dynamic(move || history_panel::branch_menu(ws)))
+        .child(when(
+            move || several.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap_0p5()
+                    .child(super::repos::repo_button(ws))
+                    .child(icon(Icon::ChevronRight, 12.0, c("muted-foreground")).opacity(0.7))
+            },
+        ))
+        .child(when(
+            move || any.get(),
+            move || history_panel::branch_menu(ws),
+        ))
         .child(spacer())
         .child(dynamic(move || dialogs::remote_menu(ws)))
         .child(dynamic(move || history_panel::sync_buttons(ws)))
@@ -238,6 +258,31 @@ fn bar(ws: Ws) -> View {
         ))
 }
 
+/// The look of a button that opens a menu: an icon, a label and a caret.
+/// The clip watches the label.
+fn menu_trigger(which: Icon, label: Reactive<SharedString>, clip: Clip, max_w: f32) -> View {
+    view()
+        .flex_row()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .items_center()
+        .gap_1p5()
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(5.0))
+        .hover(|s| s.bg(c("hover")))
+        .cursor(Cursor::Pointer)
+        .child(row_icon(which, c("muted-foreground")))
+        .child(
+            clip.line(label)
+                .max_w(px(max_w))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c("foreground")),
+        )
+        .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")))
+}
+
 /// A ghost button with a label and a caret, opening a menu.
 pub fn menu_button(
     which: Icon,
@@ -248,26 +293,50 @@ pub fn menu_button(
     let label = label.into_reactive();
     // A label cut short shows whole above the hint.
     let clip = Clip::new();
-    let trigger = view()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .h(px(26.0))
-        .px_2()
-        .rounded(px(5.0))
-        .hover(|s| s.bg(c("hover")))
-        .cursor(Cursor::Pointer)
-        .child(row_icon(which, c("muted-foreground")))
-        .child(
-            clip.line(label.clone())
-                .max_w(px(240.0))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c("foreground")),
-        )
-        .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")));
+    let trigger = menu_trigger(which, label.clone(), clip, 240.0);
     clip.tip(view().child(dropdown(trigger, entries)), label, Some(hint))
         .into_element()
+}
+
+/// [`menu_button`] for a [`filter_dropdown`]: `open` opens it from
+/// elsewhere too (a shortcut); `id` is the button's test id.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_menu_button(
+    which: Icon,
+    label: impl IntoReactive<SharedString>,
+    hint: String,
+    id: &'static str,
+    open: Signal<bool>,
+    placeholder: &'static str,
+    items: impl Fn() -> Vec<Entry> + 'static,
+    footer: impl Fn() -> Vec<Entry> + 'static,
+) -> AnyElement {
+    let label = label.into_reactive();
+    let clip = Clip::new();
+    let trigger = menu_trigger(which, label.clone(), clip, 220.0)
+        .test_id(id)
+        .label(label.clone());
+    let field_id = match id {
+        "repo-button" => "repo-filter",
+        "branch-button" => "branch-filter",
+        _ => "menu-filter",
+    };
+    clip.tip_with(
+        view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .child(filter_dropdown(
+                trigger,
+                open,
+                placeholder,
+                field_id,
+                items,
+                footer,
+            )),
+        label,
+        Some(hint.into()),
+    )
+    .into_element()
 }
 
 /// "Reveal in Finder", or what the system's file manager is called.
@@ -341,12 +410,15 @@ const TABS: [(Tab, &str, &str, Icon); 5] = [
 /// the sidebar has, and stays put as the sidebar is resized. Each icon
 /// names itself on hover; the accent bar springs to the open one.
 fn rail(ws: Ws) -> View {
-    let changes = computed(move || {
+    // The selected repository's changes, as the Changes tab lists them;
+    // a dot says the others have some too.
+    let changes = computed(move || ws.active().map_or(0, |repo| repo.status.entries.len()));
+    let elsewhere = computed(move || {
+        let chosen = ws.active().map(|repo| repo.path);
         ws.repos.with(|repos| {
             repos
                 .iter()
-                .map(|repo| repo.status.entries.len())
-                .sum::<usize>()
+                .any(|repo| Some(&repo.path) != chosen.as_ref() && !repo.status.entries.is_empty())
         })
     });
     let item = move |(which_tab, label, keys, which): (Tab, &'static str, &'static str, Icon)| {
@@ -373,11 +445,22 @@ fn rail(ws: Ws) -> View {
             .child(when(
                 move || which_tab == Tab::Changes && changes.get() > 0,
                 move || count_badge(changes),
+            ))
+            .child(when(
+                move || which_tab == Tab::Changes && elsewhere.get(),
+                elsewhere_dot,
             ));
         // The tab takes no tooltip of its own: a view around it does.
-        tip_toward(
+        let hint = format!("{label}  {keys}");
+        tip_live(
             view().child(button),
-            format!("{label}  {keys}"),
+            move || {
+                if which_tab == Tab::Changes && elsewhere.get() {
+                    format!("{hint}\nOther repositories have changes").into()
+                } else {
+                    hint.clone().into()
+                }
+            },
             Placement::Right,
         )
     };
@@ -433,6 +516,22 @@ fn count_badge(changes: Memo<usize>) -> View {
         )
 }
 
+/// The dot on the Changes icon's lower corner while other repositories
+/// than the selected one have changes.
+fn elsewhere_dot() -> View {
+    view()
+        .absolute()
+        .bottom(px(3.0))
+        .right(px(2.0))
+        .size(px(8.0))
+        .rounded_full()
+        .bg(c("muted-foreground"))
+        .border(px(1.5))
+        .border_color(c("rail"))
+        .test_id("changes-elsewhere")
+        .pointer_events(PointerEvents::None)
+}
+
 fn sidebar(ws: Ws) -> View {
     view()
         .flex_1()
@@ -483,8 +582,11 @@ fn right_pane(ws: Ws) -> AnyElement {
 }
 
 fn main_pane(ws: Ws) -> View {
-    // Only a change to or from Stats, not between the other tabs.
-    let stats = computed(move || ws.tab.get() == Tab::Stats);
+    // Only a change to or from Stats, not between the other tabs. The
+    // overview of repositories goes over either.
+    let overview = computed(move || ws.overview.get());
+    let stats = computed(move || ws.tab.get() == Tab::Stats && !overview.get());
+    let covered = computed(move || stats.get() || overview.get());
     view()
         .flex_1()
         .bg(c("background"))
@@ -498,13 +600,17 @@ fn main_pane(ws: Ws) -> View {
             view()
                 .flex_1()
                 .min_h(px(0.0))
-                .style_when(move || stats.get(), |s| s.hidden())
+                .style_when(move || covered.get(), |s| s.hidden())
                 .child(dynamic(move || history_panel::commit_bar(ws)))
                 .child(dynamic(move || file_bar(ws)))
                 .child(find_bar::bar(ws))
                 .child(dynamic(move || content(ws))),
         )
         .child(when(move || stats.get(), move || stats_panel::page(ws)))
+        .child(when(
+            move || overview.get(),
+            move || super::repos::overview(ws),
+        ))
 }
 
 /// What the main pane shows under its bars.

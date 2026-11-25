@@ -14,7 +14,7 @@ use super::kit::{
 use super::short;
 use super::shortcuts::Command;
 use super::state::{BranchPromptKind, SyncKind, Ws};
-use super::workspace::menu_button;
+use super::workspace::filter_menu_button;
 use crate::app::{Shown, full_date, relative_time};
 use crate::git;
 use crate::git::branch::ResetMode;
@@ -67,7 +67,16 @@ fn author_age(author: String, timestamp: i64, now: i64) -> View {
         .child(age(timestamp, now))
 }
 
-fn now() -> i64 {
+/// "5m ago" for a time of the system's clock.
+pub fn ago(at: SystemTime) -> String {
+    let at = at
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    relative_time(at, now())
+}
+
+pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
@@ -102,34 +111,10 @@ pub fn panel(ws: Ws) -> AnyElement {
             )
             .into_element();
         };
-        let several = ws.repos.with(|repos| repos.len() > 1);
         let repo_path = repo.path.clone();
         view()
             .flex_1()
             .min_h(px(0.0))
-            // With several repositories, say whose history this is and let
-            // the user pick another.
-            .child(several.then(|| {
-                let active = repo_path.clone();
-                view().flex_row().px_2().pb_1().child(menu_button(
-                    Icon::FolderGit2,
-                    repo.name.clone(),
-                    "Repository",
-                    move || {
-                        let mut entries = vec![Entry::Label("Repositories".into())];
-                        for repo in ws.repos.get_untracked() {
-                            let target = repo.path.clone();
-                            entries.push(
-                                item(repo.name.clone(), move || {
-                                    ws.set_active_repo(target.clone())
-                                })
-                                .checked(repo.path == active),
-                            );
-                        }
-                        entries
-                    },
-                ))
-            }))
             .child(dynamic(move || {
                 if ws.history.with(Vec::is_empty) {
                     return empty_state(
@@ -810,77 +795,93 @@ pub fn branch_prompt_bar(ws: Ws) -> Option<View> {
     )
 }
 
-/// The active repository's branch, opening the list of branches.
-pub fn branch_menu(ws: Ws) -> Option<AnyElement> {
-    let repo = ws.active()?;
-    let status = &repo.status;
-    let label = match (&status.branch, &status.head) {
+/// What the branch button says for `repo`.
+fn branch_label(repo: &crate::app::Repo) -> String {
+    match (&repo.status.branch, &repo.status.head) {
         (Some(branch), _) => branch.clone(),
         (None, Some(head)) => format!("detached {}", short(head)),
         (None, None) => "no commits".to_string(),
-    };
-    let label = if ws.repos.with(|repos| repos.len() > 1) {
-        format!("{} · {label}", repo.name)
-    } else {
-        label
-    };
-    let branches = repo.branches.clone();
-    let path = repo.path.clone();
-    Some(menu_button(
-        Icon::GitBranch,
-        label,
-        "Switch Branch",
-        move || {
-            let mut entries = Vec::new();
-            if !branches.is_empty() {
-                entries.push(Entry::Label("Branches".into()));
-            }
-            for branch in &branches {
-                let (repo, name) = (path.clone(), branch.name.clone());
-                entries.push(
-                    item(branch.name.clone(), move || {
-                        let (repo, name) = (repo.clone(), name.clone());
-                        ws.run_git(move || git::branch::switch(&repo, &name))
-                    })
-                    .checked(branch.current),
-                );
-            }
-            if !branches.is_empty() {
-                entries.push(Entry::Separator);
-            }
+    }
+}
+
+/// The selected repository's branch, opening the list of its branches
+/// (with a filter once there are many). Made once: it follows the
+/// selection and the repository's branches as they change.
+pub fn branch_menu(ws: Ws) -> AnyElement {
+    let label = computed(move || {
+        ws.active()
+            .map(|repo| branch_label(&repo))
+            .unwrap_or_default()
+    });
+    let items = move || {
+        let Some(repo) = ws.active() else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        if !repo.branches.is_empty() {
+            entries.push(Entry::Label("Branches".into()));
+        }
+        for branch in &repo.branches {
+            let (path, name) = (repo.path.clone(), branch.name.clone());
             entries.push(
-                item("New Branch…", move || {
-                    ws.begin_branch_prompt(BranchPromptKind::Create { start: None })
+                item(branch.name.clone(), move || {
+                    let (repo, name) = (path.clone(), name.clone());
+                    ws.run_git(move || git::branch::switch(&repo, &name))
                 })
-                .icon(Icon::GitBranchPlus),
+                .checked(branch.current)
+                .id(format!("branch-item-{}", branch.name)),
             );
-            if let Some(current) = branches.iter().find(|branch| branch.current) {
-                let old = current.name.clone();
-                entries.push(
-                    item("Rename Current Branch…", move || {
-                        ws.begin_branch_prompt(BranchPromptKind::Rename { old: old.clone() })
-                    })
-                    .icon(Icon::Pencil),
-                );
-            }
-            // The checked-out branch cannot be deleted, so it is not offered.
-            let others: Vec<Entry> = branches
-                .iter()
-                .filter(|branch| !branch.current)
-                .map(|branch| {
-                    let (repo, name) = (path.clone(), branch.name.clone());
-                    item(branch.name.clone(), move || {
-                        let (repo, name) = (repo.clone(), name.clone());
-                        ws.run_git(move || git::branch::delete(&repo, &name))
-                    })
+        }
+        entries
+    };
+    let footer = move || {
+        let Some(repo) = ws.active() else {
+            return Vec::new();
+        };
+        let branches = repo.branches.clone();
+        let mut entries = vec![
+            item("New Branch…", move || {
+                ws.begin_branch_prompt(BranchPromptKind::Create { start: None })
+            })
+            .icon(Icon::GitBranchPlus)
+            .keys(Command::NewBranch.key_label()),
+        ];
+        if let Some(current) = branches.iter().find(|branch| branch.current) {
+            let old = current.name.clone();
+            entries.push(
+                item("Rename Current Branch…", move || {
+                    ws.begin_branch_prompt(BranchPromptKind::Rename { old: old.clone() })
                 })
-                .collect();
-            if !others.is_empty() {
-                entries.push(sub("Delete Branch", others).icon(Icon::Trash));
-            }
-            entries
-        },
-    ))
+                .icon(Icon::Pencil),
+            );
+        }
+        // The checked-out branch cannot be deleted, so it is not offered.
+        let others: Vec<Entry> = branches
+            .iter()
+            .filter(|branch| !branch.current)
+            .map(|branch| {
+                let (repo, name) = (repo.path.clone(), branch.name.clone());
+                item(branch.name.clone(), move || {
+                    let (repo, name) = (repo.clone(), name.clone());
+                    ws.run_git(move || git::branch::delete(&repo, &name))
+                })
+            })
+            .collect();
+        if !others.is_empty() {
+            entries.push(sub("Delete Branch", others).icon(Icon::Trash));
+        }
+        entries
+    };
+    filter_menu_button(
+        Icon::GitBranch,
+        move || SharedString::from(label.get()),
+        Command::SwitchBranch.hint("Switch Branch"),
+        "branch-button",
+        ws.branch_menu,
+        "Filter branches",
+        items,
+        footer,
+    )
 }
 
 /// Fetch, Pull and Push for the selected repository; none without a
@@ -969,9 +970,16 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
             status.ahead > 0,
         )
     };
+    let fetched = match ws.last_fetched(&repo.path) {
+        Some(at) => format!("Fetched {}", ago(at)),
+        None => "Never fetched".to_string(),
+    };
     let fetch = (
         None,
-        Command::Fetch.hint("Fetch from the remote"),
+        format!(
+            "{}\n{fetched}",
+            Command::Fetch.hint("Fetch from the remote")
+        ),
         true,
         false,
     );

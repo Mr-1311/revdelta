@@ -79,12 +79,25 @@ pub fn search(
     options: Options,
     cancelled: &AtomicBool,
 ) -> Result<Results, String> {
+    search_under(root, root, query, options, cancelled)
+}
+
+/// [`search`] through the files under `under` alone (a folder inside
+/// `root`), their paths still relative to `root`.
+pub fn search_under(
+    root: &Path,
+    under: &Path,
+    query: &str,
+    options: Options,
+    cancelled: &AtomicBool,
+) -> Result<Results, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Results::default());
     }
     let pattern = text_pattern(query, options)?;
-    let files = list_files(root, cancelled);
+    let under = if under.starts_with(root) { under } else { root };
+    let files = list_files(under, root, cancelled);
 
     let mut names = Vec::new();
     for (path, rel) in &files {
@@ -146,10 +159,10 @@ pub fn text_pattern(query: &str, options: Options) -> Result<Regex, String> {
         })
 }
 
-/// Every file under `root` that is not ignored, sorted by path, with its
-/// project-relative path.
-fn list_files(root: &Path, cancelled: &AtomicBool) -> Vec<(PathBuf, String)> {
-    let walk = ignore::WalkBuilder::new(root)
+/// Every file under `under` that is not ignored, sorted by path, with its
+/// path relative to the project's `root`.
+fn list_files(under: &Path, root: &Path, cancelled: &AtomicBool) -> Vec<(PathBuf, String)> {
+    let walk = ignore::WalkBuilder::new(under)
         .hidden(false)
         .require_git(false)
         .filter_entry(|entry| entry.file_name() != ".git")

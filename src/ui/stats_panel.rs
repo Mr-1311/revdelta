@@ -24,7 +24,6 @@ use super::state::Ws;
 use super::stats_charts::{
     authors_card, calendar_card, half, hotspots_card, kinds_card, lines_card, punch_card, two_up,
 };
-use super::workspace::menu_button;
 use crate::git;
 use crate::git::stats::{Filter, History, Progress, Span, Summary};
 
@@ -354,8 +353,6 @@ pub fn panel(ws: Ws) -> AnyElement {
             )
             .into_element();
         };
-        let several = ws.repos.with(|repos| repos.len() > 1);
-        let active = repo.path.clone();
         scroll()
             .flex_1()
             .min_h(px(0.0))
@@ -365,26 +362,6 @@ pub fn panel(ws: Ws) -> AnyElement {
                     .pt_1()
                     .pb_4()
                     .gap_4()
-                    .child(several.then(|| {
-                        view().flex_row().mx(px(-8.0)).child(menu_button(
-                            Icon::FolderGit2,
-                            repo.name.clone(),
-                            "Repository",
-                            move || {
-                                let mut entries = vec![Entry::Label("Repositories".into())];
-                                for repo in ws.repos.get_untracked() {
-                                    let target = repo.path.clone();
-                                    entries.push(
-                                        item(repo.name.clone(), move || {
-                                            ws.set_active_repo(target.clone())
-                                        })
-                                        .checked(repo.path == active),
-                                    );
-                                }
-                                entries
-                            },
-                        ))
-                    }))
                     .child(section("Time range", span_picker(ws)))
                     .child(section("Author", author_picker(ws)))
                     .child(section("Summary", tiles(ws)))

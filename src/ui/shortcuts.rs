@@ -43,6 +43,12 @@ pub enum Command {
     FetchAll,
     Pull,
     Push,
+    /// Opens the bar's list of repositories.
+    SwitchRepository,
+    PreviousRepository,
+    NextRepository,
+    /// Opens the bar's list of branches.
+    SwitchBranch,
     SaveFile,
     EditFile,
     ToggleSoftWrap,
@@ -56,7 +62,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 47] = [
+    pub const ALL: [Command; 51] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -94,6 +100,10 @@ impl Command {
         Command::FetchAll,
         Command::Pull,
         Command::Push,
+        Command::SwitchRepository,
+        Command::PreviousRepository,
+        Command::NextRepository,
+        Command::SwitchBranch,
         Command::SaveFile,
         Command::EditFile,
         Command::ToggleSoftWrap,
@@ -147,6 +157,15 @@ impl Command {
             Command::FetchAll => "alt+shift+mod+t",
             Command::Pull => "shift+mod+l",
             Command::Push => "shift+mod+p",
+            Command::SwitchRepository => "shift+mod+r",
+            Command::SwitchBranch => "shift+mod+b",
+            // ⌃⌘ and the arrows on a Mac. Elsewhere `mod` is Control
+            // already: Alt and Shift, which the editor keeps for itself
+            // (duplicating lines) while it has the keyboard.
+            Command::PreviousRepository if cfg!(target_os = "macos") => "ctrl+cmd+up",
+            Command::NextRepository if cfg!(target_os = "macos") => "ctrl+cmd+down",
+            Command::PreviousRepository => "alt+shift+up",
+            Command::NextRepository => "alt+shift+down",
             Command::SaveFile => "mod+s",
             Command::EditFile => "mod+e",
             Command::ToggleSoftWrap => "alt+z",
@@ -231,6 +250,10 @@ impl Command {
             Command::FetchAll => "Fetch All",
             Command::Pull => "Pull",
             Command::Push => "Push",
+            Command::SwitchRepository => "Switch Repository…",
+            Command::PreviousRepository => "Previous Repository",
+            Command::NextRepository => "Next Repository",
+            Command::SwitchBranch => "Switch Branch…",
             Command::SaveFile => "Save",
             Command::EditFile => "Edit File / Show Diff",
             Command::ToggleSoftWrap => "Toggle Line Wrap",
@@ -294,9 +317,15 @@ impl Command {
             Command::FetchAll => ws.fetch_all(),
             Command::Pull => ws.sync(SyncKind::Pull),
             Command::Push => ws.sync(SyncKind::Push),
+            Command::SwitchRepository => ws.open_repo_menu(),
+            Command::PreviousRepository => ws.step_repo(false),
+            Command::NextRepository => ws.step_repo(true),
+            Command::SwitchBranch => ws.open_branch_menu(),
             Command::SaveFile => ws.save(),
             Command::EditFile => ws.edit_shown(),
             Command::ToggleWholeFile => ws.toggle_whole_file(),
+            // Esc closes the overview of repositories before anything else.
+            Command::ClearSelection if ws.overview.get_untracked() => ws.show_overview(false),
             Command::ClearSelection => ws.clear_picks(),
             Command::PickAll => {
                 // In the editor ⌘A selects its text.
@@ -334,6 +363,8 @@ pub fn bind(shell: Shell) {
                 | Command::FindPrevious
                 | Command::NextFile
                 | Command::PreviousFile
+                | Command::NextRepository
+                | Command::PreviousRepository
         );
         on_key_with(
             keystroke,

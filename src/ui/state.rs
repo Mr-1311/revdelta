@@ -322,6 +322,9 @@ pub struct SearchState {
     pub collapsed: Signal<HashSet<PathBuf>>,
     /// Every kept file name is listed, not only the first few.
     pub all_names: Signal<bool>,
+    /// In a project of several repositories: only the selected one's files
+    /// are searched, not the whole project's.
+    pub this_repo: Signal<bool>,
     /// Bumped to scroll the results back to the top.
     pub scroll_top: Signal<u64>,
     /// The field, for ⇧⌘F.
@@ -464,6 +467,13 @@ pub struct Ws {
     reveal: Stored<Option<Reveal>>,
     pub dialog: Signal<Option<Dialog>>,
     pub toasts: Toasts,
+    /// The main pane shows every repository of the project, in place of
+    /// what it shows otherwise.
+    pub overview: Signal<bool>,
+    /// The bar's repository and branch menus are open (a shortcut opens
+    /// them too).
+    pub repo_menu: Signal<bool>,
+    pub branch_menu: Signal<bool>,
 }
 
 impl Ws {
@@ -534,6 +544,7 @@ impl Ws {
                 active: signal(None),
                 collapsed: signal(HashSet::new()),
                 all_names: signal(false),
+                this_repo: signal(false),
                 scroll_top: signal(0),
                 field: element_ref(),
                 cancel: stored(Arc::new(AtomicBool::new(false))),
@@ -544,6 +555,9 @@ impl Ws {
             reveal: stored(None),
             dialog: signal(None),
             toasts: Toasts::new(),
+            overview: signal(false),
+            repo_menu: signal(false),
+            branch_menu: signal(false),
         };
         ws.open_project(project);
         ws
@@ -567,9 +581,6 @@ impl Ws {
     fn open_project(self, project: PathBuf) {
         self.tree.update(|tree| tree.reset(&project));
         self.watch_project(&project);
-        if self.terminal_open.get_untracked() {
-            self.terminal_cwd.set(Some(project.clone()));
-        }
         self.project.set(Some(project));
         self.loading.set(true);
         self.refresh();
@@ -769,6 +780,13 @@ impl Ws {
             self.reconcile_active();
             self.reconcile_shown();
             self.reconcile_picks();
+            // A terminal open since launch starts once the repository it
+            // starts in is known.
+            if self.terminal_open.get_untracked()
+                && self.terminal_cwd.with_untracked(Option::is_none)
+            {
+                self.terminal_cwd.set(self.terminal_start());
+            }
         });
         if discovered {
             let paths: Vec<PathBuf> = self
@@ -1192,18 +1210,27 @@ impl Ws {
         self.open(Shown::File(path));
     }
 
-    /// Shows the terminal (starting a shell in the project folder), or
-    /// hides it.
+    /// Where a new terminal's shell starts: the selected repository's
+    /// folder, else the project's.
+    fn terminal_start(self) -> Option<PathBuf> {
+        self.active_untracked()
+            .map(|repo| repo.path)
+            .or_else(|| self.project.get_untracked())
+    }
+
+    /// Shows the terminal (starting a shell in the selected repository's
+    /// folder the first time), or hides it. A running shell stays where it
+    /// is when another repository is selected.
     pub fn toggle_terminal(self) {
-        let Some(project) = self.project.get_untracked() else {
+        if self.project.with_untracked(Option::is_none) {
             self.error.set(Some(
                 "Add a project first: the terminal opens in its folder.".into(),
             ));
             return;
-        };
+        }
         let open = !self.terminal_open.get_untracked();
         if open && self.terminal_cwd.get_untracked().is_none() {
-            self.terminal_cwd.set(Some(project));
+            self.terminal_cwd.set(self.terminal_start());
         }
         self.terminal_open.set(open);
         self.shell.update_store(|store| store.terminal_open = open);
@@ -1228,6 +1255,7 @@ impl Ws {
             self.set_active_repo(selection.repo.clone());
         }
         batch(|| {
+            self.overview.set(false);
             self.whole_file.set(false);
             // The old picture would linger until the new one is read.
             self.preview.set(None);
@@ -1929,6 +1957,7 @@ impl Ws {
         let several = self.repos.with_untracked(|repos| repos.len() > 1);
         let cleared = batch(|| {
             self.active_repo.set(Some(repo.clone()));
+            self.overview.set(false);
             previous.is_some_and(|previous| self.switched_repo(previous, &repo))
         });
         if several && let Some(project) = self.project.get_untracked() {
@@ -1947,6 +1976,46 @@ impl Ws {
         if self.tab.get_untracked() == Tab::History {
             self.load_history(false);
         }
+        if self.search.this_repo.get_untracked()
+            && self.search.searched.with_untracked(Option::is_some)
+        {
+            self.schedule_search(false);
+        }
+    }
+
+    /// Selects the repository before (or after) the selected one in the
+    /// list, wrapping.
+    pub fn step_repo(self, forward: bool) {
+        let chosen = self.active_repo.get_untracked();
+        let next = self.repos.with_untracked(|repos| {
+            let current = active_index(repos, chosen.as_deref());
+            let next = step(current, repos.len(), forward)?;
+            Some(repos[next].path.clone())
+        });
+        if let Some(next) = next {
+            self.set_active_repo(next);
+        }
+    }
+
+    /// Opens the bar's list of repositories, for a project of several.
+    pub fn open_repo_menu(self) {
+        if self.repos.with_untracked(|repos| repos.len() > 1) {
+            self.branch_menu.set(false);
+            self.repo_menu.set(true);
+        }
+    }
+
+    /// Opens the bar's list of branches of the selected repository.
+    pub fn open_branch_menu(self) {
+        if self.active_untracked().is_some() {
+            self.repo_menu.set(false);
+            self.branch_menu.set(true);
+        }
+    }
+
+    /// Shows every repository of the project in the main pane, or stops.
+    pub fn show_overview(self, on: bool) {
+        self.overview.set(on);
     }
 
     /// Resets what belonged to the repository `previous` once `repo` is
@@ -2055,6 +2124,9 @@ impl Ws {
 
     pub fn set_tab(self, tab: Tab) {
         let switched = self.tab.get_untracked() != tab;
+        if switched {
+            self.overview.set(false);
+        }
         self.tab.set(tab);
         if tab == Tab::History {
             self.load_history(false);
@@ -2427,7 +2499,17 @@ impl Ws {
     /// Fetches, pulls or pushes the selected repository, unless it is busy
     /// with one already (another repository's sync does not hold it up).
     pub fn sync(self, kind: SyncKind) {
-        let Some(repo) = self.active_untracked() else {
+        if let Some(repo) = self.active_untracked() {
+            self.sync_repo(&repo.path, kind);
+        }
+    }
+
+    /// Fetches, pulls or pushes `repo`, unless it is busy with one already.
+    pub fn sync_repo(self, repo: &Path, kind: SyncKind) {
+        let Some(repo) = self
+            .repos
+            .with_untracked(|repos| repos.iter().find(|r| r.path == repo).cloned())
+        else {
             return;
         };
         if self
@@ -2703,6 +2785,14 @@ impl Ws {
         search.cancel.with(|slot| *slot = cancel.clone());
         search.running.set(true);
         let options = search.options.get_untracked();
+        // Only the selected repository's files, when asked to.
+        let under = search
+            .this_repo
+            .get_untracked()
+            .then(|| self.active_untracked().map(|repo| repo.path))
+            .flatten()
+            .filter(|_| self.repos.with_untracked(|repos| repos.len() > 1))
+            .unwrap_or_else(|| project.clone());
         self.task(async move {
             if debounce {
                 timer(SEARCH_DEBOUNCE).await;
@@ -2712,7 +2802,8 @@ impl Ws {
             }
             let asked = query.clone();
             let result =
-                Self::off(move || search::search(&project, &asked, options, &cancel)).await;
+                Self::off(move || search::search_under(&project, &under, &asked, options, &cancel))
+                    .await;
             if search.generation.with(|g| *g) != generation {
                 return;
             }

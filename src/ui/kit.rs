@@ -9,6 +9,7 @@ use nsh_base::{
     alert_dialog, context_menu, input, menu, menu_item, menu_separator, submenu, theme, tooltip,
 };
 use nsh_core::element::{Image, Reactive, StyleRefinement};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_core::{Affinity, TextGeometry, TextPosition};
 
@@ -76,6 +77,18 @@ pub fn tip_toward<E: Interactive>(
 ) -> E {
     let text_: SharedString = text_.into();
     element.tooltip(bubble(Reactive::Static(text_), placement, || false))
+}
+
+/// A hint whose text `content` makes as it shows (a "5m ago" that stays
+/// true).
+pub fn tip_live<E: Interactive>(
+    element: E,
+    content: impl Fn() -> SharedString + 'static,
+    placement: Placement,
+) -> E {
+    element.tooltip(bubble(Reactive::Bound(Rc::new(content)), placement, || {
+        false
+    }))
 }
 
 /// The hint's bubble, saying `content`; none while `disabled`. Long
@@ -496,18 +509,28 @@ impl Clip {
         full: impl IntoReactive<SharedString>,
         hint: Option<&'static str>,
     ) -> E {
+        self.tip_with(element, full, hint.map(SharedString::from))
+    }
+
+    /// [`Clip::tip`] with a hint made at run time (one naming a key).
+    pub fn tip_with<E: Interactive>(
+        self,
+        element: E,
+        full: impl IntoReactive<SharedString>,
+        hint: Option<SharedString>,
+    ) -> E {
         let full = full.into_reactive();
+        let always = hint.is_some();
         let content = match hint {
             None => full,
             Some(hint) => Reactive::Bound(Rc::new(move || {
                 if self.is_cut() {
                     SharedString::from(format!("{}\n{hint}", full.get()))
                 } else {
-                    SharedString::from(hint)
+                    hint.clone()
                 }
             })),
         };
-        let always = hint.is_some();
         element.tooltip(bubble(content, Placement::Bottom, move || {
             !always && !self.is_cut()
         }))
@@ -628,6 +651,10 @@ pub fn checkbox_row(
 
 // --- Menus -------------------------------------------------------------------
 
+/// What a menu item shows at its end: a shortcut, counts. Made each time
+/// the item is.
+pub type Detail = Rc<dyn Fn() -> AnyElement>;
+
 /// What a menu shows.
 #[derive(Clone)]
 pub enum Entry {
@@ -638,6 +665,12 @@ pub enum Entry {
         checked: bool,
         disabled: bool,
         run: Rc<dyn Fn()>,
+        /// At the row's end, after the label.
+        detail: Option<Detail>,
+        /// More text a filter finds the item by, beside its label.
+        keywords: SharedString,
+        /// The row's test id.
+        id: Option<SharedString>,
     },
     /// A line between groups.
     Separator,
@@ -659,6 +692,9 @@ pub fn item(label: impl Into<SharedString>, run: impl Fn() + 'static) -> Entry {
         checked: false,
         disabled: false,
         run: Rc::new(run),
+        detail: None,
+        keywords: SharedString::default(),
+        id: None,
     }
 }
 
@@ -687,6 +723,59 @@ impl Entry {
         }
         self
     }
+
+    /// With what `make` makes at the row's end.
+    pub fn detail(mut self, make: impl Fn() -> AnyElement + 'static) -> Self {
+        if let Entry::Item { detail, .. } = &mut self {
+            *detail = Some(Rc::new(make));
+        }
+        self
+    }
+
+    /// With a keystroke's label at the row's end, when it has one.
+    pub fn keys(self, keys: Option<String>) -> Self {
+        match keys {
+            Some(keys) => self.detail(move || {
+                text(keys.clone())
+                    .flex_none()
+                    .pl_3()
+                    .text_size(px(12.0))
+                    .text_color(c("muted-foreground"))
+                    .into_element()
+            }),
+            None => self,
+        }
+    }
+
+    /// Found by a filter by `words` too.
+    pub fn keywords(mut self, words: impl Into<SharedString>) -> Self {
+        if let Entry::Item { keywords, .. } = &mut self {
+            *keywords = words.into();
+        }
+        self
+    }
+
+    /// With a test id on its row.
+    pub fn id(mut self, test_id: impl Into<SharedString>) -> Self {
+        if let Entry::Item { id, .. } = &mut self {
+            *id = Some(test_id.into());
+        }
+        self
+    }
+
+    /// Whether a filter of `query` (words, any case) keeps it.
+    fn matches(&self, query: &str) -> bool {
+        let Entry::Item {
+            label, keywords, ..
+        } = self
+        else {
+            return false;
+        };
+        let hay = format!("{label} {keywords}").to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| hay.contains(&word.to_lowercase()))
+    }
 }
 
 /// A submenu.
@@ -712,39 +801,56 @@ fn popup(s: StyleRefinement) -> StyleRefinement {
 
 /// The rows of a menu.
 pub fn menu_rows(entries: Vec<Entry>) -> Vec<AnyElement> {
-    let checks = entries
-        .iter()
-        .any(|entry| matches!(entry, Entry::Item { checked: true, .. }));
+    let checks = has_checks(&entries);
     entries
         .into_iter()
-        .map(|entry| menu_row(entry, checks))
+        .map(|entry| menu_row(entry, checks, None))
         .collect()
 }
 
-fn menu_row(entry: Entry, checks: bool) -> AnyElement {
-    let row = |which: Option<Icon>, label: SharedString, checked: bool, disabled: bool| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .h(px(26.0))
-            .px_2()
-            .rounded(px(5.0))
-            .opacity(if disabled { 0.45 } else { 1.0 })
-            .hover(|s| s.bg(c("accent")))
-            .child(checks.then(|| {
-                view()
-                    .w(px(14.0))
-                    .child(checked.then(|| icon(Icon::Check, 13.0, c("foreground"))))
-            }))
-            .child(which.map(|which| icon(which, 14.0, c("muted-foreground"))))
-            .child(
-                line(label)
-                    .flex_1()
-                    .text_size(px(13.0))
-                    .text_color(c("popover-foreground")),
-            )
-    };
+/// Whether any item has a check mark: then every row keeps room for one.
+fn has_checks(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Item { checked: true, .. }))
+}
+
+/// An item's row: its check mark's room when `checks`, its icon, label
+/// and detail.
+fn item_row(
+    which: Option<Icon>,
+    label: SharedString,
+    checked: bool,
+    checks: bool,
+    disabled: bool,
+    detail: Option<Detail>,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(5.0))
+        .opacity(if disabled { 0.45 } else { 1.0 })
+        .hover(|s| s.bg(c("accent")))
+        .child(checks.then(|| {
+            view()
+                .w(px(14.0))
+                .child(checked.then(|| icon(Icon::Check, 13.0, c("foreground"))))
+        }))
+        .child(which.map(|which| icon(which, 14.0, c("muted-foreground"))))
+        .child(
+            line(label)
+                .flex_1()
+                .text_size(px(13.0))
+                .text_color(c("popover-foreground")),
+        )
+        .child(detail.map(|make| make()))
+}
+
+/// The row of `entry`; with `lit`, tinted while the keyboard is on it.
+fn menu_row(entry: Entry, checks: bool, lit: Option<Rc<dyn Fn() -> bool>>) -> AnyElement {
     match entry {
         Entry::Item {
             label,
@@ -752,11 +858,23 @@ fn menu_row(entry: Entry, checks: bool) -> AnyElement {
             checked,
             disabled,
             run,
-        } => menu_item()
-            .disabled(disabled)
-            .on_select(move || run())
-            .child(row(icon, label, checked, disabled))
-            .into_element(),
+            detail,
+            id,
+            ..
+        } => {
+            let mut row = item_row(icon, label, checked, checks, disabled, detail);
+            if let Some(id) = id {
+                row = row.test_id(&id);
+            }
+            if let Some(lit) = lit {
+                row = row.style_when(move || lit(), |s| s.bg(c("accent")));
+            }
+            menu_item()
+                .disabled(disabled)
+                .on_select(move || run())
+                .child(row)
+                .into_element()
+        }
         Entry::Separator => menu_separator()
             .h(px(1.0))
             .my_1()
@@ -776,12 +894,21 @@ fn menu_row(entry: Entry, checks: bool) -> AnyElement {
             icon: which,
             entries,
         } => submenu()
-            .trigger(row(which, label, false, false).child(icon(
-                Icon::ChevronRight,
-                12.0,
-                c("muted-foreground"),
-            )))
-            .back(row(Some(Icon::ChevronRight), "Back".into(), false, false))
+            .trigger(
+                item_row(which, label, false, checks, false, None).child(icon(
+                    Icon::ChevronRight,
+                    12.0,
+                    c("muted-foreground"),
+                )),
+            )
+            .back(item_row(
+                Some(Icon::ChevronRight),
+                "Back".into(),
+                false,
+                false,
+                false,
+                None,
+            ))
             .child(menu_rows(entries))
             .into_element(),
     }
@@ -804,6 +931,240 @@ pub fn dropdown(
                 .max_h(px(420.0))
                 .child(view().children(menu_rows(entries())))
         }))
+}
+
+/// Past this many items, a [`filter_dropdown`] has a field that filters
+/// them.
+pub const FILTER_AT: usize = 6;
+
+/// A menu opened by pressing `trigger` or setting `open`: the `items`
+/// (made as it opens, and again as what they read changes), then the
+/// `footer`'s. Past [`FILTER_AT`] items a field over them filters them
+/// by their labels and keywords as the user types: ↑ and ↓ move between
+/// the items left, ↩ picks one, Esc closes the menu. The footer stays.
+pub fn filter_dropdown(
+    trigger: impl IntoElement,
+    open: Signal<bool>,
+    placeholder: &'static str,
+    field_id: &'static str,
+    items: impl Fn() -> Vec<Entry> + 'static,
+    footer: impl Fn() -> Vec<Entry> + 'static,
+) -> nsh_base::MenuElement {
+    let items: Rc<dyn Fn() -> Vec<Entry>> = Rc::new(items);
+    let footer: Rc<dyn Fn() -> Vec<Entry>> = Rc::new(footer);
+    menu()
+        .open(move || Some(open.get()))
+        .on_open_change(move |event: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(next, _) = event {
+                open.set(*next);
+            }
+        })
+        .offset(px(4.0))
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .popup_style(popup)
+        .trigger(trigger)
+        .child(dynamic(move || {
+            let (items, footer) = (items.clone(), footer.clone());
+            // Made once per opening: typing must not make the field again.
+            untracked(move || filter_body(open, placeholder, field_id, items, footer))
+        }))
+}
+
+/// What a [`filter_dropdown`] shows while open.
+fn filter_body(
+    open: Signal<bool>,
+    placeholder: &'static str,
+    field_id: &'static str,
+    items: Rc<dyn Fn() -> Vec<Entry>>,
+    footer: Rc<dyn Fn() -> Vec<Entry>>,
+) -> AnyElement {
+    let joined = move |items: Vec<Entry>, footer: Vec<Entry>| {
+        let mut all = items;
+        if !footer.is_empty() {
+            if !all.is_empty() {
+                all.push(Entry::Separator);
+            }
+            all.extend(footer);
+        }
+        all
+    };
+    let first = items();
+    let count = first
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Item { .. }))
+        .count();
+    if count <= FILTER_AT {
+        return dynamic(move || {
+            scroll()
+                .max_h(px(420.0))
+                .child(view().children(menu_rows(joined(items(), footer()))))
+        })
+        .into_element();
+    }
+    let query = signal(String::new());
+    // The keyboard starts on the checked item.
+    let start = first
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Item { .. }))
+        .position(|entry| matches!(entry, Entry::Item { checked: true, .. }))
+        .unwrap_or(0);
+    let lit = signal(start);
+    let matching = {
+        let items = items.clone();
+        move || -> Vec<Entry> {
+            let query = query.get();
+            let entries = items();
+            if query.trim().is_empty() {
+                return entries;
+            }
+            entries
+                .into_iter()
+                .filter(|entry| entry.matches(&query))
+                .collect()
+        }
+    };
+    let pickable = Rc::new(matching.clone());
+    let picked = move |ix: usize| -> Option<Rc<dyn Fn()>> {
+        untracked(|| pickable())
+            .into_iter()
+            .filter_map(|entry| match entry {
+                Entry::Item {
+                    run,
+                    disabled: false,
+                    ..
+                } => Some(run),
+                _ => None,
+            })
+            .nth(ix)
+    };
+    let picked = Rc::new(picked);
+    let count_left = {
+        let picked = picked.clone();
+        move || (0..).take_while(|ix| picked(*ix).is_some()).count()
+    };
+    let field_ref = element_ref();
+    let focused = signal(false);
+    set_timeout(Duration::from_millis(50), move || field_ref.focus());
+    let field = input()
+        .element_ref(&field_ref)
+        .value(move || query.get())
+        .on_change(move |text_: &str| {
+            query.set(text_.to_owned());
+            lit.set(0);
+        })
+        .on_focus(move |_: &()| focused.set(true))
+        .on_blur(move |_: &()| focused.set(false))
+        .placeholder(placeholder)
+        .label(placeholder)
+        .test_id(field_id)
+        .text_size(px(13.0))
+        .text_color(c("foreground"))
+        .placeholder_color(move || color(tok("muted-foreground")))
+        .h(px(28.0))
+        .px_2()
+        .mb_1()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(c("input"))
+        .bg(c("background"))
+        .focus(|s| s.border_color(c("ring")));
+    let keys = dynamic(move || {
+        let count_left = count_left.clone();
+        let picked = picked.clone();
+        focused.get().then(move || {
+            let options = KeyOptions {
+                when: When::Always,
+                repeat: true,
+                ..Default::default()
+            };
+            let step = move |forward: bool| {
+                let count = count_left();
+                if count == 0 {
+                    return;
+                }
+                let at = lit.get_untracked().min(count - 1);
+                lit.set(if forward {
+                    (at + 1) % count
+                } else {
+                    (at + count - 1) % count
+                });
+            };
+            let down = step.clone();
+            on_key_with("down", options, move |_| down(true));
+            on_key_with("up", options, move |_| step(false));
+            on_key_with("enter", options, move |_| {
+                if let Some(run) = picked(lit.get_untracked()) {
+                    open.set(false);
+                    run();
+                }
+            });
+            on_key_with("escape", options, move |_| open.set(false));
+            view()
+        })
+    });
+    let list = dynamic(move || {
+        let entries = matching();
+        let checks = has_checks(&entries);
+        let mut at = 0usize;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let filtering = query.with(|query| !query.trim().is_empty());
+        for entry in entries {
+            match &entry {
+                Entry::Item {
+                    disabled: false, ..
+                } => {
+                    let ix = at;
+                    at += 1;
+                    let row_ref = element_ref();
+                    effect(move || {
+                        if lit.get() == ix {
+                            row_ref.reveal(
+                                nsh_core::RevealOptions::default()
+                                    .vertical(nsh_core::ScrollAlignment::Nearest)
+                                    .animated(false),
+                            );
+                        }
+                    });
+                    let lit: Rc<dyn Fn() -> bool> = Rc::new(move || lit.get() == ix);
+                    rows.push(
+                        view()
+                            .element_ref(&row_ref)
+                            .child(menu_row(entry, checks, Some(lit)))
+                            .into_element(),
+                    );
+                }
+                // A heading says nothing of a filtered list.
+                Entry::Label(_) if filtering => {}
+                _ => rows.push(menu_row(entry, checks, None)),
+            }
+        }
+        if at == 0 {
+            rows.push(
+                text("No matches")
+                    .px_2()
+                    .py_1p5()
+                    .text_size(px(12.5))
+                    .text_color(c("muted-foreground"))
+                    .into_element(),
+            );
+        }
+        rows
+    });
+    let footer = dynamic(move || {
+        let entries = footer();
+        (!entries.is_empty()).then(|| {
+            view()
+                .child(menu_separator().h(px(1.0)).my_1().mx_1().bg(c("border")))
+                .children(menu_rows(entries))
+        })
+    });
+    view()
+        .child(field)
+        .child(keys)
+        .child(scroll().max_h(px(340.0)).child(view().child(list)))
+        .child(footer)
+        .into_element()
 }
 
 /// `row` with a right-click menu of the entries `entries` makes as it

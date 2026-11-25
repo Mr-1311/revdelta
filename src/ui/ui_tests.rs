@@ -12,7 +12,7 @@ use nsh_core::keymap::Modifiers;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Root};
-use nsh_testing::{DialogAnswer, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless};
 
 use super::shell::Shell;
 use super::state::{BranchPromptKind, Dialog, RemoteFormKind, Tab, Ws};
@@ -129,6 +129,21 @@ impl Ui {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Waits for the dialog that work off the engine's thread shows, and
+    /// presses `button` in it. Steps return before such a dialog shows, so
+    /// `on_dialog` never sees it: the test answers dialogs itself
+    /// (`answer_dialogs_myself`) before the step that starts the work.
+    fn answer_dialog(&mut self, button: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.app.pending_dialog().is_none() {
+            assert!(Instant::now() < deadline, "no dialog showed");
+            self.app.next_change(Duration::from_millis(50)).unwrap();
+        }
+        self.app
+            .answer_dialog(DialogAnswer::Press(button.into()))
+            .unwrap();
     }
 
     /// Presses what `selector` names once it shows.
@@ -991,9 +1006,9 @@ fn committing_with_a_tag_pushes_both_after_asking() {
     ui.until("the remote is known", |ws| {
         ws.repos.with(|r| !r[0].remotes.is_empty())
     });
-    ui.app
-        .on_dialog(|_| DialogAnswer::Press("Push Both".into()));
+    ui.app.answer_dialogs_myself();
     commit_with_tag(&mut ui, &root, "v1.0.0");
+    ui.answer_dialog("Push Both");
     let bare = remote.path().to_path_buf();
     ui.until("the tag is pushed", move |_| {
         has_ref(&bare, "refs/tags/v1.0.0")
@@ -1011,8 +1026,9 @@ fn refusing_to_push_the_branch_keeps_the_tag_here() {
     ui.until("the remote is known", |ws| {
         ws.repos.with(|r| !r[0].remotes.is_empty())
     });
-    ui.app.on_dialog(|_| DialogAnswer::Press("Cancel".into()));
+    ui.app.answer_dialogs_myself();
     commit_with_tag(&mut ui, &root, "v1.0.0");
+    ui.answer_dialog("Cancel");
     ui.app.wait_for("text:v1.0.0 was not pushed").unwrap();
     assert!(has_ref(&root, "refs/tags/v1.0.0"));
     assert!(!has_ref(remote.path(), "refs/tags/v1.0.0"));
@@ -1201,7 +1217,11 @@ fn the_ruler_marks_each_change_and_scrolls_the_diff() {
     assert_eq!(current, Some(1));
     // Dragging the thumb scrolls the rows at once.
     ui.app
-        .drag("id:diff-thumb", point(px(0.0), px(60.0)))
+        .drag(
+            "id:diff-thumb",
+            point(px(0.0), px(60.0)),
+            DragOptions::default(),
+        )
         .unwrap();
     let scrolled: Vec<f32> = ui
         .app
@@ -1420,7 +1440,11 @@ fn a_tab_dragged_over_the_next_swaps_with_it() {
     ui.open_tab(&b);
     let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[0].id));
     ui.app
-        .drag(&format!("id:project-tab-{id}"), point(px(230.0), px(0.0)))
+        .drag(
+            &format!("id:project-tab-{id}"),
+            point(px(230.0), px(0.0)),
+            DragOptions::default(),
+        )
         .unwrap();
     assert_eq!(ui.tabs(), [Some(b.clone()), Some(a.clone())]);
     assert_eq!(Store::load(&ui.store).open_tabs, [b, a]);

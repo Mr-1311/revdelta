@@ -601,7 +601,12 @@ pub fn remote_menu(ws: Ws) -> Option<AnyElement> {
                 );
             }
             let copied = remote.url.clone();
-            items.push(item("Copy URL", move || set_clipboard(copied.clone())).icon(Icon::Copy));
+            items.push(
+                item("Copy URL", move || {
+                    drop(set_clipboard(copied.clone()));
+                })
+                .icon(Icon::Copy),
+            );
             items.push(Entry::Separator);
             let changed = name.clone();
             items.push(

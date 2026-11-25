@@ -135,7 +135,9 @@ impl Session {
             TerminalEvent::Title(title) => self.title.set(Some(title.into())),
             TerminalEvent::ResetTitle => self.title.set(None),
             TerminalEvent::PtyWrite(text) => self.write(text.into_bytes()),
-            TerminalEvent::ClipboardStore(_, text) => set_clipboard(text),
+            TerminalEvent::ClipboardStore(_, text) => {
+                drop(set_clipboard(text));
+            }
             TerminalEvent::ClipboardLoad(_, format) => {
                 spawn(async move {
                     let text = clipboard_string().await;
@@ -214,7 +216,7 @@ impl Session {
             .with(|terminal| terminal.with_term(|term| term.selection_to_string()))
             .flatten();
         if let Some(text) = text.filter(|text| !text.is_empty()) {
-            set_clipboard(text);
+            drop(set_clipboard(text));
         }
     }
 
@@ -562,6 +564,10 @@ fn bind_keys(session: Session) {
             KeyOptions {
                 when: When::Always,
                 repeat: true,
+                // They are the keys of the focused input: Return goes to
+                // the shell, not to a press of the input.
+                for_focus: true,
+                ..Default::default()
             },
             move |_| run(),
         );

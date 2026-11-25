@@ -604,10 +604,15 @@ pub fn file_menu_items(ws: Ws, file: PathBuf, relative: Option<String>) -> Vec<E
     }
     entries.push(Entry::Separator);
     let absolute = file.display().to_string();
-    entries.push(item("Copy Path", move || set_clipboard(absolute.clone())).icon(Icon::Copy));
+    entries.push(
+        item("Copy Path", move || {
+            drop(set_clipboard(absolute.clone()));
+        })
+        .icon(Icon::Copy),
+    );
     if let Some(relative) = relative {
         entries.push(item("Copy Relative Path", move || {
-            set_clipboard(relative.clone())
+            drop(set_clipboard(relative.clone()));
         }));
     }
     entries

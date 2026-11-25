@@ -460,8 +460,13 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
         )
         .icon(Icon::TriangleAlert),
         Entry::Separator,
-        item("Copy Hash", move || set_clipboard(hash.clone())).icon(Icon::Copy),
-        item("Copy Message", move || set_clipboard(subject.clone())),
+        item("Copy Hash", move || {
+            drop(set_clipboard(hash.clone()));
+        })
+        .icon(Icon::Copy),
+        item("Copy Message", move || {
+            drop(set_clipboard(subject.clone()));
+        }),
     ]);
     entries
 }
@@ -550,7 +555,9 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
                                             Size::Tiny,
                                             Some(Icon::Copy),
                                             Some(short(&hash).to_string().into()),
-                                            move || set_clipboard(copied.clone()),
+                                            move || {
+                                                drop(set_clipboard(copied.clone()));
+                                            },
                                         ),
                                         "Copy Full Hash",
                                     ))

@@ -30,8 +30,8 @@ markdown = "=1.0.0"
 notify = "8.2.0"
 # NSH's core (elements, signals, layout) and its unstyled components. Its
 # Editor and DiffView highlight code with syntect's grammars.
-nsh-core = "=0.4.0"
-nsh-base = "=0.4.0"
+nsh-core = "=0.7.0"
+nsh-base = "=0.7.0"
 regex = "1.13"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-pcm", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-ogg"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -40,9 +40,12 @@ trash = "5.2.9"
 usvg = { version = "0.46", default-features = false }
 
 # Each desktop's own backend: AppKit, GTK 4, Win32. No QuickJS: the app is
-# Rust from end to end.
+# Rust from end to end. Without the default features a backend has only
+# what is asked for: what NSH 0.4 always had (SVG for the icons, shaders,
+# math in Markdown and, on Linux and Windows, remote images, NSH's sounds
+# and video).
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.4.0", default-features = false }
+nsh-platform-macos = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math"] }
 # The menu bar, which the app builds itself in AppKit.
 dispatch2 = "0.3"
 objc2 = "0.6"
@@ -50,14 +53,14 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSThread", "NSGeometry", "NSArray"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.4.0", default-features = false }
+nsh-platform-linux = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math", "net", "sound"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.4.0", default-features = false }
+nsh-platform-windows = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math", "net", "media"] }
 
 [dev-dependencies]
-nsh-engine = { version = "=0.4.0", default-features = false }
-nsh-testing = { version = "=0.4.0", default-features = false }
+nsh-engine = { version = "=0.7.0", default-features = false }
+nsh-testing = { version = "=0.7.0", default-features = false }
 tempfile = "3.27.0"
 
 [profile.release]

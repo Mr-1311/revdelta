@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use nsh_base::{DiffLayout, diff_view, editor, h_resizable, resizable_panel, v_resizable};
-use nsh_core::desktop::TitleBarStyle;
-use nsh_core::element::desktop::set_title_bar;
+use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::desktop::{self, set_quit_mode};
+use nsh_core::geometry::size;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
@@ -26,6 +27,10 @@ use crate::store::{Appearance, Store};
 
 /// The bar under the tabs.
 const BAR: f32 = 36.0;
+
+/// The window's size when it opens, and the least the user may give it.
+const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
+const MIN_SIZE: (f32, f32) = (720.0, 420.0);
 
 /// What `App` starts with.
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -64,9 +69,37 @@ pub fn App(props: AppProps) -> impl IntoElement {
         .get_untracked()
         .map(|path| PathBuf::from(path.as_str()))
         .or_else(dirs::home_dir);
+    let watch = !props.no_watch.get_untracked();
+    // Closing the window quits, as it did before NSH let a Mac app stay
+    // open with no window.
+    set_quit_mode(QuitMode::LastWindowClosed);
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.height = Some(px(TITLE_BAR));
+    let mut attributes = WindowAttributes::default();
+    attributes.title_bar = Some(title_bar);
+    attributes.min_size = Some(Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))));
+    // A Rust root has no window of its own: its views would go to the
+    // hidden host the app runs in.
+    desktop::window()
+        .id("main")
+        .title("RevDelta")
+        .default_size(size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)))
+        .attributes(attributes)
+        .content(move || window_content(store.clone(), project.clone(), home.clone(), watch))
+}
+
+/// What the window shows. It is made in the window, so the title bar and
+/// the shortcuts are the window's.
+fn window_content(
+    store: Option<PathBuf>,
+    project: Option<PathBuf>,
+    home: Option<PathBuf>,
+    watch: bool,
+) -> impl IntoElement {
     #[cfg(test)]
     let test_key = store.clone();
-    let shell = Shell::new(store, project, home, !props.no_watch.get_untracked());
+    let shell = Shell::new(store, project, home, watch);
     #[cfg(test)]
     if let Some(key) = test_key {
         test_hook::serve(shell, key);
@@ -76,7 +109,6 @@ pub fn App(props: AppProps) -> impl IntoElement {
     super::demo::run(shell);
     #[cfg(all(target_os = "macos", not(test)))]
     super::menu_bar::install(shell);
-    set_title_bar(TitleBarStyle::Hidden, Some(px(TITLE_BAR)));
     // The theme follows the choice made last time.
     if shell.appearance.get_untracked() != Appearance::System {
         shell.set_appearance(shell.appearance.get_untracked());

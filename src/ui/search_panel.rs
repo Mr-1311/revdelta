@@ -141,6 +141,7 @@ pub fn panel(ws: Ws) -> AnyElement {
                 let keys = KeyOptions {
                     when: When::Always,
                     repeat: true,
+                    ..Default::default()
                 };
                 on_key_with("down", keys, move |_| ws.step_search(true));
                 on_key_with("up", keys, move |_| ws.step_search(false));

@@ -1,5 +1,5 @@
 //! The macOS menu bar: File, View and Repository menus beside the app,
-//! Edit and Window menus NSH makes, and the window's minimum size.
+//! Edit and Window menus NSH makes.
 //!
 //! The menus are built with AppKit here (NSH had no Rust API for the
 //! application menu when they were written). A chosen item sends its command over a channel
@@ -13,14 +13,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, NSObjectProtocol, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-use objc2_foundation::{NSObject, NSSize, NSString};
+use objc2_foundation::{NSObject, NSString};
 
 use super::shell::Shell;
 use super::shortcuts::Command;
 use crate::store::Appearance;
-
-/// The window is never smaller than this.
-const MIN_SIZE: (f64, f64) = (720.0, 420.0);
 
 /// What the menus ask the engine's thread to do.
 #[derive(Debug, Clone, Copy)]
@@ -135,17 +132,7 @@ pub fn install(shell: Shell) {
     DispatchQueue::main().exec_async(move || {
         if let Some(mtm) = MainThreadMarker::new() {
             build(mtm, appearance);
-            set_min_size(mtm);
         }
-    });
-    // The window may come after the root is made.
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        DispatchQueue::main().exec_async(|| {
-            if let Some(mtm) = MainThreadMarker::new() {
-                set_min_size(mtm);
-            }
-        });
     });
     // The check mark follows the chosen appearance.
     effect(move || {
@@ -156,13 +143,6 @@ pub fn install(shell: Shell) {
             }
         });
     });
-}
-
-fn set_min_size(mtm: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(mtm);
-    for window in app.windows().iter() {
-        window.setContentMinSize(NSSize::new(MIN_SIZE.0, MIN_SIZE.1));
-    }
 }
 
 thread_local! {

@@ -275,8 +275,14 @@ pub fn bind(shell: Shell) {
                 | Command::NextFile
                 | Command::PreviousFile
         );
-        on_key_with(keystroke, KeyOptions { when, repeat }, move |_| {
-            command.run(shell)
-        });
+        on_key_with(
+            keystroke,
+            KeyOptions {
+                when,
+                repeat,
+                ..Default::default()
+            },
+            move |_| command.run(shell),
+        );
     }
 }

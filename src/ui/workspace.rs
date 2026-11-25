@@ -73,6 +73,9 @@ pub fn App(props: AppProps) -> impl IntoElement {
     // Closing the window quits, as it did before NSH let a Mac app stay
     // open with no window.
     set_quit_mode(QuitMode::LastWindowClosed);
+    // Here, as the terminals' emulator is found through the components
+    // above them.
+    super::terminal_view::provide_emulator();
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
     title_bar.height = Some(px(TITLE_BAR));

@@ -423,16 +423,18 @@ fn terminal_toggles_and_opens_in_the_project() {
     assert!(ui.ws(|ws| ws.terminal_open.get_untracked()));
     assert!(Store::load(&ui.store).terminal_open);
 
-    // Each key goes to the shell once: the hidden input empties after it,
-    // so the next key does not send the earlier ones again.
-    ui.type_into("id:terminal-input", "abc");
-    let left = ui
-        .app
-        .screen()
-        .input_text("id:terminal-input")
-        .unwrap()
-        .map(|text| text.replace('\u{200B}', ""));
-    assert_eq!(left.as_deref(), Some(""));
+    // What is typed goes to the shell, and what it prints shows.
+    ui.type_into("label:Terminal input", "echo rev$((40+2))delta");
+    ui.key("enter");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let shown = ui.ws(|_| super::terminal_view::newest_text());
+        if shown.contains("rev42delta") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the shell's output: {shown}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     ui.press("id:terminal-hide");
     assert!(!ui.ws(|ws| ws.terminal_open.get_untracked()));
@@ -442,6 +444,10 @@ fn terminal_toggles_and_opens_in_the_project() {
         Some(root.clone())
     );
     assert!(!Store::load(&ui.store).terminal_open);
+    // Laid out at no size while hidden, its lines keep their width.
+    ui.app.idle(Duration::from_millis(300)).ok();
+    let shown = ui.ws(|_| super::terminal_view::newest_text());
+    assert!(shown.contains("rev42delta"), "{shown}");
 }
 
 #[test]
@@ -1771,12 +1777,8 @@ fn the_menu_bar_runs_a_command_once_per_keystroke() {
     let root = dir.path().canonicalize().unwrap();
     write(&root, "notes.txt", "plain\n");
     let mut ui = open(&root);
-    let menus = ui.shell(|shell| {
-        format!(
-            "{:?}",
-            super::menu_bar::menus(shell, Appearance::System, false)
-        )
-    });
+    let menus =
+        ui.shell(|shell| format!("{:?}", super::menu_bar::menus(shell, Appearance::System)));
     for label in [
         "\"File\"",
         "\"Edit\"",
@@ -1793,14 +1795,7 @@ fn the_menu_bar_runs_a_command_once_per_keystroke() {
     assert!(menus.contains(r#"label: "Toggle Line Wrap", role: None, shortcut: None"#));
     // ⌘W is Close Tab's, not the window's.
     assert!(menus.contains(r#"label: "Close", role: None, shortcut: None"#));
-    // While the terminal has the keyboard, Copy and Paste are its own.
-    let terminal = ui.shell(|shell| {
-        format!(
-            "{:?}",
-            super::menu_bar::menus(shell, Appearance::System, true)
-        )
-    });
-    assert!(terminal.contains(r#"label: "Copy", role: None, shortcut: Some("mod+c")"#));
+    // Copy and Paste are the system's, the terminal's too.
     assert!(menus.contains(r#"label: "", role: Some(Copy)"#));
 
     // The keymap and the menu share ⌘\: it toggles the split once.

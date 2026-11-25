@@ -1,35 +1,29 @@
-//! The terminal panel under the main pane: draws the shell's screen on a
-//! canvas and turns keys, the mouse and the clipboard into what the shell
-//! expects.
+//! The terminal panel under the main pane: NSH's terminal, fed by the
+//! shell's pseudo-terminal.
 //!
-//! NSH has no raw key events for plain views, so a hidden text input holds
-//! the keyboard focus: what it receives as text goes to the shell, and while
-//! it is focused the keys a shell needs (arrows, Control letters, Tab, ...)
-//! are bound to send their bytes.
+//! NSH's terminal draws the screen and its scrollback (a list, so the wheel
+//! scrolls it), takes the keyboard (text, arrows, Control letters,
+//! macOS's line editing keys, bracketed pastes) and selects and copies
+//! through the Edit menu's own Copy and Paste. The panel runs the shell,
+//! passes bytes between the two, and adds the keys NSH leaves out.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use alacritty_terminal::grid::{Dimensions as _, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
-use nsh_base::input;
+use nsh_base::{
+    Terminal, TerminalApi, TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorFactory,
+    TerminalEvent, TerminalLine, TerminalModes, TerminalSize, VtEmulator, terminal as term_view,
+};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
-use super::kit::{Size as BtnSize, Tone, btn, c, icon, icon_button, tok};
-use super::shell::Shell;
+use super::kit::{Size as BtnSize, Tone, btn, c, icon, icon_button};
 use super::state::Ws;
 use crate::app::display_name;
-use crate::terminal::{Key, Size, TermMode, Terminal, TerminalEvent, key_bytes, paste_bytes};
+use crate::terminal::{Pty, PtyEvent};
 
 thread_local! {
-    /// The session whose input has the keyboard focus, for the menu bar's
-    /// Copy and Paste.
-    static FOCUSED: std::cell::Cell<Option<Session>> = const { std::cell::Cell::new(None) };
     /// The session made last.
     static NEWEST: std::cell::Cell<Option<Session>> = const { std::cell::Cell::new(None) };
 }
@@ -42,367 +36,243 @@ pub fn run_command(text: &str) {
     }
 }
 
-/// Copies the focused terminal's selection; false when no terminal has the
-/// keyboard focus.
-pub fn copy_selection() -> bool {
-    FOCUSED
-        .with(|focused| focused.get())
-        .map(Session::copy)
-        .is_some()
+/// The text of the newest terminal, scrollback and screen, for tests.
+#[cfg(test)]
+pub fn newest_text() -> String {
+    NEWEST
+        .with(|newest| newest.get())
+        .and_then(Session::api)
+        .map(|api| api.text())
+        .unwrap_or_default()
 }
 
-/// Pastes into the focused terminal; false when no terminal has the
-/// keyboard focus.
-pub fn paste_clipboard() -> bool {
-    FOCUSED
-        .with(|focused| focused.get())
-        .map(Session::paste)
-        .is_some()
-}
-
-/// Text size of the grid.
+/// Text size of the cells.
 const FONT_SIZE: f32 = 13.0;
-/// Space between the grid and the panel's edges.
-const PAD_X: f32 = 8.0;
-const PAD_Y: f32 = 4.0;
+/// A row's height.
+const LINE_HEIGHT: f32 = 16.0;
+/// How many lines scrolled off the top are kept.
+const SCROLLBACK: u32 = 10_000;
 
-/// The shell, its screen, and what the panel shows about it.
+/// The shell and what the panel shows about it.
 #[derive(Clone, Copy)]
 struct Session {
+    /// The panel's owner: the task reading the shell's output lives as
+    /// long as the panel, not as the Restart button that started it.
+    owner: Owner,
     cwd: Stored<PathBuf>,
-    terminal: Stored<Option<Terminal>>,
+    pty: Stored<Option<Pty>>,
     events: Stored<Option<Spawned<()>>>,
-    /// Bumped whenever the screen changed, to draw it again.
-    tick: Signal<u64>,
+    /// The terminal's size in cells, once it is laid out.
+    size: Stored<Option<(u16, u16)>>,
+    view: ComponentRef<Terminal>,
     title: Signal<Option<SharedString>>,
     error: Signal<Option<SharedString>>,
     running: Signal<bool>,
-    /// A cell's size in points, measured from the font.
-    cell: Signal<(f32, f32)>,
     focused: Signal<bool>,
-    /// The last press, to count double and triple clicks.
-    last_press: Stored<(f64, u32)>,
-    input: ElementRef,
-    /// The hidden input's text, emptied as soon as it is sent. NSH sends a
-    /// value only when it differs from the last one, so emptying alternates
-    /// between "" and [`BLANK`].
-    typed: Signal<String>,
 }
 
 impl Session {
-    fn redraw(self) {
-        self.tick.update(|tick| *tick = tick.wrapping_add(1));
+    fn api(self) -> Option<std::rc::Rc<TerminalApi>> {
+        self.view.api::<TerminalApi>()
     }
 
-    /// Starts (or restarts) the shell.
+    /// Starts (or restarts) the shell, at the terminal's size.
     fn start(self) {
-        // The real size comes with the first layout.
-        let (width, height) = self.cell.get_untracked();
-        let size = Size {
-            columns: 80,
-            lines: 24,
-            cell_width: width as u16,
-            cell_height: height as u16,
+        let Some((columns, lines)) = self.size.with(|size| *size) else {
+            return;
         };
         self.title.set(None);
+        // The new shell starts on a clear screen.
+        if self.pty.with(|pty| pty.take()).is_some()
+            && let Some(api) = self.api()
+        {
+            api.reset();
+        }
         let cwd = self.cwd.with(|cwd| cwd.clone());
-        match Terminal::spawn(&cwd, size) {
-            Ok((terminal, events)) => {
-                self.terminal.with(|slot| *slot = Some(terminal));
+        match Pty::spawn(&cwd, columns, lines) {
+            Ok((pty, events)) => {
+                self.pty.replace(Some(pty));
                 self.error.set(None);
                 self.running.set(true);
-                let task = spawn(async move {
-                    while let Ok(event) = events.recv().await {
-                        self.handle(event);
-                    }
-                });
+                let task = self.owner.run(|| spawn(self.show_output(events)));
                 if let Some(old) = self.events.with(|slot| slot.replace(task)) {
                     old.cancel();
                 }
             }
             Err(err) => {
-                self.terminal.with(|slot| *slot = None);
                 self.running.set(false);
                 self.error
                     .set(Some(format!("Could not start a shell: {err}").into()));
             }
         }
-        self.redraw();
     }
 
-    fn handle(self, event: TerminalEvent) {
-        match event {
-            TerminalEvent::Wakeup | TerminalEvent::MouseCursorDirty => self.redraw(),
-            TerminalEvent::Title(title) => self.title.set(Some(title.into())),
-            TerminalEvent::ResetTitle => self.title.set(None),
-            TerminalEvent::PtyWrite(text) => self.write(text.into_bytes()),
-            TerminalEvent::ClipboardStore(_, text) => {
-                drop(set_clipboard(text));
-            }
-            TerminalEvent::ClipboardLoad(_, format) => {
-                spawn(async move {
-                    let text = clipboard_string().await;
-                    self.write(format(&text).into_bytes());
-                });
-            }
-            TerminalEvent::TextAreaSizeRequest(format) => {
-                let reply = self.with(|terminal| format(terminal.size().into()));
-                if let Some(reply) = reply {
-                    self.write(reply.into_bytes());
+    /// Feeds what the shell prints to the terminal until the shell is gone.
+    async fn show_output(self, events: async_channel::Receiver<PtyEvent>) {
+        while let Ok(event) = events.recv().await {
+            let mut exited = matches!(event, PtyEvent::Exit);
+            let mut bytes = match event {
+                PtyEvent::Output(bytes) => bytes,
+                PtyEvent::Exit => Vec::new(),
+            };
+            // What else came meanwhile goes in one write: the terminal
+            // redraws once.
+            loop {
+                match events.try_recv() {
+                    Ok(PtyEvent::Output(more)) => bytes.extend(more),
+                    Ok(PtyEvent::Exit) => exited = true,
+                    Err(_) => break,
                 }
             }
-            TerminalEvent::ColorRequest(index, format) => {
-                let palette = Palette::now();
-                let reply = self.with(|terminal| {
-                    let color = terminal.with_term(|term| term.colors()[index]);
-                    format(color.unwrap_or_else(|| palette.rgb_at(index)))
-                });
-                if let Some(reply) = reply {
-                    self.write(reply.into_bytes());
-                }
+            if !bytes.is_empty()
+                && let Some(api) = self.api()
+            {
+                api.write_bytes(&bytes);
             }
-            TerminalEvent::Exit | TerminalEvent::ChildExit(_) => {
-                self.terminal.with(|slot| *slot = None);
+            if exited {
                 self.running.set(false);
-                self.redraw();
             }
-            TerminalEvent::Bell | TerminalEvent::CursorBlinkingChange => {}
         }
     }
 
-    fn with<R>(self, f: impl FnOnce(&Terminal) -> R) -> Option<R> {
-        self.terminal.with(|terminal| terminal.as_ref().map(f))
+    fn write(self, bytes: impl Into<Vec<u8>>) {
+        self.pty.with(|pty| {
+            if let Some(pty) = pty {
+                pty.write(bytes);
+            }
+        });
     }
 
-    fn write(self, bytes: Vec<u8>) {
-        self.with(|terminal| terminal.write(bytes));
-    }
-
-    fn app_cursor(self) -> bool {
-        self.with(|terminal| terminal.with_term(|term| term.mode().contains(TermMode::APP_CURSOR)))
-            .unwrap_or(false)
-    }
-
-    /// Sends the key named `name` as xterm would.
-    fn send(self, name: &str, ctrl: bool, alt: bool, shift: bool) {
-        let key = Key {
-            name,
-            text: None,
-            ctrl,
-            alt,
-            shift,
-            app_cursor: self.app_cursor(),
-        };
-        if let Some(bytes) = key_bytes(key) {
-            self.clear_selection();
-            self.write(bytes);
-        }
-    }
-
-    /// Sends typed text.
-    fn type_text(self, text: &str) {
-        if text.is_empty() {
+    fn resized(self, columns: u16, lines: u16) {
+        // A hidden tab or panel lays out at no size: the shell keeps its own.
+        if !laid_out(columns, lines) {
             return;
         }
-        self.clear_selection();
-        self.write(text.as_bytes().to_vec());
-    }
-
-    fn clear_selection(self) {
-        self.with(|terminal| terminal.with_term(|term| term.selection = None));
-    }
-
-    fn copy(self) {
-        let text = self
-            .with(|terminal| terminal.with_term(|term| term.selection_to_string()))
-            .flatten();
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
-            drop(set_clipboard(text));
-        }
-    }
-
-    fn paste(self) {
-        spawn(async move {
-            let text = clipboard_string().await;
-            if text.is_empty() {
-                return;
-            }
-            self.with(|terminal| {
-                let bracketed =
-                    terminal.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
-                terminal.write(paste_bytes(&text, bracketed));
+        let first = self.size.replace(Some((columns, lines))).is_none();
+        if first {
+            self.start();
+        } else {
+            self.pty.with(|pty| {
+                if let Some(pty) = pty {
+                    pty.resize(columns, lines);
+                }
             });
-        });
+        }
     }
 
     /// Clears the screen and scrollback, as ⌘K does in macOS terminals.
     fn clear(self) {
-        self.with(|terminal| {
-            terminal.with_term(|term| term.grid_mut().clear_history());
-            // Ctrl-L redraws the prompt at the top.
-            terminal.write(vec![0x0c]);
-        });
-        self.redraw();
-    }
-
-    /// Scrolls the scrollback by `lines` (up is positive), or sends arrows
-    /// to a full-screen program that asked for them.
-    fn scroll(self, lines: i32) {
-        self.with(|terminal| {
-            let alternate = terminal.with_term(|term| {
-                term.mode()
-                    .contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
-            });
-            if alternate {
-                let arrow = if lines > 0 { "\x1bOA" } else { "\x1bOB" };
-                terminal.write(arrow.repeat(lines.unsigned_abs() as usize).into_bytes());
-            } else {
-                terminal.with_term(|term| term.scroll_display(Scroll::Delta(lines)));
-            }
-        });
-        self.redraw();
-    }
-
-    fn page(self) -> i32 {
-        self.with(|terminal| i32::from(terminal.size().lines).max(2) - 1)
-            .unwrap_or(10)
-    }
-
-    /// Fits the grid to the panel's inner size.
-    fn fit(self, width: f32, height: f32) {
-        // A hidden tab lays out at no size; the shell keeps its own.
-        if width <= 0.0 || height <= 0.0 {
-            return;
+        if let Some(api) = self.api() {
+            api.write_bytes(b"\x1b[3J\x1b[H\x1b[2J");
         }
-        let (cell_width, cell_height) = self.cell.get_untracked();
-        let columns = ((width - 2.0 * PAD_X) / cell_width).floor().max(2.0) as u16;
-        let lines = ((height - 2.0 * PAD_Y) / cell_height).floor().max(1.0) as u16;
-        self.terminal.with(|terminal| {
-            if let Some(terminal) = terminal {
-                terminal.resize(Size {
-                    columns,
-                    lines,
-                    cell_width: cell_width as u16,
-                    cell_height: cell_height as u16,
-                });
-            }
-        });
-        self.redraw();
+        // Ctrl-L has the shell draw its prompt again, at the top.
+        self.write(vec![0x0c]);
     }
 
-    /// The grid cell under a point of the canvas.
-    fn cell_at(self, at: Point<Points>) -> Option<(GridPoint, Side)> {
-        let (cell_width, cell_height) = self.cell.get_untracked();
-        self.with(|terminal| {
-            let size = terminal.size();
-            let x = (at.x.0 - PAD_X) / cell_width;
-            let y = (at.y.0 - PAD_Y) / cell_height;
-            let column = (x.max(0.0) as usize).min(usize::from(size.columns).saturating_sub(1));
-            let row = (y.max(0.0) as i32).min(i32::from(size.lines) - 1);
-            let side = if x.fract() < 0.5 {
-                Side::Left
-            } else {
-                Side::Right
-            };
-            let offset = terminal.with_term(|term| term.grid().display_offset()) as i32;
-            (GridPoint::new(Line(row - offset), Column(column)), side)
-        })
-    }
-
-    fn press(self, event: &ResponderEvent) {
-        self.input.focus();
-        let (last_time, last_count) = self.last_press.with(|last| *last);
-        let count = if event.timestamp - last_time < 400.0 {
-            last_count % 3 + 1
-        } else {
-            1
-        };
-        self.last_press.replace((event.timestamp, count));
-        let Some((point, side)) = self.cell_at(event.location) else {
-            return;
-        };
-        let kind = match count {
-            2 => SelectionType::Semantic,
-            3 => SelectionType::Lines,
-            _ => SelectionType::Simple,
-        };
-        self.with(|terminal| {
-            terminal.with_term(|term| term.selection = Some(Selection::new(kind, point, side)))
-        });
-        self.redraw();
-    }
-
-    fn drag(self, event: &ResponderEvent) {
-        if let Some((point, side)) = self.cell_at(event.location) {
-            self.with(|terminal| {
-                terminal.with_term(|term| {
-                    if let Some(selection) = &mut term.selection {
-                        selection.update(point, side);
-                    }
-                })
-            });
-            self.redraw();
+    fn focus(self) {
+        if let Some(api) = self.api() {
+            api.focus();
         }
-    }
-
-    fn release(self) {
-        // A plain click leaves an empty selection behind; drop it.
-        self.with(|terminal| {
-            terminal.with_term(|term| {
-                if term
-                    .selection
-                    .as_ref()
-                    .is_some_and(|selection| selection.is_empty())
-                {
-                    term.selection = None;
-                }
-            })
-        });
-        self.redraw();
     }
 }
 
+/// Whether a size in cells is one a layout gave the terminal on screen,
+/// not the single cell a hidden one gets.
+fn laid_out(columns: u16, lines: u16) -> bool {
+    columns > 1 && lines > 1
+}
+
+/// NSH's emulator, kept at its size while the terminal is hidden: a hidden
+/// view is laid out at no size, which would cut every line to one column.
+struct Emulator(VtEmulator);
+
+impl TerminalEmulator for Emulator {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.0.feed(bytes);
+    }
+
+    fn resize(&mut self, size: TerminalSize) {
+        if laid_out(size.cols, size.rows) {
+            self.0.resize(size);
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        self.0.line_count()
+    }
+
+    fn line(&self, index: usize) -> TerminalLine {
+        self.0.line(index)
+    }
+
+    fn cursor(&self) -> Option<nsh_base::TerminalCursor> {
+        self.0.cursor()
+    }
+
+    fn cursor_position(&self) -> nsh_base::TerminalCursor {
+        self.0.cursor_position()
+    }
+
+    fn take_events(&mut self) -> Vec<TerminalEmulatorEvent> {
+        self.0.take_events()
+    }
+
+    fn modes(&self) -> TerminalModes {
+        self.0.modes()
+    }
+}
+
+/// Gives the terminals below [`Emulator`]s; called in a component's body
+/// (a component sees what those above it provide).
+pub fn provide_emulator() {
+    provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
+        Box::new(Emulator(VtEmulator::new(size, scrollback)))
+    }));
+}
+
 pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
-    let font = format!("{FONT_SIZE}px {}", font_family());
-    let metrics = text_metrics(&font, "m");
-    let cell_width = measure_text(&font, "mmmmmmmmmm").0 / 10.0;
-    let cell_height = metrics.height.0.max(FONT_SIZE * 1.25).round();
     let session = Session {
+        owner: Owner::current(),
         cwd: stored(cwd),
-        terminal: stored(None),
+        pty: stored(None),
         events: stored(None),
-        tick: signal(0),
+        size: stored(None),
+        view: component_ref::<Terminal>(),
         title: signal(None),
         error: signal(None),
         running: signal(false),
-        cell: signal((cell_width.max(1.0), cell_height)),
         focused: signal(false),
-        last_press: stored((f64::NEG_INFINITY, 0)),
-        input: element_ref(),
-        typed: signal(String::new()),
     };
-    session.start();
     NEWEST.with(|newest| newest.set(Some(session)));
-    // The keyboard stays behind when the tab hides, and comes back with it.
+    let area = element_ref();
+    area.on_focus_in(move || session.focused.set(true));
+    area.on_focus_out(move || session.focused.set(false));
+    effect(move || {
+        if session.focused.get() {
+            bind_keys(session);
+        }
+    });
+    // Opening the panel gives it the keyboard; a tab that hides keeps
+    // whether it had it, and gets it back when it shows again.
+    let was_open = stored(false);
     let had_keyboard = stored(false);
     effect(move || {
+        let open = ws.terminal_open.get();
+        let was = was_open.replace(open);
+        let opened = open && !was;
         if !ws.on_screen.get() {
             had_keyboard.replace(session.focused.get_untracked());
-        } else if had_keyboard.replace(false) {
-            set_timeout(Duration::from_millis(30), move || session.input.focus());
+        } else if opened || (open && had_keyboard.replace(false)) {
+            set_timeout(Duration::from_millis(30), move || session.focus());
         }
     });
     cleanup(move || {
-        // Another tab's terminal may be the one that has the keyboard.
-        if session.focused.get_untracked() {
-            FOCUSED.with(|focused| focused.set(None));
-            ws.shell.terminal_focused.set(false);
-        }
         NEWEST.with(|newest| newest.set(None));
         if let Some(task) = session.events.with(Option::take) {
             task.cancel();
         }
-        session.terminal.with(|slot| *slot = None);
+        // Hangs the shell up.
+        session.pty.replace(None);
     });
 
     view()
@@ -412,13 +282,11 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
         .child(header(ws, session))
         .child(
             view()
+                .element_ref(&area)
                 .flex_1()
                 .min_h(px(0.0))
                 .cursor(Cursor::Text)
                 .test_id("terminal")
-                .on_layout(move |frame: &Bounds<Points>| {
-                    session.fit(frame.size.width.0, frame.size.height.0)
-                })
                 .child(dynamic(move || {
                     session.error.get().map(|error| {
                         view()
@@ -427,26 +295,47 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
                     })
                 }))
                 .child(
-                    canvas(move || draw(session, &font))
+                    term_view()
+                        .component_ref(&session.view)
+                        .scrollback(SCROLLBACK)
+                        .font_family(Some(SharedString::from(font_family())))
+                        .font_size(px(FONT_SIZE))
+                        .line_height(px(LINE_HEIGHT))
+                        .accessibility_label(Some(SharedString::from("Terminal input")))
+                        // A block under the letter while the terminal has the
+                        // keyboard, an outline when it does not.
+                        .cursor_class(move || {
+                            Some(SharedString::from(if session.focused.get() {
+                                "bg-foreground/50"
+                            } else {
+                                "border border-foreground/60"
+                            }))
+                        })
+                        .on_data(move |data: &SharedString| session.write(data.as_bytes()))
+                        .on_resize(move |event: &TerminalEvent| {
+                            if let TerminalEvent::Resize(columns, lines) = event {
+                                let clamp = |n: u32| n.min(u16::MAX.into()) as u16;
+                                session.resized(clamp(*columns), clamp(*lines));
+                            }
+                        })
+                        .on_title_change(move |title: &SharedString| {
+                            session.title.set(Some(title.clone()))
+                        })
                         .flex_1()
-                        .claim_touches(TouchClaim::on_start())
-                        .on_responder_grant(move |event: &ResponderEvent| session.press(event))
-                        .on_responder_move(move |event: &ResponderEvent| session.drag(event))
-                        .on_responder_release(move |_: &ResponderEvent| session.release())
-                        .on_responder_terminate(move |_: &ResponderEvent| session.release()),
-                )
-                .child(keyboard(session, ws.shell)),
+                        .px_2()
+                        .py_1(),
+                ),
         )
         .into_element()
 }
 
-fn font_family() -> String {
+fn font_family() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Menlo".into()
+        "Menlo"
     } else if cfg!(target_os = "windows") {
-        "Consolas".into()
+        "Consolas"
     } else {
-        "monospace".into()
+        "monospace"
     }
 }
 
@@ -487,7 +376,7 @@ fn header(ws: Ws, session: Session) -> View {
                     Some("Restart".into()),
                     move || {
                         session.start();
-                        session.input.focus();
+                        session.focus();
                     },
                 )
                 .test_id("terminal-restart")
@@ -503,64 +392,58 @@ fn header(ws: Ws, session: Session) -> View {
         )
 }
 
-/// An empty-looking text for the hidden input (a zero-width space).
-const BLANK: char = '\u{200B}';
+/// What the keys NSH's terminal leaves unbound send, as xterm sends them:
+/// function keys, modified arrows and editing keys, Control punctuation and
+/// Option as Meta for the shell's word moves. They win over the app's
+/// shortcuts while the terminal has the keyboard.
+const KEYS: &[(&str, &str)] = &[
+    ("f1", "\x1bOP"),
+    ("f2", "\x1bOQ"),
+    ("f3", "\x1bOR"),
+    ("f4", "\x1bOS"),
+    ("f5", "\x1b[15~"),
+    ("f6", "\x1b[17~"),
+    ("f7", "\x1b[18~"),
+    ("f8", "\x1b[19~"),
+    ("f9", "\x1b[20~"),
+    ("f10", "\x1b[21~"),
+    ("f11", "\x1b[23~"),
+    ("f12", "\x1b[24~"),
+    ("insert", "\x1b[2~"),
+    ("shift+enter", "\r"),
+    ("alt+enter", "\x1b\r"),
+    ("shift+up", "\x1b[1;2A"),
+    ("shift+down", "\x1b[1;2B"),
+    ("shift+right", "\x1b[1;2C"),
+    ("shift+left", "\x1b[1;2D"),
+    ("shift+home", "\x1b[1;2H"),
+    ("shift+end", "\x1b[1;2F"),
+    ("shift+delete", "\x1b[3;2~"),
+    ("alt+up", "\x1b[1;3A"),
+    ("alt+down", "\x1b[1;3B"),
+    ("alt+home", "\x1b[1;3H"),
+    ("alt+end", "\x1b[1;3F"),
+    ("alt+delete", "\x1b[3;3~"),
+    ("ctrl+up", "\x1b[1;5A"),
+    ("ctrl+down", "\x1b[1;5B"),
+    ("ctrl+right", "\x1b[1;5C"),
+    ("ctrl+left", "\x1b[1;5D"),
+    ("ctrl+home", "\x1b[1;5H"),
+    ("ctrl+end", "\x1b[1;5F"),
+    ("ctrl+delete", "\x1b[3;5~"),
+    ("ctrl+backspace", "\x08"),
+    ("ctrl+space", "\x00"),
+    ("ctrl+[", "\x1b"),
+    ("ctrl+]", "\x1d"),
+    ("ctrl+\\", "\x1c"),
+    ("ctrl+/", "\x1f"),
+    ("alt+b", "\x1bb"),
+    ("alt+f", "\x1bf"),
+    ("alt+d", "\x1bd"),
+    ("alt+.", "\x1b."),
+];
 
-/// The hidden input that holds the keyboard focus, and the keys bound
-/// while it does.
-fn keyboard(session: Session, shell: Shell) -> View {
-    view()
-        .absolute()
-        .left(px(0.0))
-        .bottom(px(0.0))
-        .w(px(1.0))
-        .h(px(1.0))
-        .opacity(0.0)
-        .child(
-            input()
-                .element_ref(&session.input)
-                .value(move || session.typed.get())
-                .caret(false)
-                .auto_correct(false)
-                .auto_capitalize(AutoCapitalize::None)
-                .test_id("terminal-input")
-                .label("Terminal input")
-                .on_focus(move |_: &()| {
-                    session.focused.set(true);
-                    FOCUSED.with(|focused| focused.set(Some(session)));
-                    shell.terminal_focused.set(true);
-                })
-                .on_blur(move |_: &()| {
-                    session.focused.set(false);
-                    FOCUSED.with(|focused| focused.set(None));
-                    shell.terminal_focused.set(false);
-                })
-                .on_change(move |text: &str| {
-                    let text = text.replace(BLANK, "");
-                    if text.is_empty() {
-                        return;
-                    }
-                    session.type_text(&text);
-                    session.typed.update(|typed| {
-                        *typed = if typed.is_empty() {
-                            BLANK.to_string()
-                        } else {
-                            String::new()
-                        }
-                    });
-                })
-                .w(px(1.0))
-                .h(px(1.0)),
-        )
-        .child(dynamic(move || {
-            session.focused.get().then(|| {
-                bind_keys(session);
-                view()
-            })
-        }))
-}
-
-/// Binds the keys a shell needs, for as long as the calling scope lives.
+/// Binds [`KEYS`] and ⌘K, for as long as the calling scope lives.
 fn bind_keys(session: Session) {
     let bind = |keystroke: &str, run: Box<dyn Fn()>| {
         on_key_with(
@@ -568,498 +451,29 @@ fn bind_keys(session: Session) {
             KeyOptions {
                 when: When::Always,
                 repeat: true,
-                // They are the keys of the focused input: Return goes to
-                // the shell, not to a press of the input.
+                // They are the keys of the focused input.
                 for_focus: true,
                 ..Default::default()
             },
             move |_| run(),
         );
     };
-    let named = [
-        "enter",
-        "backspace",
-        "tab",
-        "escape",
-        "up",
-        "down",
-        "left",
-        "right",
-        "home",
-        "end",
-        "pageup",
-        "pagedown",
-        "delete",
-        "insert",
-        "f1",
-        "f2",
-        "f3",
-        "f4",
-        "f5",
-        "f6",
-        "f7",
-        "f8",
-        "f9",
-        "f10",
-        "f11",
-        "f12",
-    ];
-    for name in named {
-        bind(
-            name,
-            Box::new(move || session.send(name, false, false, false)),
-        );
+    for &(keystroke, bytes) in KEYS {
+        bind(keystroke, Box::new(move || session.write(bytes.as_bytes())));
     }
-    // Modified arrows and editing keys, for shells and editors.
-    for name in [
-        "up",
-        "down",
-        "left",
-        "right",
-        "home",
-        "end",
-        "delete",
-        "backspace",
-    ] {
-        bind(
-            &format!("alt+{name}"),
-            Box::new(move || session.send(name, false, true, false)),
-        );
-        bind(
-            &format!("ctrl+{name}"),
-            Box::new(move || session.send(name, true, false, false)),
-        );
-        if !matches!(name, "backspace") {
-            bind(
-                &format!("shift+{name}"),
-                Box::new(move || session.send(name, false, false, true)),
-            );
-        }
-    }
-    bind(
-        "shift+tab",
-        Box::new(move || session.send("tab", false, false, true)),
-    );
-    bind(
-        "shift+enter",
-        Box::new(move || session.send("enter", false, false, false)),
-    );
-    bind(
-        "alt+enter",
-        Box::new(move || session.send("enter", false, true, false)),
-    );
-    // Control letters and the punctuation xterm maps.
-    for letter in 'a'..='z' {
-        let name: &'static str = LETTERS[(letter as u8 - b'a') as usize];
-        bind(
-            &format!("ctrl+{letter}"),
-            Box::new(move || session.send(name, true, false, false)),
-        );
-    }
-    for (key, name) in [
-        ("[", "["),
-        ("]", "]"),
-        ("\\", "\\"),
-        ("/", "/"),
-        ("space", "space"),
-    ] {
-        bind(
-            &format!("ctrl+{key}"),
-            Box::new(move || session.send(name, true, false, false)),
-        );
-    }
-    // Option as Meta: alt-b and alt-f move by words in shells.
-    for (letter, name) in [('b', "b"), ('f', "f"), ('d', "d"), ('.', ".")] {
-        bind(
-            &format!("alt+{letter}"),
-            Box::new(move || session.send(name, false, true, false)),
-        );
-    }
-    // The scrollback (no wheel events reach plain views in NSH).
-    bind(
-        "shift+pageup",
-        Box::new(move || session.scroll(session.page())),
-    );
-    bind(
-        "shift+pagedown",
-        Box::new(move || session.scroll(-session.page())),
-    );
-    bind("shift+up", Box::new(move || session.scroll(1)));
-    bind("shift+down", Box::new(move || session.scroll(-1)));
-    bind("mod+up", Box::new(move || session.scroll(i32::MAX / 2)));
-    bind(
-        "mod+down",
-        Box::new(move || {
-            session
-                .with(|t| t.with_term(|term| term.scroll_display(Scroll::Bottom)))
-                .unwrap_or(())
-        }),
-    );
-    bind("mod+c", Box::new(move || session.copy()));
-    bind("mod+v", Box::new(move || session.paste()));
     bind("mod+k", Box::new(move || session.clear()));
-    if !cfg!(target_os = "macos") {
-        bind("ctrl+shift+c", Box::new(move || session.copy()));
-        bind("ctrl+shift+v", Box::new(move || session.paste()));
-    }
 }
 
-const LETTERS: [&str; 26] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
-    "t", "u", "v", "w", "x", "y", "z",
-];
+#[cfg(test)]
+mod tests {
+    use super::KEYS;
 
-// --- Drawing ------------------------------------------------------------------
-
-/// The 16 ANSI colors and defaults, matched to the light or dark theme.
-#[derive(Clone, Copy)]
-struct Palette {
-    ansi: [Rgb; 16],
-    foreground: Hsla,
-    background: Hsla,
-}
-
-const fn ansi(hex: u32) -> Rgb {
-    Rgb {
-        r: (hex >> 16) as u8,
-        g: (hex >> 8) as u8,
-        b: hex as u8,
-    }
-}
-
-const DARK: [Rgb; 16] = [
-    ansi(0x000000),
-    ansi(0xcd3131),
-    ansi(0x0dbc79),
-    ansi(0xe5e510),
-    ansi(0x2472c8),
-    ansi(0xbc3fbc),
-    ansi(0x11a8cd),
-    ansi(0xe5e5e5),
-    ansi(0x666666),
-    ansi(0xf14c4c),
-    ansi(0x23d18b),
-    ansi(0xf5f543),
-    ansi(0x3b8eea),
-    ansi(0xd670d6),
-    ansi(0x29b8db),
-    ansi(0xffffff),
-];
-
-const LIGHT: [Rgb; 16] = [
-    ansi(0x000000),
-    ansi(0xcd3131),
-    ansi(0x00bc00),
-    ansi(0x949800),
-    ansi(0x0451a5),
-    ansi(0xbc05bc),
-    ansi(0x0598bc),
-    ansi(0x555555),
-    ansi(0x666666),
-    ansi(0xcd3131),
-    ansi(0x14ce14),
-    ansi(0xb5ba00),
-    ansi(0x0451a5),
-    ansi(0xbc05bc),
-    ansi(0x0598bc),
-    ansi(0xa5a5a5),
-];
-
-fn hsla(color: Rgb) -> Hsla {
-    rgb((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)).into()
-}
-
-impl Palette {
-    /// The palette for the appearance now (reading it subscribes).
-    fn now() -> Self {
-        Self {
-            ansi: if dark() { DARK } else { LIGHT },
-            foreground: color(tok("terminal-foreground")),
-            background: color(tok("terminal-background")),
-        }
-    }
-
-    /// One of the 256 indexed colors.
-    fn rgb_at(&self, index: usize) -> Rgb {
-        match index {
-            0..16 => self.ansi[index],
-            16..232 => {
-                let index = index - 16;
-                let level = |v: usize| if v == 0 { 0 } else { (55 + 40 * v) as u8 };
-                Rgb {
-                    r: level(index / 36),
-                    g: level(index / 6 % 6),
-                    b: level(index % 6),
-                }
-            }
-            232..256 => {
-                let gray = (8 + 10 * (index - 232)) as u8;
-                Rgb {
-                    r: gray,
-                    g: gray,
-                    b: gray,
-                }
-            }
-            _ => ansi(0x808080),
-        }
-    }
-
-    fn resolve(&self, color: AnsiColor, overrides: &dyn Fn(usize) -> Option<Rgb>) -> Hsla {
-        match color {
-            AnsiColor::Spec(rgb) => hsla(rgb),
-            AnsiColor::Indexed(index) => {
-                hsla(overrides(index.into()).unwrap_or_else(|| self.rgb_at(index.into())))
-            }
-            AnsiColor::Named(named) => {
-                if let Some(rgb) = overrides(named as usize) {
-                    return hsla(rgb);
-                }
-                match named {
-                    NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
-                        self.foreground
-                    }
-                    NamedColor::DimForeground => self.foreground.opacity(0.7),
-                    NamedColor::Background => self.background,
-                    named => {
-                        let index = named as usize;
-                        if index < 16 {
-                            hsla(self.ansi[index])
-                        } else {
-                            // The dim colors follow the bright ones in order.
-                            let base = index.saturating_sub(NamedColor::DimBlack as usize) % 8;
-                            hsla(self.ansi[base]).opacity(0.7)
-                        }
-                    }
-                }
+    #[test]
+    fn every_key_parses() {
+        for apple in [true, false] {
+            for (keys, _) in KEYS {
+                nsh_core::keymap::Keystroke::parse_with(keys, apple).unwrap();
             }
         }
     }
-}
-
-/// One stretch of a row drawn the same way.
-struct Run {
-    line: usize,
-    column: usize,
-    text: String,
-    cells: usize,
-    color: Hsla,
-    background: Option<Hsla>,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-}
-
-/// What a frame draws, copied out of the locked grid.
-struct Frame {
-    runs: Vec<Run>,
-    cursor: Option<(usize, usize, CursorShape)>,
-    cursor_color: Hsla,
-}
-
-fn build_frame(terminal: &Terminal, palette: &Palette, selection_color: Hsla) -> Frame {
-    terminal.with_term(|term| {
-        let colors = *term.colors();
-        let overrides = |index: usize| colors[index];
-        let content = term.renderable_content();
-        let offset = content.display_offset as i32;
-        let selection = content.selection;
-        let cursor_point = content.cursor.point;
-        let mut runs: Vec<Run> = Vec::new();
-        // The cursor's cell is a run of its own, so its letter can be drawn
-        // in another color.
-        let mut after_cursor = false;
-        for cell in content.display_iter {
-            let flags = cell.flags;
-            if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let line = (cell.point.line.0 + offset) as usize;
-            let column = cell.point.column.0;
-            let mut fg = palette.resolve(cell.fg, &overrides);
-            let mut bg = palette.resolve(cell.bg, &overrides);
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if flags.contains(Flags::DIM) {
-                fg = fg.opacity(0.7);
-            }
-            if flags.contains(Flags::HIDDEN) {
-                fg = bg;
-            }
-            let background = if selection.is_some_and(|range| range.contains(cell.point)) {
-                Some(selection_color)
-            } else {
-                (bg != palette.background).then_some(bg)
-            };
-            let wide = flags.contains(Flags::WIDE_CHAR);
-            let (bold, italic) = (flags.contains(Flags::BOLD), flags.contains(Flags::ITALIC));
-            let underline = flags.intersects(Flags::ALL_UNDERLINES);
-            let strike = flags.contains(Flags::STRIKEOUT);
-            let c = if cell.c == '\0' || cell.c == '\t' {
-                ' '
-            } else {
-                cell.c
-            };
-            let is_cursor = cell.point == cursor_point;
-            let mergeable = !wide && !is_cursor && !after_cursor && cell.zerowidth().is_none();
-            after_cursor = is_cursor;
-            if let Some(last) = runs.last_mut()
-                && mergeable
-                && last.line == line
-                && last.column + last.cells == column
-                && last.color == fg
-                && last.background == background
-                && (last.bold, last.italic, last.underline, last.strike)
-                    == (bold, italic, underline, strike)
-                && last.cells == last.text.chars().count()
-            {
-                last.text.push(c);
-                last.cells += 1;
-                continue;
-            }
-            let mut text = String::from(c);
-            if let Some(extra) = cell.zerowidth() {
-                text.extend(extra);
-            }
-            runs.push(Run {
-                line,
-                column,
-                text,
-                cells: if wide { 2 } else { 1 },
-                color: fg,
-                background,
-                bold,
-                italic,
-                underline,
-                strike,
-            });
-        }
-        let cursor = (content.cursor.shape != CursorShape::Hidden).then(|| {
-            let point = content.cursor.point;
-            (
-                (point.line.0 + offset) as usize,
-                point.column.0,
-                content.cursor.shape,
-            )
-        });
-        let cursor_color = colors[NamedColor::Cursor as usize]
-            .map(hsla)
-            .unwrap_or(palette.foreground);
-        Frame {
-            runs,
-            cursor: cursor.filter(|(line, _, _)| *line < term.screen_lines()),
-            cursor_color,
-        }
-    })
-}
-
-/// The screen as a drawing: backgrounds, the cursor, then the letters.
-fn draw(session: Session, font: &str) -> Painter {
-    session.tick.get();
-    let palette = Palette::now();
-    let selection_color = color(tok("selection")).opacity(0.6);
-    let focused = session.focused.get();
-    let (cell_width, cell_height) = session.cell.get();
-    let mut painter = Painter::new();
-    let Some(frame) = session.with(|terminal| build_frame(terminal, &palette, selection_color))
-    else {
-        return painter;
-    };
-    let at = |line: usize, column: usize| {
-        (
-            PAD_X + cell_width * column as f32,
-            PAD_Y + cell_height * line as f32,
-        )
-    };
-    for run in &frame.runs {
-        if let Some(background) = run.background {
-            let (x, y) = at(run.line, run.column);
-            painter = painter.fill_color(background).fill_rect(
-                x,
-                y,
-                cell_width * run.cells as f32,
-                cell_height,
-            );
-        }
-    }
-    // A focused block cursor sits under its letter, which then takes the
-    // background color; unfocused, it is an outline.
-    let solid_block = |shape| focused && matches!(shape, CursorShape::Block);
-    if let Some((line, column, shape)) = frame.cursor {
-        let (x, y) = at(line, column);
-        painter = painter.fill_color(frame.cursor_color);
-        painter = match shape {
-            CursorShape::Beam => painter.fill_rect(x, y, 2.0, cell_height),
-            CursorShape::Underline => painter.fill_rect(x, y + cell_height - 2.0, cell_width, 2.0),
-            shape if solid_block(shape) => painter.fill_rect(x, y, cell_width, cell_height),
-            _ => painter
-                .stroke_color(frame.cursor_color)
-                .line_width(1.0)
-                .stroke_rect(Bounds::new(
-                    point(px(x + 0.5), px(y + 0.5)),
-                    size(px(cell_width - 1.0), px(cell_height - 1.0)),
-                )),
-        };
-    }
-    painter = painter.text_baseline(nsh_core::canvas::CanvasTextBaseline::Middle);
-    let mut current_font = String::new();
-    for run in &frame.runs {
-        if run.text.trim().is_empty() {
-            continue;
-        }
-        let mut color = run.color;
-        if let Some((line, column, shape)) = frame.cursor
-            && solid_block(shape)
-            && line == run.line
-            && (run.column..run.column + run.cells).contains(&column)
-        {
-            color = palette.background;
-        }
-        let run_font = match (run.bold, run.italic) {
-            (true, true) => format!("italic bold {font}"),
-            (true, false) => format!("bold {font}"),
-            (false, true) => format!("italic {font}"),
-            (false, false) => font.to_string(),
-        };
-        if run_font != current_font {
-            painter = painter.font(&run_font);
-            current_font = run_font;
-        }
-        let (x, y) = at(run.line, run.column);
-        painter = painter.fill_color(color);
-        if run.cells == run.text.chars().count() {
-            // Every letter on its cell, whatever the font says.
-            let mut x = x;
-            let mut stretch = String::new();
-            let mut start = x;
-            for ch in run.text.chars() {
-                if ch == ' ' {
-                    if !stretch.is_empty() {
-                        painter = painter.fill_text(&stretch, start, y + cell_height / 2.0);
-                        stretch.clear();
-                    }
-                } else {
-                    if stretch.is_empty() {
-                        start = x;
-                    }
-                    stretch.push(ch);
-                }
-                x += cell_width;
-            }
-            if !stretch.is_empty() {
-                painter = painter.fill_text(&stretch, start, y + cell_height / 2.0);
-            }
-        } else {
-            painter = painter.fill_text(&run.text, x, y + cell_height / 2.0);
-        }
-        let width = cell_width * run.cells as f32;
-        if run.underline {
-            painter = painter.fill_rect(x, y + cell_height - 2.0, width, 1.0);
-        }
-        if run.strike {
-            painter = painter.fill_rect(x, y + cell_height / 2.0, width, 1.0);
-        }
-    }
-    painter
 }

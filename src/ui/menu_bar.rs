@@ -17,8 +17,7 @@ use super::shortcuts::Command;
 use crate::store::Appearance;
 
 /// Sets the menus, made again when the appearance changes (its check
-/// marks) or the terminal takes or gives up the keyboard (its Copy and
-/// Paste). Other desktops keep their windows' menu bars hidden with the
+/// marks). Other desktops keep their windows' menu bars hidden with the
 /// title bar, and their keys are the keymap's alone.
 pub fn install(shell: Shell) {
     if os() != Os::MacOs {
@@ -26,12 +25,11 @@ pub fn install(shell: Shell) {
     }
     effect(move || {
         let appearance = shell.appearance.get();
-        let terminal = shell.terminal_focused.get();
-        set_application_menu(menus(shell, appearance, terminal));
+        set_application_menu(menus(shell, appearance));
     });
 }
 
-pub(crate) fn menus(shell: Shell, appearance: Appearance, terminal: bool) -> Vec<MenuItem> {
+pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
     use Command::*;
     let item = |command: Command| command_item(shell, command);
     let check = |command: Command, on: bool| item(command).checked(on);
@@ -62,7 +60,7 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance, terminal: bool) -> Vec
                 item(SaveFile),
             ],
         ),
-        MenuItem::submenu("Edit", edit_menu(shell, terminal)),
+        MenuItem::submenu("Edit", edit_menu(shell)),
         MenuItem::submenu(
             "View",
             [
@@ -124,32 +122,17 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance, terminal: bool) -> Vec
     ]
 }
 
-/// The text commands, which the focused field carries out. While the
-/// terminal has the keyboard, Copy and Paste are its own: its hidden input
-/// holds no text to copy, and a paste goes to the shell as one.
-fn edit_menu(shell: Shell, terminal: bool) -> Vec<MenuItem> {
-    let (copy, paste) = if terminal {
-        (
-            MenuItem::new("Copy").shortcut("mod+c").on_select(|| {
-                super::terminal_view::copy_selection();
-            }),
-            MenuItem::new("Paste").shortcut("mod+v").on_select(|| {
-                super::terminal_view::paste_clipboard();
-            }),
-        )
-    } else {
-        (
-            MenuItem::role(MenuRole::Copy),
-            MenuItem::role(MenuRole::Paste),
-        )
-    };
+/// The text commands, which the focused field carries out. In the
+/// terminal Copy takes the text selected in it and Paste goes to the shell
+/// (NSH's terminal keeps the keyboard in an input that lets both through).
+fn edit_menu(shell: Shell) -> Vec<MenuItem> {
     vec![
         MenuItem::role(MenuRole::Undo),
         MenuItem::role(MenuRole::Redo),
         MenuItem::separator(),
         MenuItem::role(MenuRole::Cut),
-        copy,
-        paste,
+        MenuItem::role(MenuRole::Copy),
+        MenuItem::role(MenuRole::Paste),
         MenuItem::role(MenuRole::SelectAll),
         // The rows' Select All: ⌘A picks them where no text has the
         // keyboard; the item above is the text's.

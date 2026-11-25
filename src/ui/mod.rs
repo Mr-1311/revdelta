@@ -10,6 +10,7 @@ mod demo;
 pub mod dialogs;
 pub mod diff_ruler;
 pub mod files_panel;
+pub mod find_bar;
 pub mod history_panel;
 pub mod icons;
 pub mod kit;

@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use super::icons::Icon;
 use super::kit::{
     Clip, Entry, ROW, ROW_BAR, Size, Tone, btn, c, checkbox_row, chip, empty_state, field, icon,
-    item, line, list_row, mono, status_badge, sub, tip, tok, with_menu,
+    item, line, list_row, mono, shrinking_chip, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
 use super::state::{BranchPromptKind, SyncKind, Ws};
@@ -75,6 +75,9 @@ fn now() -> i64 {
 
 /// Height of one commit in the history list.
 const COMMIT_ROW: f32 = 48.0;
+/// The least of a commit's subject that shows beside its ref chips: they
+/// shrink first.
+const SUBJECT_MIN: f32 = 96.0;
 
 /// Where the line through the commits runs, from the list's edge.
 const RAIL_X: f32 = 19.0;
@@ -237,12 +240,15 @@ fn commit_row(
             "muted-foreground"
         }))
         .bg(c(if head { "row-active-border" } else { "sidebar" }));
-    let shown_refs = commit.refs.iter().take(2).map(|name| {
+    // One chip (a branch or a tag before a remote's branch), the others
+    // counted beside it and named in its hint: the sidebar is narrow, and
+    // the subject keeps its room. Short of it, the chip shrinks first.
+    let shown_ref = commit.refs.first().map(|name| {
         let (name, color) = ref_style(name);
-        chip(name, color)
+        shrinking_chip(name, color)
     });
-    let more_refs = (commit.refs.len() > 2).then(|| {
-        let names: Vec<String> = commit.refs[2..]
+    let more_refs = (commit.refs.len() > 1).then(|| {
+        let names: Vec<String> = commit.refs[1..]
             .iter()
             .map(|name| ref_style(name).0)
             .collect();
@@ -278,6 +284,8 @@ fn commit_row(
                         .child(
                             line(commit.subject.clone())
                                 .flex_1()
+                                // A few words, before any chip.
+                                .min_w(px(SUBJECT_MIN))
                                 .text_sm()
                                 .font_weight(FontWeight::NORMAL)
                                 .style_when(
@@ -285,7 +293,7 @@ fn commit_row(
                                     |s| s.font_weight(FontWeight::MEDIUM),
                                 ),
                         )
-                        .children(shown_refs)
+                        .child(shown_ref)
                         .child(more_refs),
                 )
                 .child(

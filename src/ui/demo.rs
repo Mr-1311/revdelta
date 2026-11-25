@@ -114,6 +114,13 @@ fn step_once(shell: Shell, step: &str) {
             ws.schedule_search(false);
         }
         "search-next" => ws.step_search(true),
+        // Opens the find bar over the shown file with a query; with
+        // `find-replace`, its replace field too.
+        "find" | "find-replace" => {
+            super::find_bar::open(ws, name == "find-replace");
+            ws.find.query.set(argument.to_string());
+        }
+        "find-next" => super::find_bar::step(ws, true),
         "mode" => ws.toggle_diff_mode(),
         "whole" => ws.toggle_whole_file(),
         "branch" => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),

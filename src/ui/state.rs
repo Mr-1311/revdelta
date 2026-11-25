@@ -237,7 +237,7 @@ pub struct SearchState {
     pub all_names: Signal<bool>,
     /// Bumped to scroll the results back to the top.
     pub scroll_top: Signal<u64>,
-    /// The field, for ⌘P.
+    /// The field, for ⇧⌘F.
     pub field: ElementRef,
     cancel: Stored<Arc<AtomicBool>>,
     generation: Stored<u64>,
@@ -358,6 +358,8 @@ pub struct Ws {
     /// The folder the terminal's shell runs in; a new project starts a new one.
     pub terminal_cwd: Signal<Option<PathBuf>>,
     pub search: SearchState,
+    /// The find bar over the main pane's file.
+    pub find: super::find_bar::FindState,
     /// The Stats tab's filters, history and numbers.
     pub stats: super::stats_panel::StatsState,
     reveal: Stored<Option<Reveal>>,
@@ -433,6 +435,7 @@ impl Ws {
                 cancel: stored(Arc::new(AtomicBool::new(false))),
                 generation: stored(0),
             },
+            find: super::find_bar::FindState::new(),
             stats: super::stats_panel::StatsState::new(),
             reveal: stored(None),
             dialog: signal(None),
@@ -645,6 +648,13 @@ impl Ws {
             .with(|rich| rich.as_ref().map(|rich| rich.session.clone()))
     }
 
+    /// What the find bar has the rich editor's document mark, while a
+    /// Markdown file shows in it.
+    pub fn rich_marks(self) -> Option<super::find_bar::RichMarks> {
+        self.rich
+            .with(|rich| rich.as_ref().map(|rich| rich.marks.clone()))
+    }
+
     fn shows_rich(self) -> bool {
         self.look() == Some(Look::Rich)
     }
@@ -732,6 +742,7 @@ impl Ws {
         if let Some((text, unwritable)) = changed {
             self.follow_editor(&text, unwritable);
         }
+        super::find_bar::rich_edited(self);
     }
 
     /// Switches a Markdown file between its text and the rich editor (or
@@ -2341,7 +2352,7 @@ impl Ws {
     }
 
     /// Moves focus into the editor the open file shows in.
-    fn focus_editor(self) {
+    pub fn focus_editor(self) {
         if self.shows_rich() {
             if let Some(api) = self.rich_editor.api::<RichEditorApi>() {
                 api.focus();
@@ -2377,7 +2388,12 @@ impl Ws {
             search.case_sensitive = options.case_sensitive;
             search.whole_word = options.whole_word;
             search.regex = options.regex;
-            self.editor_search.set(Some(search));
+            // The project search's matches show: the find bar's query
+            // would mark others.
+            batch(|| {
+                self.find.open.set(false);
+                self.editor_search.set(Some(search));
+            });
         }
         api.set_selections(vec![EditorSelection::new(
             EditorPosition::new(line, start),

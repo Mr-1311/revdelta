@@ -335,6 +335,29 @@ pub fn chip(label: impl Into<SharedString>, color: &'static str) -> View {
         )
 }
 
+/// A [`chip`] that gives way when its row is short of room: it shrinks to
+/// a few letters with an ellipsis, its whole label in a hint while cut.
+pub fn shrinking_chip(label: impl Into<SharedString>, color: &'static str) -> View {
+    let label: SharedString = label.into();
+    let clip = Clip::new();
+    let chip = view()
+        .flex_row()
+        .flex_shrink(1.0)
+        .min_w(px(28.0))
+        .overflow_hidden()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(move || tok(color).opacity(0.14))
+        .child(
+            clip.line(label.clone())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(color)),
+        );
+    clip.tip(chip, label, None)
+}
+
 /// The small tinted square that says how a file changed.
 pub fn status_badge(letter: &'static str, color: &'static str) -> View {
     view()

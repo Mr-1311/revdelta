@@ -69,7 +69,6 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
                 item(ShowHistory),
                 item(ShowSearch),
                 item(ShowStats),
-                item(FindInProject),
                 sep(),
                 item(ToggleDiffMode),
                 item(ToggleSoftWrap),
@@ -138,6 +137,18 @@ fn edit_menu(shell: Shell) -> Vec<MenuItem> {
         // The rows' Select All: ⌘A picks them where no text has the
         // keyboard; the item above is the text's.
         MenuItem::new(Command::PickAll.title()).on_select(move || Command::PickAll.run(shell)),
+        MenuItem::separator(),
+        MenuItem::submenu(
+            "Find",
+            [
+                command_item(shell, Command::Find),
+                command_item(shell, Command::FindAndReplace),
+                command_item(shell, Command::FindNext),
+                command_item(shell, Command::FindPrevious),
+                MenuItem::separator(),
+                command_item(shell, Command::FindInProject),
+            ],
+        ),
     ]
 }
 

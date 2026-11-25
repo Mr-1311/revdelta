@@ -2001,3 +2001,222 @@ fn how_long_ago_shows_the_full_date_on_hover() {
     ui.app.hover("text:just now").unwrap();
     ui.app.wait_for(&format!("text:{full}")).unwrap();
 }
+
+// --- The find bar ----------------------------------------------------------------
+
+fn found(ui: &mut Ui) -> super::find_bar::Found {
+    ui.ws(|ws| ws.find.found.get_untracked())
+}
+
+#[test]
+fn find_in_a_file_counts_steps_and_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "fruit.txt", "apple\nbanana apple\ncherry Apple\n");
+    let mut ui = open(&root);
+    open_file(&mut ui, &root.join("fruit.txt"));
+    ui.until("the editor mounts", |ws| {
+        ws.editor.api::<EditorApi>().is_some()
+    });
+
+    // ⌘F with a file shown opens the bar over it, not the Search tab.
+    ui.key("mod+f");
+    ui.app.wait_for("id:find-bar").unwrap();
+    assert_ne!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Search);
+    ui.type_into("id:find-field", "apple");
+    // Any case: three, the first selected.
+    ui.until("the matches are counted", |ws| {
+        ws.find.found.with(|f| f.count == 3 && f.current == Some(0))
+    });
+    ui.app.wait_for("text:1 of 3").unwrap();
+
+    // ↵ goes to the next, ⇧↵ back, ⌘G on.
+    ui.key("enter");
+    ui.until("the next match", |ws| {
+        ws.find.found.with(|f| f.current == Some(1))
+    });
+    ui.key("shift+enter");
+    ui.until("the previous match", |ws| {
+        ws.find.found.with(|f| f.current == Some(0))
+    });
+    ui.key("mod+g");
+    ui.until("⌘G goes on", |ws| {
+        ws.find.found.with(|f| f.current == Some(1))
+    });
+    let selected = ui.ws(|ws| ws.editor.api::<EditorApi>().unwrap().selected_text());
+    assert_eq!(selected, "apple");
+
+    // Match case leaves "Apple" out.
+    ui.press("label:Match Case");
+    ui.until("the count drops", |ws| ws.find.found.with(|f| f.count == 2));
+
+    // A query that is no regular expression says so.
+    ui.press("label:Regular Expression");
+    ui.ws(|ws| ws.find.query.set("(".into()));
+    ui.until("the error shows", |ws| {
+        ws.find.found.with(|f| f.error.is_some())
+    });
+    ui.app.wait_for("text:Invalid").unwrap();
+
+    // Esc closes it, the marks with it.
+    ui.ws(|ws| ws.find.query.set("apple".into()));
+    ui.ws(|ws| ws.find.field.focus());
+    ui.key("escape");
+    ui.app.wait_for_gone("id:find-bar", PATIENCE).unwrap();
+    assert!(!ui.ws(|ws| ws.find.open.get_untracked()));
+    assert_eq!(found(&mut ui), Default::default());
+}
+
+#[test]
+fn replace_all_changes_the_file_as_one_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "let x = 1;\nlet y = x + x;\n");
+    let mut ui = open(&root);
+    open_file(&mut ui, &root.join("a.txt"));
+    ui.until("the editor mounts", |ws| {
+        ws.editor.api::<EditorApi>().is_some()
+    });
+    ui.key("alt+mod+f");
+    ui.app.wait_for("id:replace-field").unwrap();
+    ui.press("label:Whole Word");
+    ui.type_into("id:find-field", "x");
+    ui.until("the matches are counted", |ws| {
+        ws.find.found.with(|f| f.count == 3)
+    });
+    ui.type_into("id:replace-field", "count");
+    // One replaced, then the rest.
+    ui.press("id:replace-one");
+    ui.until("one is replaced", |ws| ws.find.found.with(|f| f.count == 2));
+    assert!(ui.ws(|ws| ws.is_dirty()));
+    ui.press("id:replace-all");
+    ui.until("all are replaced", |ws| {
+        ws.find.found.with(|f| f.count == 0)
+    });
+    let text = ui.ws(|ws| ws.editor.api::<EditorApi>().unwrap().value());
+    assert_eq!(text, "let count = 1;\nlet y = count + count;\n");
+    assert_eq!(ui.ws(|ws| ws.editor_value()), text.as_str());
+    ui.app.wait_for("text:No results").unwrap();
+    // Undo takes the edit back, as typing's.
+    ui.ws(|ws| {
+        ws.editor
+            .api::<EditorApi>()
+            .unwrap()
+            .run(nsh_base::EditorCommand::Undo)
+    });
+    ui.until("undo brings two back", |ws| {
+        ws.find.found.with(|f| f.count == 2)
+    });
+}
+
+#[test]
+fn find_without_a_file_searches_the_project_and_shift_find_always_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    let mut ui = open(&root);
+    // Nothing shows: ⌘F is the project search.
+    ui.key("mod+f");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Search);
+    assert!(!ui.ws(|ws| ws.find.open.get_untracked()));
+    ui.app.wait_for("id:search-field").unwrap();
+
+    // With a file open, ⇧⌘F goes to the project search all the same.
+    ui.press("id:tab-files");
+    open_file(&mut ui, &root.join("a.txt"));
+    ui.key("shift+mod+f");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Search);
+    ui.app.wait_for("id:search-field").unwrap();
+    assert!(!ui.ws(|ws| ws.find.open.get_untracked()));
+}
+
+#[test]
+fn find_in_a_diff_counts_and_marks_the_line() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one apple\ntwo\nthree\nfour\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "one apple\ntwo apples\nthree\nfour apple\n");
+    let mut ui = open(&root);
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("a.txt"));
+    ui.until("the diff shows", |ws| {
+        ws.diff_view.api::<DiffViewApi>().is_some()
+    });
+    ui.key("mod+f");
+    ui.app.wait_for("id:find-bar").unwrap();
+    // A diff is read-only: no replace.
+    assert_eq!(ui.app.screen().count("id:find-toggle-replace").unwrap(), 0);
+    ui.type_into("id:find-field", "apple");
+    // "one apple" unchanged, "two apples" and "four apple" added.
+    ui.until("the matches are counted", |ws| {
+        ws.find.found.with(|f| f.count == 3 && f.current == Some(0))
+    });
+    ui.app.wait_for("text:1 of 3").unwrap();
+    let marked = |ui: &mut Ui| {
+        ui.ws(|ws| {
+            ws.diff_view
+                .api::<DiffViewApi>()
+                .unwrap()
+                .selected_lines()
+                .map(|r| (r.side, r.start))
+        })
+    };
+    assert_eq!(marked(&mut ui), Some((nsh_base::DiffSide::New, 0)));
+    ui.key("enter");
+    ui.until("the next match", |ws| {
+        ws.find.found.with(|f| f.current == Some(1))
+    });
+    assert_eq!(marked(&mut ui), Some((nsh_base::DiffSide::New, 1)));
+    ui.key("shift+mod+g");
+    ui.key("shift+mod+g");
+    ui.until("back round to the last", |ws| {
+        ws.find.found.with(|f| f.current == Some(2))
+    });
+    ui.press("id:find-close");
+    ui.app.wait_for_gone("id:find-bar", PATIENCE).unwrap();
+    assert_eq!(marked(&mut ui), None);
+}
+
+#[test]
+fn find_in_the_rich_editor_marks_selects_and_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "README.md", "# Cats\n\nCats and **cats**.\n");
+    let mut ui = open(&root);
+    open_file(&mut ui, &root.join("README.md"));
+    ui.until("the rich editor opens", |ws| ws.rich_session().is_some());
+    ui.key("mod+f");
+    ui.app.wait_for("id:find-bar").unwrap();
+    ui.type_into("id:find-field", "cats");
+    ui.until("the matches are counted", |ws| {
+        ws.find.found.with(|f| f.count == 3 && f.current == Some(0))
+    });
+    let selected = |ui: &mut Ui| {
+        ui.ws(|ws| {
+            let state = ws.rich_session().unwrap().state();
+            let (from, to) = (state.selection().from(), state.selection().to());
+            state.doc().text_between(from, to, None, None)
+        })
+    };
+    assert_eq!(selected(&mut ui), "Cats");
+    ui.key("enter");
+    ui.key("enter");
+    ui.until("the bold one", |ws| {
+        ws.find.found.with(|f| f.current == Some(2))
+    });
+    assert_eq!(selected(&mut ui), "cats");
+
+    ui.ws(|ws| ws.find.replacing.set(true));
+    ui.type_into("id:replace-field", "Dogs");
+    ui.press("id:replace-all");
+    ui.until("all are replaced", |ws| {
+        ws.find.found.with(|f| f.count == 0)
+    });
+    assert_eq!(rich_text(&mut ui), "Dogs|Dogs and Dogs.");
+    assert!(ui.ws(|ws| ws.is_dirty()));
+    assert_eq!(
+        ui.ws(|ws| ws.editor_value()),
+        "# Dogs\n\nDogs and **Dogs**.\n"
+    );
+}

@@ -27,6 +27,8 @@ use super::state::Ws;
 #[derive(Clone)]
 pub struct RichDoc {
     pub session: EditorSession,
+    /// What the find bar has the document mark.
+    pub marks: super::find_bar::RichMarks,
     /// The text the document was read from.
     source: SharedString,
     /// What that document writes as. Writing normalizes the Markdown, so
@@ -48,13 +50,17 @@ impl RichDoc {
         let format = MarkdownFormat::default();
         let doc = format.parse(&schema, text).ok()?;
         let read_as = format.serialize(&doc).ok()?;
-        // Markdown shortcuts, and pastes and copies as Markdown.
+        // Markdown shortcuts, and pastes and copies as Markdown; the find
+        // bar's marks.
+        let marks = super::find_bar::RichMarks::default();
         let mut plugins = markdown(Default::default());
         plugins.extend(manager.plugins());
+        plugins.push(marks.plugin());
         let state =
             EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).ok()?;
         Some(Self {
             session: EditorSession::new(state, NodeViews::new()),
+            marks,
             source: text.clone(),
             read_as,
         })

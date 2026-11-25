@@ -56,7 +56,7 @@ test("names the refs a commit row has no room for", async () => {
 
 test("searches names and text", async () => {
   const app = await open(".", window);
-  await app.keyboard.press("mod+f");
+  await app.keyboard.press("shift+mod+f");
   await app.type("id:search-field", "hello");
   await app.waitFor("id:search-file-0");
   await app.keyboard.press("down");

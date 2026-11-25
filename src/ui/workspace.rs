@@ -22,8 +22,8 @@ use super::shell::Shell;
 use super::state::{Look, Tab, Ws};
 use super::tab_strip::{self, TITLE_BAR};
 use super::{
-    changes_panel, dialogs, diff_ruler, files_panel, history_panel, markdown_view, new_tab,
-    search_panel, stats_panel,
+    changes_panel, dialogs, diff_ruler, files_panel, find_bar, history_panel, markdown_view,
+    new_tab, search_panel, stats_panel,
 };
 use crate::app::{Shown, display_name, is_markdown, language_for};
 use crate::store::{Appearance, Store};
@@ -501,6 +501,7 @@ fn main_pane(ws: Ws) -> View {
                 .style_when(move || stats.get(), |s| s.hidden())
                 .child(dynamic(move || history_panel::commit_bar(ws)))
                 .child(dynamic(move || file_bar(ws)))
+                .child(find_bar::bar(ws))
                 .child(dynamic(move || content(ws))),
         )
         .child(when(move || stats.get(), move || stats_panel::page(ws)))
@@ -577,7 +578,10 @@ fn file_editor(ws: Ws) -> AnyElement {
                 .font_family(Some(mono()))
                 .font_size(px(13.0))
                 .line_height(px(20.0))
-                .search(move || ws.editor_search.get())
+                .search(move || find_bar::editor_search(ws))
+                .on_search_change(move |found: &nsh_base::EditorSearchResult| {
+                    find_bar::editor_found(ws, found)
+                })
                 .on_change(move |value: &SharedString| ws.editor_changed(value))
                 .flex_1()
                 .into_element(),
@@ -613,7 +617,7 @@ fn diff_pane(ws: Ws) -> AnyElement {
                             .soft_wrap(move || ws.soft_wrap.get())
                             .font_family(Some(mono()))
                             .font_size(px(12.5))
-                            .line_height(px(20.0))
+                            .line_height(px(find_bar::DIFF_LINE_HEIGHT))
                             .styles(diff_styles())
                             .classes(diff_classes())
                             .on_line_number_press(move |line: &nsh_base::DiffLine| {
@@ -621,7 +625,10 @@ fn diff_pane(ws: Ws) -> AnyElement {
                                     ws.edit_at_line(line.line as usize);
                                 }
                             })
-                            .on_scroll(move |e: &nsh_base::DiffViewEvent| ruler.scrolled(e))
+                            .on_scroll(move |e: &nsh_base::DiffViewEvent| {
+                                ruler.scrolled(e);
+                                ws.find.diff_scrolled(e);
+                            })
                             .on_hunk_bounds_change(move |bounds: &Vec<nsh_base::DiffHunkBounds>| {
                                 ruler.moved(ws, bounds)
                             })
@@ -634,13 +641,17 @@ fn diff_pane(ws: Ws) -> AnyElement {
 }
 
 /// Keeps the line numbers, change signs, hunk headers and file headers out
-/// of a text selection, so a copy holds the code alone.
+/// of a text selection, so a copy holds the code alone; lets selected
+/// lines' text show through their tint.
 fn diff_classes() -> nsh_base::DiffViewClasses {
     let mut classes = nsh_base::DiffViewClasses::default();
     let none = || Some(SharedString::from("select-none"));
     classes.gutter = none();
     classes.separator = none();
     classes.file_header = none();
+    // The tint of selected lines (the find bar's match too) lies over the
+    // text: the theme's opaque selection color would hide it.
+    classes.line_selected = Some("opacity-40".into());
     classes
 }
 
@@ -1183,7 +1194,8 @@ fn placeholder(ws: Ws) -> View {
             view()
                 .gap_2()
                 .child(shortcut("⌘1 – ⌘5", "Sidebar tabs"))
-                .child(shortcut("⌘F", "Search files and text"))
+                .child(shortcut("⇧⌘F", "Search in project"))
+                .child(shortcut("⌘F", "Find in file"))
                 .child(shortcut("⌥⌘↓", "Next changed file"))
                 .child(shortcut("F7", "Next change in the file"))
                 .child(shortcut("⌘E", "Edit file / back to diff"))

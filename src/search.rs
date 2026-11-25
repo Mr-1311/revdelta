@@ -119,7 +119,7 @@ pub fn search(
 }
 
 /// The regular expression that finds `query` in text.
-fn text_pattern(query: &str, options: Options) -> Result<Regex, String> {
+pub fn text_pattern(query: &str, options: Options) -> Result<Regex, String> {
     let mut pattern = if options.regex {
         query.to_string()
     } else {

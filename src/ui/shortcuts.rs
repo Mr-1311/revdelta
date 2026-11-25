@@ -4,6 +4,7 @@
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
+use super::find_bar;
 use super::shell::Shell;
 use super::state::{BranchPromptKind, SyncKind, Tab};
 use crate::store::Appearance;
@@ -23,6 +24,11 @@ pub enum Command {
     ShowHistory,
     ShowSearch,
     ShowStats,
+    /// The find bar over the shown file; the project search without one.
+    Find,
+    FindAndReplace,
+    FindNext,
+    FindPrevious,
     FindInProject,
     ToggleDiffMode,
     NextChange,
@@ -48,7 +54,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 42] = [
+    pub const ALL: [Command; 46] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -69,6 +75,10 @@ impl Command {
         Command::ShowHistory,
         Command::ShowSearch,
         Command::ShowStats,
+        Command::Find,
+        Command::FindAndReplace,
+        Command::FindNext,
+        Command::FindPrevious,
         Command::FindInProject,
         Command::ToggleDiffMode,
         Command::NextChange,
@@ -116,7 +126,11 @@ impl Command {
             Command::ShowHistory => "mod+3",
             Command::ShowSearch => "mod+4",
             Command::ShowStats => "mod+5",
-            Command::FindInProject => "mod+f",
+            Command::Find => "mod+f",
+            Command::FindAndReplace => "alt+mod+f",
+            Command::FindNext => "mod+g",
+            Command::FindPrevious => "shift+mod+g",
+            Command::FindInProject => "shift+mod+f",
             Command::ToggleDiffMode => "mod+\\",
             Command::NextChange => "f7",
             Command::PreviousChange => "shift+f7",
@@ -124,7 +138,9 @@ impl Command {
             Command::PreviousFile => "mod+alt+up",
             Command::Commit => "mod+enter",
             Command::NewBranch => "mod+b",
-            Command::Fetch => "shift+mod+f",
+            // ⇧⌘F is Find in Project's, as in editors; ⇧⌘T fetches in
+            // GitHub Desktop too.
+            Command::Fetch => "shift+mod+t",
             Command::Pull => "shift+mod+l",
             Command::Push => "shift+mod+p",
             Command::SaveFile => "mod+s",
@@ -172,7 +188,11 @@ impl Command {
             Command::ShowHistory => "History",
             Command::ShowSearch => "Search",
             Command::ShowStats => "Stats",
-            Command::FindInProject => "Find in Project",
+            Command::Find => "Find…",
+            Command::FindAndReplace => "Find and Replace…",
+            Command::FindNext => "Find Next",
+            Command::FindPrevious => "Find Previous",
+            Command::FindInProject => "Find in Project…",
             Command::ToggleDiffMode => "Toggle Split / Unified Diff",
             Command::NextChange => "Next Change",
             Command::PreviousChange => "Previous Change",
@@ -226,10 +246,15 @@ impl Command {
             Command::ShowFiles => ws.set_tab(Tab::Files),
             Command::ShowHistory => ws.set_tab(Tab::History),
             Command::ShowStats => ws.set_tab(Tab::Stats),
-            Command::ShowSearch | Command::FindInProject => {
+            Command::ShowSearch => {
                 ws.focus_search();
                 ws.search.field.focus();
             }
+            Command::Find => find_bar::open(ws, false),
+            Command::FindAndReplace => find_bar::open(ws, true),
+            Command::FindNext => find_bar::step(ws, true),
+            Command::FindPrevious => find_bar::step(ws, false),
+            Command::FindInProject => find_bar::focus_project_search(ws),
             Command::ToggleDiffMode => ws.toggle_diff_mode(),
             Command::NextChange => ws.step_hunk(true),
             Command::PreviousChange => ws.step_hunk(false),
@@ -277,6 +302,8 @@ pub fn bind(shell: Shell) {
             command,
             Command::NextChange
                 | Command::PreviousChange
+                | Command::FindNext
+                | Command::FindPrevious
                 | Command::NextFile
                 | Command::PreviousFile
         );

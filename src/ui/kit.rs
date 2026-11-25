@@ -8,8 +8,9 @@ use std::time::Duration;
 use nsh_base::{
     alert_dialog, context_menu, input, menu, menu_item, menu_separator, submenu, theme, tooltip,
 };
-use nsh_core::element::{Image, StyleRefinement};
+use nsh_core::element::{Image, Reactive, StyleRefinement};
 use nsh_core::prelude::*;
+use nsh_core::{Affinity, TextGeometry, TextPosition};
 
 use super::icons::Icon;
 
@@ -74,23 +75,33 @@ pub fn tip_toward<E: Interactive>(
     placement: Placement,
 ) -> E {
     let text_: SharedString = text_.into();
-    element.tooltip(
-        tooltip()
-            .placement(placement)
-            .offset(px(6.0))
-            .delay(500.0)
-            .child(
-                view()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(5.0))
-                    .bg(c("popover"))
-                    .border_1()
-                    .border_color(c("border"))
-                    .shadow_md()
-                    .child(text(text_).text_xs().text_color(c("popover-foreground"))),
-            ),
-    )
+    element.tooltip(bubble(Reactive::Static(text_), placement, || false))
+}
+
+/// The hint's bubble, saying `content`; none while `disabled`. Long
+/// paths wrap rather than run past the window.
+fn bubble(
+    content: Reactive<SharedString>,
+    placement: Placement,
+    disabled: impl Fn() -> bool + 'static,
+) -> nsh_base::TooltipElement {
+    tooltip()
+        .placement(placement)
+        .offset(px(6.0))
+        .delay(500.0)
+        .disabled(disabled)
+        .child(
+            view()
+                .max_w(px(560.0))
+                .px_2()
+                .py_1()
+                .rounded(px(5.0))
+                .bg(c("popover"))
+                .border_1()
+                .border_color(c("border"))
+                .shadow_md()
+                .child(text(content).text_xs().text_color(c("popover-foreground"))),
+        )
 }
 
 /// How a button looks.
@@ -384,12 +395,123 @@ pub fn list_row(selected: impl Fn() -> bool + Clone + 'static) -> View {
         .cursor(Cursor::Pointer)
 }
 
-/// A one-line text that shrinks with an ellipsis.
+/// A one-line text that shrinks with an ellipsis, and shows all of itself
+/// in a hint while it is cut short.
 pub fn line(content: impl IntoReactive<SharedString>) -> Text {
+    let content = content.into_reactive();
+    let clip = Clip::new();
+    clip.tip(clip.line(content.clone()), content, None)
+}
+
+/// A one-line text that shrinks with an ellipsis and has no hint of its
+/// own: inside something whose hint already says it all.
+pub fn bare_line(content: impl IntoReactive<SharedString>) -> Text {
     text(content)
         .number_of_lines(1)
         .flex_shrink(1.0)
         .min_w(px(0.0))
+}
+
+/// Whether one-line texts are cut short with an ellipsis, as their layout
+/// says. The platform's text engine tells each time a text is laid out
+/// anew (its content or its width changed), so nothing is measured per
+/// frame, and a row of a long list costs a signal. One clip can watch
+/// several texts (a file's name and its folder) for one hint over them.
+#[derive(Clone, Copy)]
+pub struct Clip {
+    /// One bit per text it watches, set while that text is cut short.
+    cut: Signal<u64>,
+    /// The bit of the next text it watches.
+    next: Stored<u32>,
+}
+
+impl Clip {
+    pub fn new() -> Self {
+        Self {
+            cut: signal(0),
+            next: stored(0),
+        }
+    }
+
+    /// Whether a text it watches is cut short now.
+    pub fn is_cut(self) -> bool {
+        self.cut.get() != 0
+    }
+
+    /// A [`bare_line`] it watches.
+    pub fn line(self, content: impl IntoReactive<SharedString>) -> Text {
+        let content = content.into_reactive();
+        self.watch(bare_line(content.clone()), content)
+    }
+
+    /// `text_`, whose whole text is `content`, telling the clip whether
+    /// its end is cut off: for a text of spans (a search hit's marks).
+    pub fn watch(self, text_: Text, content: impl IntoReactive<SharedString>) -> Text {
+        let content = content.into_reactive();
+        let bit = self.next.with(|next| {
+            let bit = 1u64 << (*next).min(63);
+            *next += 1;
+            bit
+        });
+        let cut = self.cut;
+        text_.on_text_layout(move |geometry: &TextGeometry| {
+            let short = untracked(|| cut_short(geometry, &content.get()));
+            let was = cut.get_untracked();
+            let now = if short { was | bit } else { was & !bit };
+            if now != was {
+                cut.set(now);
+            }
+        })
+    }
+
+    /// `element` with a hint of `full` while a text it watches is cut
+    /// short. With `hint`, the hint it has anyway, it always has one: `full`
+    /// above `hint` while cut, `hint` alone otherwise.
+    pub fn tip<E: Interactive>(
+        self,
+        element: E,
+        full: impl IntoReactive<SharedString>,
+        hint: Option<&'static str>,
+    ) -> E {
+        let full = full.into_reactive();
+        let content = match hint {
+            None => full,
+            Some(hint) => Reactive::Bound(Rc::new(move || {
+                if self.is_cut() {
+                    SharedString::from(format!("{}\n{hint}", full.get()))
+                } else {
+                    SharedString::from(hint)
+                }
+            })),
+        };
+        let always = hint.is_some();
+        element.tooltip(bubble(content, Placement::Bottom, move || {
+            !always && !self.is_cut()
+        }))
+    }
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether the laid-out `geometry` of a one-line text of `content` leaves
+/// some of it out.
+fn cut_short(geometry: &TextGeometry, content: &str) -> bool {
+    let units = content.encode_utf16().count() as u32;
+    let lines = geometry.lines();
+    let Some(last) = lines.last() else {
+        return false;
+    };
+    // The platform's engines end the line before what the ellipsis stands
+    // for; one that lays all of it out on its line (the headless tests')
+    // puts its end past the line's box instead.
+    last.end < units
+        || geometry
+            .caret_rect(TextPosition::new(units, Affinity::Downstream))
+            .is_some_and(|caret| caret.origin.x > last.x + last.width + Points(0.5))
 }
 
 /// A quiet, centered placeholder: an icon, a line and an optional detail.

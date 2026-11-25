@@ -18,7 +18,7 @@ use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
-use super::kit::{Size as BtnSize, Tone, btn, c, icon, icon_button};
+use super::kit::{Size as BtnSize, Tone, btn, c, icon, icon_button, line};
 use super::state::Ws;
 use crate::app::display_name;
 use crate::terminal::{Pty, PtyEvent};
@@ -354,15 +354,13 @@ fn header(ws: Ws, session: Session) -> View {
         .child(icon(Icon::SquareTerminal, 13.0, c("muted-foreground")))
         .child(text("Terminal").text_xs().font_weight(FontWeight::MEDIUM))
         .child(
-            text(move || {
+            line(move || {
                 session
                     .title
                     .get()
                     .unwrap_or_else(|| session.cwd.with(|cwd| display_name(cwd)).into())
             })
             .flex_1()
-            .min_w(px(0.0))
-            .number_of_lines(1)
             .text_xs()
             .text_color(c("muted-foreground")),
         )

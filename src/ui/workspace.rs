@@ -14,9 +14,9 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block, empty_state,
-    icon, icon_button, line, mono, row_icon, spacer, tip, tip_toward, tok, toolbar, toolbar_end,
-    toolbar_start,
+    Clip, Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block,
+    empty_state, icon, icon_button, mono, row_icon, spacer, tip, tip_toward, tok, toolbar,
+    toolbar_end, toolbar_start,
 };
 use super::shell::Shell;
 use super::state::{Look, Tab, Ws};
@@ -245,6 +245,9 @@ pub fn menu_button(
     hint: &'static str,
     entries: impl Fn() -> Vec<Entry> + 'static,
 ) -> AnyElement {
+    let label = label.into_reactive();
+    // A label cut short shows whole above the hint.
+    let clip = Clip::new();
     let trigger = view()
         .flex_row()
         .items_center()
@@ -256,14 +259,15 @@ pub fn menu_button(
         .cursor(Cursor::Pointer)
         .child(row_icon(which, c("muted-foreground")))
         .child(
-            line(label)
+            clip.line(label.clone())
                 .max_w(px(240.0))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(c("foreground")),
         )
         .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")));
-    tip(view().child(dropdown(trigger, entries)), hint).into_element()
+    clip.tip(view().child(dropdown(trigger, entries)), label, Some(hint))
+        .into_element()
 }
 
 /// "Reveal in Finder", or what the system's file manager is called.
@@ -703,7 +707,10 @@ pub fn path_label(ws: Ws, path: &Path) -> View {
         .parent()
         .map(|dir| dir.display().to_string())
         .filter(|dir| !dir.is_empty());
-    view()
+    // The folder or the name cut short: the hint shows the whole path.
+    let clip = Clip::new();
+    let full = rel.display().to_string();
+    let label = view()
         .flex_row()
         .items_center()
         .flex_shrink(1.0)
@@ -714,17 +721,18 @@ pub fn path_label(ws: Ws, path: &Path) -> View {
             c("muted-foreground"),
         ))
         .child(dir.map(|dir| {
-            line(format!("{dir}/"))
+            clip.line(format!("{dir}/"))
                 .flex_shrink(1000.0)
                 .text_size(px(13.0))
                 .text_color(c("muted-foreground"))
         }))
         .child(
-            line(name)
+            clip.line(name)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(c("foreground")),
-        )
+        );
+    clip.tip(label, full, None)
 }
 
 /// The diff and wrap switches, shared by every toolbar that shows text.

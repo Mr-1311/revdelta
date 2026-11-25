@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use super::changes_panel::file_menu_items;
 use super::icons::Icon;
 use super::kit::{
-    Clickable as _, ROW, Size, Toggled as _, Tone, btn, c, count_pill, empty_state, icon,
+    Clickable as _, Clip, ROW, Size, Toggled as _, Tone, btn, c, count_pill, empty_state, icon,
     icon_button, line, list_row, mono, row_icon, tip, tok, with_menu,
 };
 use super::state::{Hit, Tab, Ws};
@@ -415,8 +415,10 @@ fn name_row(ws: Ws, ix: usize) -> Option<AnyElement> {
         t.font_weight(FontWeight::BOLD)
             .text_color(c("row-active-border"))
     };
-    let base_text = marked(&base, &marks(split..name.rel.len()), bold);
-    let dir_text = marked(&dir, &marks(0..dir.len()), bold);
+    // The name or its folder cut short: the hint shows the whole path.
+    let clip = Clip::new();
+    let base_text = clip.watch(marked(&base, &marks(split..name.rel.len()), bold), base);
+    let dir_text = clip.watch(marked(&dir, &marks(0..dir.len()), bold), dir.clone());
     let (menu_path, rel) = (name.path.clone(), name.rel.clone());
     let row = list_row(selected)
         .pl(px(10.0))
@@ -430,27 +432,31 @@ fn name_row(ws: Ws, ix: usize) -> Option<AnyElement> {
             c("muted-foreground"),
         ))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap_1p5()
-                .overflow_hidden()
-                .child(
-                    base_text
-                        .number_of_lines(1)
-                        .text_sm()
-                        .text_color(c("foreground")),
-                )
-                .child((!dir.is_empty()).then(|| {
-                    dir_text
-                        .number_of_lines(1)
-                        .flex_shrink(1.0)
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .text_color(c("muted-foreground"))
-                })),
+            clip.tip(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        base_text
+                            .number_of_lines(1)
+                            .text_sm()
+                            .text_color(c("foreground")),
+                    )
+                    .child((!dir.is_empty()).then(|| {
+                        dir_text
+                            .number_of_lines(1)
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(c("muted-foreground"))
+                    })),
+                name.rel.clone(),
+                None,
+            ),
         );
     Some(
         with_menu(row, move || {
@@ -473,6 +479,8 @@ fn file_group(ws: Ws, ix: usize) -> Option<AnyElement> {
     };
     let path = file.path.clone();
     let (menu_path, rel) = (file.path.clone(), file.rel.clone());
+    // The name or its folder cut short: the hint shows the whole path.
+    let clip = Clip::new();
     let row = view()
         .flex_row()
         .items_center()
@@ -506,19 +514,23 @@ fn file_group(ws: Ws, ix: usize) -> Option<AnyElement> {
             c("muted-foreground"),
         ))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .ml_0p5()
-                .gap_1p5()
-                .overflow_hidden()
-                .child(line(base).text_sm().font_weight(FontWeight::MEDIUM))
-                .child(
-                    (!dir.is_empty())
-                        .then(|| line(dir).text_xs().text_color(c("muted-foreground"))),
-                ),
+            clip.tip(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .ml_0p5()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(clip.line(base).text_sm().font_weight(FontWeight::MEDIUM))
+                    .child(
+                        (!dir.is_empty())
+                            .then(|| clip.line(dir).text_xs().text_color(c("muted-foreground"))),
+                    ),
+                file.rel.clone(),
+                None,
+            ),
         )
         .child(count_pill(file.lines.len().to_string()));
     Some(
@@ -546,7 +558,12 @@ fn line_row(ws: Ws, file_ix: usize, line_ix: usize) -> Option<AnyElement> {
             .text_color(c("foreground"))
             .bg(move || tok("yellow").opacity(0.35))
     };
-    let preview = marked(&found.preview, &found.ranges, mark);
+    // A line cut short shows whole in the hint.
+    let clip = Clip::new();
+    let preview = clip.watch(
+        marked(&found.preview, &found.ranges, mark),
+        found.preview.clone(),
+    );
     Some(
         list_row(selected)
             .pl(px(26.0))
@@ -566,13 +583,17 @@ fn line_row(ws: Ws, file_ix: usize, line_ix: usize) -> Option<AnyElement> {
                     .text_color(c("muted-foreground")),
             )
             .child(
-                preview
-                    .number_of_lines(1)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_xs()
-                    .font_family(mono())
-                    .text_color(move || tok("foreground").opacity(0.85)),
+                clip.tip(
+                    preview
+                        .number_of_lines(1)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .font_family(mono())
+                        .text_color(move || tok("foreground").opacity(0.85)),
+                    found.preview.trim().to_string(),
+                    None,
+                ),
             )
             .into_element(),
     )

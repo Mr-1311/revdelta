@@ -14,7 +14,7 @@ use nsh_base::plot::{
 use nsh_core::element::{RowAccessor, RowText, Rows};
 use nsh_core::prelude::*;
 
-use super::kit::{c, line as one_line, row_icon, tip, tok};
+use super::kit::{bare_line, c, row_icon, tip, tok};
 use super::state::{Tab, Ws};
 use super::stats_panel::{compact, grouped, plural};
 use crate::app::Shown;
@@ -716,7 +716,7 @@ pub(super) fn authors_card(ws: Ws, s: &Summary) -> View {
         let share = f64::from(a.commits) / f64::from(max);
         let name = a.name.clone();
         let row = bar_row(
-            one_line(a.name.clone())
+            bare_line(a.name.clone())
                 .text_size(px(12.5))
                 .text_color(c("card-foreground")),
             view()
@@ -805,7 +805,7 @@ pub(super) fn hotspots_card(ws: Ws, s: &Summary) -> View {
                 c("muted-foreground"),
             ))
             .child(
-                one_line(name)
+                bare_line(name)
                     .flex_shrink(0.0)
                     .max_w(relative(0.7))
                     .text_size(px(12.5))
@@ -818,7 +818,7 @@ pub(super) fn hotspots_card(ws: Ws, s: &Summary) -> View {
                     }),
             )
             .child(dir.map(|dir| {
-                one_line(dir)
+                bare_line(dir)
                     .text_size(px(11.5))
                     .text_color(c("muted-foreground"))
             }));
@@ -947,7 +947,7 @@ pub(super) fn kinds_card(s: &Summary) -> View {
                 .py(px(5.0))
                 .child(swatch)
                 .child(
-                    one_line(name.clone())
+                    bare_line(name.clone())
                         .flex_1()
                         .text_size(px(12.5))
                         .font_family(super::kit::mono())

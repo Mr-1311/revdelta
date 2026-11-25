@@ -8,8 +8,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Clickable as _, Entry, ROW, Size, Tone, btn, c, checkbox_row, count_pill, empty_state, field,
-    icon, icon_button, item, line, list_row, row_icon, status_badge, tip, tok, with_menu,
+    Clickable as _, Clip, Entry, ROW, Size, Tone, btn, c, checkbox_row, count_pill, empty_state,
+    field, icon, icon_button, item, line, list_row, row_icon, status_badge, tip, tok, with_menu,
 };
 use super::state::{Ws, active_index};
 use super::workspace::{open_externally, reveal, reveal_label};
@@ -302,6 +302,8 @@ fn repo_row(ws: Ws, ix: usize) -> Option<AnyElement> {
         })
     });
     let active = move || active.get();
+    // The name and the branch, either cut short, show whole in the hint.
+    let clip = Clip::new();
     let row = list_row(active)
         .pl(px(10.0))
         .pr_3()
@@ -326,7 +328,7 @@ fn repo_row(ws: Ws, ix: usize) -> Option<AnyElement> {
             },
         ))
         .child(
-            line(repo.name.clone())
+            clip.line(repo.name.clone())
                 .flex_1()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
@@ -346,13 +348,20 @@ fn repo_row(ws: Ws, ix: usize) -> Option<AnyElement> {
                 .gap_1()
                 .child(icon(Icon::GitBranch, 12.0, c("muted-foreground")))
                 .child(
-                    line(format!("{branch}{sync}"))
+                    clip.line(format!("{branch}{sync}"))
                         .text_xs()
                         .text_color(c("muted-foreground")),
                 ),
         )
         .child(count_pill(changed.to_string()));
-    Some(tip(row, "Show this repository's changes and commit to it").into_element())
+    Some(
+        clip.tip(
+            row,
+            format!("{} · {branch}{sync}", repo.name),
+            Some("Show this repository's changes and commit to it"),
+        )
+        .into_element(),
+    )
 }
 
 fn section_header(ws: Ws, ix: usize, staged: bool, count: usize) -> Option<AnyElement> {
@@ -482,6 +491,8 @@ fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<Any
             }))
     };
     let clicked = selection.clone();
+    // The name or its folder cut short: the hint shows the whole path.
+    let (clip, full_path) = (Clip::new(), entry.path.clone());
     let row = list_row(selected)
         .group()
         .pl(px(10.0))
@@ -496,26 +507,32 @@ fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<Any
         .on_click(move |press: &PressEvent| ws.click_change(clicked.clone(), press.modifiers))
         .child(status_badge(letter, color))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap_1p5()
-                .overflow_hidden()
-                .child(
-                    line(name)
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .style_when(open, |s| s.font_weight(FontWeight::MEDIUM))
-                        .text_color(if deleted {
-                            c("muted-foreground")
-                        } else {
-                            c("foreground")
-                        })
-                        .style_when(move || deleted, |s| s.line_through()),
-                )
-                .child(dir.map(|dir| line(dir).text_xs().text_color(c("muted-foreground")))),
+            clip.tip(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        clip.line(name)
+                            .text_sm()
+                            .font_weight(FontWeight::NORMAL)
+                            .style_when(open, |s| s.font_weight(FontWeight::MEDIUM))
+                            .text_color(if deleted {
+                                c("muted-foreground")
+                            } else {
+                                c("foreground")
+                            })
+                            .style_when(move || deleted, |s| s.line_through()),
+                    )
+                    .child(
+                        dir.map(|dir| clip.line(dir).text_xs().text_color(c("muted-foreground"))),
+                    ),
+                full_path,
+                None,
+            ),
         )
         // Row buttons show on hover and on picked rows, leaving the rest
         // of the width to long names.

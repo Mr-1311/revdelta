@@ -1904,3 +1904,100 @@ fn the_menu_bar_runs_a_command_once_per_keystroke() {
     ui.app.idle(Duration::from_millis(100)).ok();
     assert_eq!(ui.ws(|ws| ws.split.get_untracked()), !split);
 }
+
+#[test]
+fn a_name_cut_short_shows_its_whole_path_on_hover() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    let long = "scratch/issue-2/a-name-long-enough-to-be-cut-short-in-the-sidebar-of-the-window.md";
+    write(&root, long, "one\n");
+    write(&root, "b.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, long, "two\n");
+    write(&root, "b.txt", "two\n");
+    let mut ui = open(&root);
+
+    // The hint says the whole path, the folder and the name together.
+    ui.app.wait_for(&format!("id:change-u-{long}")).unwrap();
+    assert_eq!(ui.app.screen().count(&format!("text:{long}")).unwrap(), 0);
+    let name = long.rsplit_once('/').unwrap().1;
+    ui.app.hover(&format!("text:{name}")).unwrap();
+    ui.app.wait_for(&format!("text:{long}")).unwrap();
+
+    // A name that fits has none.
+    ui.app.hover("text:b.txt").unwrap();
+    ui.app.idle(Duration::from_millis(900)).ok();
+    assert!(!ui.app.screen().shows(&format!("text:{long}")));
+    assert_eq!(ui.app.screen().count("text:b.txt").unwrap(), 1);
+}
+
+#[test]
+fn pressing_the_open_commit_folds_its_files_away() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    write(&root, "b.txt", "bee\n");
+    commit_all(&root, "two files");
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.until("the history loads", |ws| ws.history.with(|h| h.len() == 2));
+    ui.app.wait_for("id:commit-chevron-0-closed").unwrap();
+    let shown_hash = |ui: &mut Ui| {
+        ui.ws(|ws| match ws.shown.get_untracked() {
+            Some(Shown::Commit { hash, .. }) => Some(hash),
+            _ => None,
+        })
+    };
+
+    // The first press opens the commit with its files under it.
+    ui.press("id:commit-0");
+    ui.app
+        .wait_for("id:commit-files >> id:commit-file-b.txt")
+        .unwrap();
+    ui.app.wait_for("id:commit-chevron-0-open").unwrap();
+    let hash = shown_hash(&mut ui);
+    assert!(hash.is_some());
+
+    // The next folds them away; the commit stays shown.
+    ui.press("id:commit-0");
+    ui.app.wait_for("id:commit-chevron-0-closed").unwrap();
+    assert!(!ui.app.screen().shows("id:commit-files"));
+    assert_eq!(shown_hash(&mut ui), hash);
+
+    // And the next brings them back.
+    ui.press("id:commit-0");
+    ui.app
+        .wait_for("id:commit-files >> id:commit-file-b.txt")
+        .unwrap();
+    ui.app.wait_for("id:commit-chevron-0-open").unwrap();
+
+    // Folded, another commit still opens with its files out.
+    ui.press("id:commit-0");
+    ui.app.wait_for("id:commit-chevron-0-closed").unwrap();
+    ui.press("id:commit-1");
+    ui.app.wait_for("id:commit-chevron-1-open").unwrap();
+    ui.app
+        .wait_for("id:commit-files >> id:commit-file-a.txt")
+        .unwrap();
+    assert!(!ui.app.screen().shows("id:commit-file-b.txt"));
+    ui.app.wait_for("id:commit-chevron-0-closed").unwrap();
+}
+
+#[test]
+fn how_long_ago_shows_the_full_date_on_hover() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.until("the history loads", |ws| ws.history.with(|h| h.len() == 1));
+    let when = ui.ws(|ws| ws.history.with_untracked(|h| h[0].timestamp));
+    let full = crate::app::full_date(when);
+    assert!(!ui.app.screen().shows(&format!("text:{full}")));
+    ui.app.wait_for("text:just now").unwrap();
+    ui.app.hover("text:just now").unwrap();
+    ui.app.wait_for(&format!("text:{full}")).unwrap();
+}

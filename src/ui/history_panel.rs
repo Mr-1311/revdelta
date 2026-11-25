@@ -8,13 +8,13 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, ROW, ROW_BAR, Size, Tone, btn, c, checkbox_row, chip, empty_state, field, icon, item,
-    line, list_row, mono, status_badge, sub, tip, tok, with_menu,
+    Clip, Entry, ROW, ROW_BAR, Size, Tone, btn, c, checkbox_row, chip, empty_state, field, icon,
+    item, line, list_row, mono, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
 use super::state::{BranchPromptKind, SyncKind, Ws};
 use super::workspace::menu_button;
-use crate::app::{Shown, relative_time};
+use crate::app::{Shown, full_date, relative_time};
 use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::{Commit, CommitFile};
@@ -34,6 +34,36 @@ fn ref_style(name: &str) -> (String, &'static str) {
     } else {
         (name.to_string(), "cyan")
     }
+}
+
+/// "6m ago" for `timestamp`, with the full date and time in its hint.
+fn age(timestamp: i64, now: i64) -> Text {
+    tip(
+        text(relative_time(timestamp, now))
+            .flex_none()
+            .text_xs()
+            .text_color(c("muted-foreground")),
+        full_date(timestamp),
+    )
+}
+
+/// A commit's author and how long ago it was made, on one line: the name
+/// gives way first.
+fn author_age(author: String, timestamp: i64, now: i64) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .gap(px(4.0))
+        .child(line(author).text_xs().text_color(c("muted-foreground")))
+        .child(
+            text("·")
+                .flex_none()
+                .text_xs()
+                .text_color(c("muted-foreground")),
+        )
+        .child(age(timestamp, now))
 }
 
 fn now() -> i64 {
@@ -176,6 +206,8 @@ fn commit_row(
         )
     });
     let selected = move || selected.get();
+    // Its files show under it, unless folded away.
+    let expanded = move || selected() && !ws.commit_files_folded.get();
     let target = (repo.clone(), commit.hash.clone(), commit.subject.clone());
     let head = commit
         .refs
@@ -229,7 +261,7 @@ fn commit_row(
         .label(commit.subject.clone())
         .on_press(move || {
             let (repo, hash, subject) = target.clone();
-            ws.open_commit(repo, hash, subject)
+            ws.press_commit(repo, hash, subject)
         })
         .child(rail)
         .child(dot)
@@ -267,17 +299,27 @@ fn commit_row(
                                 .font_family(mono())
                                 .text_color(c("muted-foreground")),
                         )
-                        .child(
-                            line(format!(
-                                "{} · {}",
-                                commit.author,
-                                relative_time(commit.timestamp, now)
-                            ))
-                            .text_xs()
-                            .text_color(c("muted-foreground")),
-                        ),
+                        .child(author_age(commit.author.clone(), commit.timestamp, now)),
                 ),
-        );
+        )
+        // Whether its files are out; a press on the row folds them.
+        .child(dynamic(move || {
+            icon(
+                if expanded() {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                12.0,
+                c("muted-foreground"),
+            )
+            .ml_1()
+            .opacity(0.8)
+            .test_id(&format!(
+                "commit-chevron-{ix}-{}",
+                if expanded() { "open" } else { "closed" }
+            ))
+        }));
     with_menu(row, move || commit_menu(ws, repo.clone(), commit.clone())).into_element()
 }
 
@@ -292,7 +334,7 @@ fn commit_files(ws: Ws, repo: PathBuf, hash: String, last: bool) -> AnyElement {
         )
     });
     dynamic(move || {
-        if !open.get() {
+        if !open.get() || ws.commit_files_folded.get() {
             return None;
         }
         let files = ws.commit_files.with(|files| {
@@ -353,6 +395,8 @@ fn commit_file_row(ws: Ws, file: CommitFile) -> View {
             )
     });
     let pressed = path.clone();
+    // The name or its folder cut short: the hint shows the whole path.
+    let clip = Clip::new();
     list_row(selected)
         .h(px(26.0))
         .pl(px(32.0))
@@ -378,26 +422,32 @@ fn commit_file_row(ws: Ws, file: CommitFile) -> View {
         })
         .child(status_badge(letter, color))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap_1p5()
-                .overflow_hidden()
-                .child(
-                    line(name)
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .style_when(selected, |s| s.font_weight(FontWeight::MEDIUM))
-                        .text_color(if deleted {
-                            c("muted-foreground")
-                        } else {
-                            c("foreground")
-                        })
-                        .style_when(move || deleted, |s| s.line_through()),
-                )
-                .child(dir.map(|dir| line(dir).text_xs().text_color(c("muted-foreground")))),
+            clip.tip(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        clip.line(name)
+                            .text_sm()
+                            .font_weight(FontWeight::NORMAL)
+                            .style_when(selected, |s| s.font_weight(FontWeight::MEDIUM))
+                            .text_color(if deleted {
+                                c("muted-foreground")
+                            } else {
+                                c("foreground")
+                            })
+                            .style_when(move || deleted, |s| s.line_through()),
+                    )
+                    .child(
+                        dir.map(|dir| clip.line(dir).text_xs().text_color(c("muted-foreground"))),
+                    ),
+                path,
+                None,
+            ),
         )
         .child(counts)
 }
@@ -486,13 +536,7 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
         history
             .iter()
             .find(|commit| commit.hash == hash)
-            .map(|commit| {
-                format!(
-                    "{} · {}",
-                    commit.author,
-                    relative_time(commit.timestamp, now())
-                )
-            })
+            .map(|commit| (commit.author.clone(), commit.timestamp))
     });
     let checkout = (repo.clone(), hash.clone());
     let branch_from = (repo.clone(), hash.clone());
@@ -561,8 +605,8 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
                                         ),
                                         "Copy Full Hash",
                                     ))
-                                    .child(details.map(|details| {
-                                        line(details).text_xs().text_color(c("muted-foreground"))
+                                    .child(details.map(|(author, timestamp)| {
+                                        author_age(author, timestamp, now())
                                     })),
                             ),
                     ),

@@ -341,6 +341,9 @@ pub struct Ws {
     pub history_more: Signal<bool>,
     /// The files of the commit last opened from the history.
     pub commit_files: Signal<Option<CommitFiles>>,
+    /// Whether the open commit's files are folded away under its row: it
+    /// stays shown, and the list past it is in reach again.
+    pub commit_files_folded: Signal<bool>,
     pub branch_prompt: Signal<Option<BranchPrompt>>,
     pub branch_name: Signal<String>,
     /// Whether the tag being named is pushed once it is made.
@@ -407,6 +410,7 @@ impl Ws {
             history: signal(Vec::new()),
             history_more: signal(false),
             commit_files: signal(None),
+            commit_files_folded: signal(false),
             branch_prompt: signal(None),
             branch_name: signal(String::new()),
             tag_push: signal(true),
@@ -1916,16 +1920,31 @@ impl Ws {
         }
     }
 
+    /// A press on a commit of the history: the open one folds its files
+    /// away or shows them again, another one opens with its files out.
+    pub fn press_commit(self, repo: PathBuf, hash: String, subject: String) {
+        if self.is_open_commit(&repo, &hash) {
+            self.commit_files_folded.update(|folded| *folded = !*folded);
+        } else {
+            self.open_commit(repo, hash, subject);
+        }
+    }
+
+    /// Whether commit `hash` of `repo` is the one shown.
+    fn is_open_commit(self, repo: &Path, hash: &str) -> bool {
+        matches!(
+            self.shown.get_untracked(),
+            Some(Shown::Commit { repo: r, hash: h, .. }) if r == repo && h == hash
+        )
+    }
+
     /// Opens a commit from the history, with its first file, reading its
     /// files first when they are not known yet.
     pub fn open_commit(self, repo: PathBuf, hash: String, subject: String) {
-        let open = matches!(
-            self.shown.get_untracked(),
-            Some(Shown::Commit { repo: r, hash: h, .. }) if r == repo && h == hash
-        );
-        if open {
+        if self.is_open_commit(&repo, &hash) {
             return;
         }
+        self.commit_files_folded.set(false);
         let known = self.commit_files.with_untracked(|files| {
             files
                 .as_ref()

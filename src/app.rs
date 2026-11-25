@@ -210,11 +210,29 @@ pub fn relative_time(timestamp: i64, now: i64) -> String {
     }
 }
 
+/// The full local date and time of `timestamp` (Unix seconds), with the
+/// machine's offset from UTC, for the hint over a "how long ago" label:
+/// `2026-11-25 14:32:05 +03:00`.
+pub fn full_date(timestamp: i64) -> String {
+    full_date_in(timestamp, &chrono::Local)
+}
+
+/// [`full_date`] in `zone`.
+fn full_date_in<Tz: chrono::TimeZone>(timestamp: i64, zone: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    zone.timestamp_opt(timestamp, 0)
+        .earliest()
+        .map(|at| at.format("%Y-%m-%d %H:%M:%S %:z").to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{is_markdown, matches_filter, relative_time, tab_titles, tilde_path};
+    use super::{full_date_in, is_markdown, matches_filter, relative_time, tab_titles, tilde_path};
 
     #[test]
     fn tabs_of_the_same_name_show_their_parents() {
@@ -247,6 +265,17 @@ mod tests {
         for name in ["page.mdx", "md", "notes.txt", "markdown"] {
             assert!(!is_markdown(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn full_dates_show_the_zone_offset() {
+        let at = 1_795_606_325; // 2026-11-25 11:32:05 UTC
+        let utc = chrono::FixedOffset::east_opt(0).unwrap();
+        let istanbul = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        let new_york = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        assert_eq!(full_date_in(at, &utc), "2026-11-25 11:32:05 +00:00");
+        assert_eq!(full_date_in(at, &istanbul), "2026-11-25 14:32:05 +03:00");
+        assert_eq!(full_date_in(at, &new_york), "2026-11-25 06:32:05 -05:00");
     }
 
     #[test]

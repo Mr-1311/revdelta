@@ -53,6 +53,7 @@ fn step_once(shell: Shell, step: &str) {
         "changes" => ws.set_tab(Tab::Changes),
         "files" => ws.set_tab(Tab::Files),
         "history" => ws.set_tab(Tab::History),
+        "stats" => ws.set_tab(Tab::Stats),
         "change" => {
             let index = argument.parse().unwrap_or(0);
             if let Some(selection) = ws.change_selections().into_iter().nth(index) {

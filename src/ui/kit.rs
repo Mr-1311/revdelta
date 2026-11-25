@@ -63,10 +63,20 @@ pub fn row_icon(which: Icon, color: impl IntoReactive<AdaptiveColor>) -> Image {
 
 /// A short hint over `element` on hover.
 pub fn tip<E: Interactive>(element: E, text_: impl Into<SharedString>) -> E {
+    tip_toward(element, text_, Placement::Bottom)
+}
+
+/// `tip`, on the given side: beside a button at the window's edge, where
+/// one below would cover its neighbors.
+pub fn tip_toward<E: Interactive>(
+    element: E,
+    text_: impl Into<SharedString>,
+    placement: Placement,
+) -> E {
     let text_: SharedString = text_.into();
     element.tooltip(
         tooltip()
-            .placement(Placement::Bottom)
+            .placement(placement)
             .offset(px(6.0))
             .delay(500.0)
             .child(

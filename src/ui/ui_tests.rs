@@ -1113,6 +1113,30 @@ fn searching_names_and_text_and_stepping_through() {
 }
 
 #[test]
+fn the_stats_tab_shows_its_page_in_place_of_the_diff() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "two\n");
+    let mut ui = open(&root);
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("a.txt"));
+    ui.key("mod+5");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Stats);
+    ui.app.wait_for("id:stats-page").unwrap();
+    // Back on Changes the diff shows again, as it was.
+    ui.press("id:tab-changes");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Changes);
+    ui.app.wait_for_gone("id:stats-page", PATIENCE).unwrap();
+    assert_eq!(ui.shown_path().as_deref(), Some("a.txt"));
+    // The rail's icon opens it as ⌘5 does.
+    ui.press("id:tab-stats");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Stats);
+    ui.app.wait_for("id:stats-page").unwrap();
+}
+
+#[test]
 fn shortcuts_switch_tabs_and_step_through_files() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

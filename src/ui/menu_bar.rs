@@ -68,6 +68,7 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
                 item(ShowFiles),
                 item(ShowHistory),
                 item(ShowSearch),
+                item(ShowStats),
                 item(FindInProject),
                 sep(),
                 item(ToggleDiffMode),

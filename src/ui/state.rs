@@ -44,6 +44,7 @@ pub enum Tab {
     Files,
     History,
     Search,
+    Stats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

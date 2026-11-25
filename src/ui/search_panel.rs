@@ -178,6 +178,7 @@ pub fn panel(ws: Ws) -> AnyElement {
             view()
                 .flex_none()
                 .px_2()
+                .pt_1()
                 .pb_2()
                 .gap_1p5()
                 .child(field)

@@ -22,6 +22,7 @@ pub enum Command {
     ShowFiles,
     ShowHistory,
     ShowSearch,
+    ShowStats,
     FindInProject,
     ToggleDiffMode,
     NextChange,
@@ -47,7 +48,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 41] = [
+    pub const ALL: [Command; 42] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -67,6 +68,7 @@ impl Command {
         Command::ShowFiles,
         Command::ShowHistory,
         Command::ShowSearch,
+        Command::ShowStats,
         Command::FindInProject,
         Command::ToggleDiffMode,
         Command::NextChange,
@@ -113,6 +115,7 @@ impl Command {
             Command::ShowFiles => "mod+2",
             Command::ShowHistory => "mod+3",
             Command::ShowSearch => "mod+4",
+            Command::ShowStats => "mod+5",
             Command::FindInProject => "mod+f",
             Command::ToggleDiffMode => "mod+\\",
             Command::NextChange => "f7",
@@ -168,6 +171,7 @@ impl Command {
             Command::ShowFiles => "Files",
             Command::ShowHistory => "History",
             Command::ShowSearch => "Search",
+            Command::ShowStats => "Stats",
             Command::FindInProject => "Find in Project",
             Command::ToggleDiffMode => "Toggle Split / Unified Diff",
             Command::NextChange => "Next Change",
@@ -221,6 +225,7 @@ impl Command {
             Command::ShowChanges => ws.set_tab(Tab::Changes),
             Command::ShowFiles => ws.set_tab(Tab::Files),
             Command::ShowHistory => ws.set_tab(Tab::History),
+            Command::ShowStats => ws.set_tab(Tab::Stats),
             Command::ShowSearch | Command::FindInProject => {
                 ws.focus_search();
                 ws.search.field.focus();
@@ -248,7 +253,7 @@ impl Command {
                 match ws.tab.get_untracked() {
                     Tab::Changes => ws.pick_whole_section(),
                     Tab::Files => ws.pick_whole_tree(),
-                    Tab::History | Tab::Search => {}
+                    Tab::History | Tab::Search | Tab::Stats => {}
                 }
             }
             Command::ToggleTerminal => ws.toggle_terminal(),

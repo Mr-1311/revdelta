@@ -4,23 +4,26 @@
 
 use std::path::{Path, PathBuf};
 
-use nsh_base::{DiffLayout, diff_view, editor, h_resizable, resizable_panel, v_resizable};
+use nsh_base::{
+    DiffLayout, diff_view, editor, h_resizable, resizable_panel, tab, tabs, v_resizable,
+};
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{self, set_quit_mode};
-use nsh_core::geometry::size;
+use nsh_core::geometry::{Axis, size};
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
     Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block, empty_state,
-    icon, icon_button, line, mono, row_icon, spacer, tip, tok, toolbar, toolbar_end, toolbar_start,
+    icon, icon_button, line, mono, row_icon, spacer, tip, tip_toward, tok, toolbar, toolbar_end,
+    toolbar_start,
 };
 use super::shell::Shell;
 use super::state::{Look, Tab, Ws};
 use super::tab_strip::{self, TITLE_BAR};
 use super::{
     changes_panel, dialogs, diff_ruler, files_panel, history_panel, markdown_view, new_tab,
-    search_panel,
+    search_panel, stats_panel,
 };
 use crate::app::{Shown, display_name, is_markdown, language_for};
 use crate::store::{Appearance, Store};
@@ -180,17 +183,24 @@ fn pages(shell: Shell) -> AnyElement {
 
 fn project_page(ws: Ws) -> View {
     view().flex_1().min_h(px(0.0)).child(bar(ws)).child(
-        h_resizable()
+        view()
+            .flex_row()
             .flex_1()
-            .handle_style(|s| s.w(px(1.0)).bg(c("border")))
+            .min_h(px(0.0))
+            .child(rail(ws))
             .child(
-                resizable_panel()
-                    .size(px(300.0))
-                    .min_size(px(220.0))
-                    .max_size(px(600.0))
-                    .child(sidebar(ws)),
-            )
-            .child(resizable_panel().child(right_pane(ws))),
+                h_resizable()
+                    .flex_1()
+                    .handle_style(|s| s.w(px(1.0)).bg(c("border")))
+                    .child(
+                        resizable_panel()
+                            .size(px(300.0))
+                            .min_size(px(220.0))
+                            .max_size(px(600.0))
+                            .child(sidebar(ws)),
+                    )
+                    .child(resizable_panel().child(right_pane(ws))),
+            ),
     )
 }
 
@@ -310,14 +320,23 @@ pub fn open_externally(path: &Path) {
 
 // --- Sidebar ------------------------------------------------------------------
 
-const TABS: [(Tab, &str, &str, Icon); 4] = [
+/// The rail's width, and the square of each of its buttons.
+const RAIL: f32 = 46.0;
+const RAIL_BUTTON: f32 = 34.0;
+
+const TABS: [(Tab, &str, &str, Icon); 5] = [
     (Tab::Changes, "Changes", "⌘1", Icon::GitCompare),
     (Tab::Files, "Files", "⌘2", Icon::Files),
     (Tab::History, "History", "⌘3", Icon::GitCommitVertical),
     (Tab::Search, "Search", "⌘4", Icon::Search),
+    (Tab::Stats, "Stats", "⌘5", Icon::ChartColumn),
 ];
 
-fn sidebar(ws: Ws) -> View {
+/// The sidebar's tabs, as a column of icons at the window's left edge, out
+/// of the resizable sidebar: it has room for more tabs than a row across
+/// the sidebar has, and stays put as the sidebar is resized. Each icon
+/// names itself on hover; the accent bar springs to the open one.
+fn rail(ws: Ws) -> View {
     let changes = computed(move || {
         ws.repos.with(|repos| {
             repos
@@ -326,90 +345,101 @@ fn sidebar(ws: Ws) -> View {
                 .sum::<usize>()
         })
     });
-    // Only the open tab is labeled, which leaves room for all four in a
-    // narrow sidebar; the others name themselves on hover.
-    let tab = move |(tab, label, keys, which): (Tab, &'static str, &'static str, Icon)| {
-        let active = move || ws.tab.get() == tab;
-        let button = view()
-            .flex_row()
+    let item = move |(which_tab, label, keys, which): (Tab, &'static str, &'static str, Icon)| {
+        let active = move || ws.tab.get() == which_tab;
+        let button = tab()
+            .selected(active)
+            .accessibility_label(Some(label.into()))
+            .test_id(&format!("tab-{}", label.to_lowercase()))
+            .on_press(move |_: &()| ws.set_tab(which_tab))
             .items_center()
             .justify_center()
-            .gap_1p5()
-            .h(px(26.0))
-            .px_2()
-            .rounded(px(5.0))
-            // The open tab is as wide as its label and count, and the rest
-            // of the row shares out from there.
-            .style_when(active, |s| {
-                s.flex_grow(2.0)
-                    .flex_shrink_0()
-                    .basis(Length::Auto)
-                    .bg(c("segmented-active"))
-                    .shadow_sm()
-            })
-            .style_when(move || !active(), |s| s.flex_grow(1.0).min_w(px(0.0)))
-            .basis(px(0.0))
+            .size(px(RAIL_BUTTON))
+            .rounded(px(7.0))
             .cursor(Cursor::Pointer)
-            .role(AccessibilityRole::Tab)
-            .label(label)
-            .test_id(&format!("tab-{}", label.to_lowercase()))
-            .on_press(move || {
-                if tab == Tab::Search {
-                    ws.focus_search()
-                } else {
-                    ws.set_tab(tab)
-                }
-            })
-            .child(icon(which, 14.0, move || {
+            .hover(|s| s.bg(c("hover")))
+            .style_when(active, |s| s.bg(c("rail-active")))
+            .child(icon(which, 18.0, move || {
                 if active() {
                     tok("foreground")
                 } else {
                     tok("tab-foreground")
                 }
             }))
-            .child(when(active, move || {
-                text(label)
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c("foreground"))
-                    .number_of_lines(1)
-            }))
             .child(when(
-                move || tab == Tab::Changes && changes.get() > 0,
-                move || {
-                    view()
-                        .px_1p5()
-                        .rounded_full()
-                        .bg(move || tok("row-active-border").opacity(0.2))
-                        .child(
-                            text(move || changes.get().to_string())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c("row-active-border")),
-                        )
-                },
+                move || which_tab == Tab::Changes && changes.get() > 0,
+                move || count_badge(changes),
             ));
-        tip(button, format!("{label}  {keys}"))
+        // The tab takes no tooltip of its own: a view around it does.
+        tip_toward(
+            view().child(button),
+            format!("{label}  {keys}"),
+            Placement::Right,
+        )
     };
+    view()
+        .flex_none()
+        .w(px(RAIL))
+        .bg(c("rail"))
+        .border_r_1()
+        .border_color(c("border"))
+        .child(
+            tabs()
+                .orientation(Axis::Vertical)
+                .accessibility_label(Some("Sidebar".into()))
+                .items_center()
+                .gap_1()
+                .py_1p5()
+                .indicator_style(|s| {
+                    s.left(px(0.0))
+                        .w(px(2.0))
+                        .my(px(9.0))
+                        .rounded_r(px(2.0))
+                        .bg(c("row-active-border"))
+                })
+                .children(TABS.map(item)),
+        )
+}
+
+/// The number of changes on the Changes icon's corner.
+fn count_badge(changes: Memo<usize>) -> View {
+    view()
+        .absolute()
+        .top(px(1.0))
+        .right(px(-1.0))
+        .min_w(px(15.0))
+        .h(px(15.0))
+        .px(px(3.0))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(c("primary"))
+        // A ring of the rail's color parts it from the icon under it.
+        .border(px(1.5))
+        .border_color(c("rail"))
+        .pointer_events(PointerEvents::None)
+        .child(
+            text(move || match changes.get() {
+                count if count > 99 => "99+".to_string(),
+                count => count.to_string(),
+            })
+            .text_size(px(9.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c("primary-foreground")),
+        )
+}
+
+fn sidebar(ws: Ws) -> View {
     view()
         .flex_1()
         .bg(c("sidebar"))
-        .child(
-            view().flex_none().p_2().child(
-                view()
-                    .flex_row()
-                    .p(px(2.0))
-                    .gap(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(c("segmented"))
-                    .children(TABS.map(tab)),
-            ),
-        )
+        .pt_1()
         .child(dynamic(move || match ws.tab.get() {
             Tab::Changes => changes_panel::panel(ws).into_element(),
             Tab::Files => files_panel::panel(ws).into_element(),
             Tab::History => history_panel::panel(ws).into_element(),
             Tab::Search => search_panel::panel(ws).into_element(),
+            Tab::Stats => stats_panel::panel(ws).into_element(),
         }))
         .child(when(
             move || ws.tab.get() == Tab::Changes,
@@ -449,6 +479,8 @@ fn right_pane(ws: Ws) -> AnyElement {
 }
 
 fn main_pane(ws: Ws) -> View {
+    // Only a change to or from Stats, not between the other tabs.
+    let stats = computed(move || ws.tab.get() == Tab::Stats);
     view()
         .flex_1()
         .bg(c("background"))
@@ -456,9 +488,18 @@ fn main_pane(ws: Ws) -> View {
             ws.error.get().map(|error| error_banner(ws, error))
         }))
         .child(dynamic(move || history_panel::branch_prompt_bar(ws)))
-        .child(dynamic(move || history_panel::commit_bar(ws)))
-        .child(dynamic(move || file_bar(ws)))
-        .child(dynamic(move || content(ws)))
+        // The Stats tab's page covers what is shown, which stays mounted
+        // under it (the diff's scroll, the editor's undo) for coming back.
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .style_when(move || stats.get(), |s| s.hidden())
+                .child(dynamic(move || history_panel::commit_bar(ws)))
+                .child(dynamic(move || file_bar(ws)))
+                .child(dynamic(move || content(ws))),
+        )
+        .child(when(move || stats.get(), move || stats_panel::page(ws)))
 }
 
 /// What the main pane shows under its bars.
@@ -1117,6 +1158,8 @@ fn placeholder(ws: Ws) -> View {
             "Select a result to open it",
             "↑ and ↓ step through results; ↵ opens the file to edit.",
         ),
+        // Its own page covers this one.
+        Tab::Stats => ("Statistics", ""),
     };
     let which = match ws.tab.get() {
         Tab::Search => Icon::TextSearch,
@@ -1131,8 +1174,8 @@ fn placeholder(ws: Ws) -> View {
         .child(
             view()
                 .gap_2()
-                .child(shortcut("⌘1 ⌘2 ⌘3", "Changes, Files, History"))
-                .child(shortcut("⌘P", "Search files and text"))
+                .child(shortcut("⌘1 – ⌘5", "Sidebar tabs"))
+                .child(shortcut("⌘F", "Search files and text"))
                 .child(shortcut("⌥⌘↓", "Next changed file"))
                 .child(shortcut("F7", "Next change in the file"))
                 .child(shortcut("⌘E", "Edit file / back to diff"))

@@ -1,11 +1,13 @@
 //! Application data that the views render. No drawing here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::discover::discover;
 use crate::git::branch::{self, Branch};
 use crate::git::remote::{self, Remote};
-use crate::git::status::{RepoStatus, status};
+use crate::git::status::{self, RepoStatus, status};
 
 /// One repository of the open project and its last known status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,10 @@ pub struct Repo {
     pub status: RepoStatus,
     pub branches: Vec<Branch>,
     pub remotes: Vec<Remote>,
+    /// When HEAD's commit was made (Unix seconds); `None` before the first.
+    pub last_commit_time: Option<i64>,
+    /// When git last wrote `FETCH_HEAD`: the last fetch or pull, by anyone.
+    pub fetch_head: Option<SystemTime>,
     /// Set when git could not report status.
     pub error: Option<String>,
 }
@@ -98,32 +104,104 @@ pub fn matches_filter(path: &Path, query: &str) -> bool {
         .contains(&query.trim().to_lowercase())
 }
 
-/// Discovers the project's repositories and reads each one's status.
-/// Blocking: run on a background thread.
-pub fn load_repos(project: &Path) -> Vec<Repo> {
-    discover(project)
-        .into_iter()
-        .map(|path| {
-            let name = match path.strip_prefix(project) {
-                Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
-                _ => display_name(&path),
-            };
-            let (status, error) = match status(&path) {
-                Ok(status) => (status, None),
-                Err(err) => (RepoStatus::default(), Some(err.message)),
-            };
-            let branches = branch::list(&path).unwrap_or_default();
-            let remotes = remote::list(&path).unwrap_or_default();
-            Repo {
-                path,
-                name,
-                status,
-                branches,
-                remotes,
-                error,
-            }
+/// What an earlier read of each repository learned that only changes
+/// with HEAD: its head and when that commit was made.
+pub type Known = HashMap<PathBuf, (Option<String>, Option<i64>)>;
+
+/// What `repos` know that [`load_repo`] can reuse.
+pub fn known(repos: &[Repo]) -> Known {
+    repos
+        .iter()
+        .map(|repo| {
+            (
+                repo.path.clone(),
+                (repo.status.head.clone(), repo.last_commit_time),
+            )
         })
         .collect()
+}
+
+/// Discovers the project's repositories and reads each one's status.
+/// Blocking: run on a background thread.
+pub fn load_repos(project: &Path, known: &Known) -> Vec<Repo> {
+    reload_repos(project, &discover(project), known)
+}
+
+/// Reads the status of each of `paths`, repositories of `project`, a few
+/// at a time. Blocking: run on a background thread.
+pub fn reload_repos(project: &Path, paths: &[PathBuf], known: &Known) -> Vec<Repo> {
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(1, 8);
+    if paths.len() <= 1 || threads == 1 {
+        return paths
+            .iter()
+            .map(|path| load_repo(project, path, known.get(path)))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut loaded: Vec<(usize, Repo)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(paths.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let ix = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(path) = paths.get(ix) else {
+                            break mine;
+                        };
+                        mine.push((ix, load_repo(project, path, known.get(path))));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_default())
+            .collect()
+    });
+    loaded.sort_by_key(|(ix, _)| *ix);
+    loaded.into_iter().map(|(_, repo)| repo).collect()
+}
+
+/// Reads one repository of `project`. `known` is what an earlier read
+/// learned: the time of HEAD's commit is read again only when HEAD moved.
+pub fn load_repo(
+    project: &Path,
+    path: &Path,
+    known: Option<&(Option<String>, Option<i64>)>,
+) -> Repo {
+    let name = match path.strip_prefix(project) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+        _ => display_name(path),
+    };
+    let (mut status, error) = match status(path) {
+        Ok(status) => (status, None),
+        Err(err) => (RepoStatus::default(), Some(err.message)),
+    };
+    let branches = branch::list(path).unwrap_or_default();
+    let remotes = remote::list(path).unwrap_or_default();
+    if status.needs_publish() && status.head.is_some() && !remotes.is_empty() {
+        status.unpublished = status::unpublished(path).unwrap_or(0);
+    }
+    let last_commit_time = match known {
+        Some((head, time)) if *head == status.head => *time,
+        _ if status.head.is_none() => None,
+        _ => crate::git::log::last_commit_time(path).ok().flatten(),
+    };
+    let fetch_head = std::fs::metadata(path.join(".git").join("FETCH_HEAD"))
+        .and_then(|meta| meta.modified())
+        .ok();
+    Repo {
+        path: path.to_path_buf(),
+        name,
+        status,
+        branches,
+        remotes,
+        last_commit_time,
+        fetch_head,
+        error,
+    }
 }
 
 /// A program from `PATH`, or from where package managers put it: apps

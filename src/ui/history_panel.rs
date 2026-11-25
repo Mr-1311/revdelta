@@ -12,6 +12,7 @@ use super::kit::{
     item, line, list_row, mono, shrinking_chip, status_badge, sub, tip, tok, with_menu,
 };
 use super::short;
+use super::shortcuts::Command;
 use super::state::{BranchPromptKind, SyncKind, Ws};
 use super::workspace::menu_button;
 use crate::app::{Shown, full_date, relative_time};
@@ -882,36 +883,117 @@ pub fn branch_menu(ws: Ws) -> Option<AnyElement> {
     ))
 }
 
-/// Fetch, Pull and Push for the active repository; none without a
-/// remote. Pull and Push stand out when there is something to move.
+/// Fetch, Pull and Push for the selected repository; none without a
+/// remote. Pull and Push stand out when there is something to move. A
+/// branch without an upstream offers to publish instead of pushing; one
+/// whose upstream is gone, or a detached HEAD, says so instead of 0/0.
 pub fn sync_buttons(ws: Ws) -> Option<View> {
     let repo = ws.active()?;
     if repo.remotes.is_empty() {
         return None;
     }
-    let status = &repo.status;
-    let button = |kind: SyncKind, which: Icon, count: u32| {
-        let label: Option<SharedString> = match (kind, count) {
-            (SyncKind::Fetch, _) => None,
-            (SyncKind::Pull, 0) => Some("Pull".into()),
-            (SyncKind::Push, 0) => Some("Push".into()),
-            (SyncKind::Pull, n) => Some(format!("Pull {n}").into()),
-            (_, n) => Some(format!("Push {n}").into()),
-        };
-        let hint = match kind {
-            SyncKind::Fetch => "Fetch from the remote (⌘⇧F)",
-            SyncKind::Pull => "Pull, fast-forward only (⌘⇧L)",
-            SyncKind::Push => "Push the current branch (⌘⇧P)",
-        };
-        let tone = if count > 0 {
+    let status = repo.status.clone();
+    let branch = status.branch.clone().unwrap_or_default();
+    let upstream = status.upstream.clone().unwrap_or_default();
+    let remote = repo
+        .push_remote()
+        .map(|remote| remote.name.clone())
+        .unwrap_or_default();
+    // What each button reads, says over it, and whether it can be pressed.
+    let pull: (Option<SharedString>, String, bool, bool) = if status.detached {
+        (
+            Some("Pull".into()),
+            "HEAD is detached: check out a branch to pull".into(),
+            false,
+            false,
+        )
+    } else if status.needs_publish() {
+        (
+            Some("Pull".into()),
+            format!("{branch} has no upstream branch yet: publish it first"),
+            false,
+            false,
+        )
+    } else if status.upstream_gone {
+        (
+            Some("Pull".into()),
+            format!("{upstream} is gone from the remote"),
+            false,
+            false,
+        )
+    } else {
+        (
+            Some(match status.behind {
+                0 => "Pull".into(),
+                n => format!("Pull {n}").into(),
+            }),
+            Command::Pull.hint("Pull, fast-forward only"),
+            true,
+            status.behind > 0,
+        )
+    };
+    let push: (Option<SharedString>, String, bool, bool) = if status.detached {
+        (
+            Some("Push".into()),
+            "HEAD is detached: check out a branch to push".into(),
+            false,
+            false,
+        )
+    } else if status.needs_publish() {
+        (
+            Some(match status.unpublished {
+                0 => "Publish Branch".into(),
+                n => format!("Publish {n}").into(),
+            }),
+            Command::Push.hint(&format!("Publish {branch} to {remote}")),
+            true,
+            true,
+        )
+    } else if status.upstream_gone {
+        (
+            Some("Push".into()),
+            Command::Push.hint(&format!(
+                "{upstream} is gone from the remote: pushing makes it again"
+            )),
+            true,
+            false,
+        )
+    } else {
+        (
+            Some(match status.ahead {
+                0 => "Push".into(),
+                n => format!("Push {n}").into(),
+            }),
+            Command::Push.hint("Push the current branch"),
+            true,
+            status.ahead > 0,
+        )
+    };
+    let fetch = (
+        None,
+        Command::Fetch.hint("Fetch from the remote"),
+        true,
+        false,
+    );
+    let path = repo.path.clone();
+    let button = move |kind: SyncKind,
+                       which: Icon,
+                       (label, hint, enabled, stands_out): (
+        Option<SharedString>,
+        String,
+        bool,
+        bool,
+    )| {
+        let tone = if stands_out {
             Tone::Primary
         } else {
             Tone::Ghost
         };
-        let busy = move || ws.syncing.get() == Some(kind);
+        let (busy_path, idle_path) = (path.clone(), path.clone());
+        let busy = move || ws.sync_state(&busy_path) == Some(kind);
         tip(
             btn(tone, Size::Small, Some(which), label, move || ws.sync(kind))
-                .disabled(move || ws.syncing.get().is_some())
+                .disabled(move || !enabled || ws.sync_state(&idle_path).is_some())
                 .label(match kind {
                     SyncKind::Fetch => "Fetch",
                     SyncKind::Pull => "Pull",
@@ -921,6 +1003,14 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
             hint,
         )
     };
+    let warning = status.upstream_gone.then(|| {
+        tip(
+            view()
+                .px_1()
+                .child(icon(Icon::TriangleAlert, 14.0, c("yellow"))),
+            format!("{upstream} is gone from the remote"),
+        )
+    });
     Some(
         view()
             .flex_row()
@@ -929,8 +1019,9 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
             .p(px(2.0))
             .rounded(px(7.0))
             .bg(move || tok("secondary").opacity(0.6))
-            .child(button(SyncKind::Fetch, Icon::RefreshCw, 0))
-            .child(button(SyncKind::Pull, Icon::ArrowDownToLine, status.behind))
-            .child(button(SyncKind::Push, Icon::ArrowUpFromLine, status.ahead)),
+            .child(warning)
+            .child(button(SyncKind::Fetch, Icon::RefreshCw, fetch))
+            .child(button(SyncKind::Pull, Icon::ArrowDownToLine, pull))
+            .child(button(SyncKind::Push, Icon::ArrowUpFromLine, push)),
     )
 }

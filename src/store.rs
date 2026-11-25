@@ -1,5 +1,6 @@
 //! Remembered projects, kept as JSON in the OS config directory.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ pub struct Store {
     pub terminal_open: bool,
     pub terminal_height: f32,
     pub appearance: Appearance,
+    /// Each project's selected repository, for a project of several.
+    pub selected_repo: HashMap<PathBuf, PathBuf>,
 }
 
 impl Default for Store {
@@ -40,6 +43,7 @@ impl Default for Store {
             terminal_open: false,
             terminal_height: 260.,
             appearance: Appearance::System,
+            selected_repo: HashMap::new(),
         }
     }
 }
@@ -82,6 +86,7 @@ impl Store {
     pub fn forget(&mut self, project: &Path) {
         self.projects.retain(|known| known != project);
         self.open_tabs.retain(|open| open != project);
+        self.selected_repo.remove(project);
         if self.last_project.as_deref() == Some(project) {
             self.last_project = None;
         }
@@ -144,5 +149,25 @@ mod tests {
         // Older files without the field follow the system.
         let store: Store = serde_json::from_str("{}").unwrap();
         assert_eq!(store.appearance, Appearance::System);
+    }
+
+    #[test]
+    fn selected_repositories_round_trip_and_default_to_none() {
+        let store: Store = serde_json::from_str(r#"{"projects": ["/p"]}"#).unwrap();
+        assert!(store.selected_repo.is_empty());
+        let mut store = store;
+        store
+            .selected_repo
+            .insert(PathBuf::from("/p"), PathBuf::from("/p/beta"));
+        let text = serde_json::to_string(&store).unwrap();
+        let back: Store = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.selected_repo
+                .get(Path::new("/p"))
+                .map(PathBuf::as_path),
+            Some(Path::new("/p/beta"))
+        );
+        store.forget(Path::new("/p"));
+        assert!(store.selected_repo.is_empty());
     }
 }

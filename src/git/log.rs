@@ -51,6 +51,12 @@ pub fn log(repo: &Path, skip: usize, limit: usize) -> Result<Vec<Commit>> {
 
 /// The files `hash` changed, in git's order (a merge: against its first
 /// parent).
+/// When HEAD's commit was made (Unix seconds); `None` before the first.
+pub fn last_commit_time(repo: &Path) -> Result<Option<i64>> {
+    let out = super::run_allowing(repo, &["log", "-1", "--format=%ct"], &[0, 128])?;
+    Ok(out.trim().parse().ok())
+}
+
 pub fn commit_files(repo: &Path, hash: &str) -> Result<Vec<CommitFile>> {
     let show = |what: &str| {
         run(
@@ -149,6 +155,21 @@ fn parse_commit(record: &str) -> Option<Commit> {
 mod tests {
     use super::*;
     use crate::git::testing::{commit_all, repo, write};
+
+    #[test]
+    fn last_commit_time_is_none_before_the_first_commit() {
+        let dir = repo();
+        let root = dir.path();
+        assert_eq!(last_commit_time(root).unwrap(), None);
+        write(root, "a.txt", "one\n");
+        commit_all(root, "init");
+        let at = last_commit_time(root).unwrap().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((now - at).abs() < 120, "{at} vs {now}");
+    }
 
     #[test]
     fn lists_a_commits_files_with_counts() {

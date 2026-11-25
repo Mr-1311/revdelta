@@ -39,6 +39,8 @@ pub enum Command {
     NewBranch,
     NewTag,
     Fetch,
+    /// Fetches every repository of the project.
+    FetchAll,
     Pull,
     Push,
     SaveFile,
@@ -54,7 +56,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 46] = [
+    pub const ALL: [Command; 47] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -89,6 +91,7 @@ impl Command {
         Command::NewBranch,
         Command::NewTag,
         Command::Fetch,
+        Command::FetchAll,
         Command::Pull,
         Command::Push,
         Command::SaveFile,
@@ -141,6 +144,7 @@ impl Command {
             // ⇧⌘F is Find in Project's, as in editors; ⇧⌘T fetches in
             // GitHub Desktop too.
             Command::Fetch => "shift+mod+t",
+            Command::FetchAll => "alt+shift+mod+t",
             Command::Pull => "shift+mod+l",
             Command::Push => "shift+mod+p",
             Command::SaveFile => "mod+s",
@@ -174,6 +178,28 @@ impl Command {
         )
     }
 
+    /// The keystroke as hints show it on this desktop (`⇧⌘T` on macOS,
+    /// `Ctrl+Shift+T` elsewhere), from the binding itself.
+    pub fn key_label(self) -> Option<String> {
+        let os = try_os().unwrap_or(if cfg!(target_os = "macos") {
+            nsh_core::platform::Os::MacOs
+        } else {
+            nsh_core::platform::Os::Linux
+        });
+        let keystroke = self.keystroke()?;
+        nsh_core::desktop::Shortcut::parse(keystroke, os == nsh_core::platform::Os::MacOs)
+            .ok()
+            .map(|shortcut| shortcut.label_for(os))
+    }
+
+    /// "Fetch from the remote (⇧⌘T)": `what`, with the keystroke if any.
+    pub fn hint(self, what: &str) -> String {
+        match self.key_label() {
+            Some(keys) => format!("{what} ({keys})"),
+            None => what.to_string(),
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Command::NewTab => "New Tab",
@@ -202,6 +228,7 @@ impl Command {
             Command::NewBranch => "New Branch…",
             Command::NewTag => "New Tag…",
             Command::Fetch => "Fetch",
+            Command::FetchAll => "Fetch All",
             Command::Pull => "Pull",
             Command::Push => "Push",
             Command::SaveFile => "Save",
@@ -264,6 +291,7 @@ impl Command {
             Command::NewBranch => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
             Command::NewTag => ws.begin_branch_prompt(BranchPromptKind::Tag { start: None }),
             Command::Fetch => ws.sync(SyncKind::Fetch),
+            Command::FetchAll => ws.fetch_all(),
             Command::Pull => ws.sync(SyncKind::Pull),
             Command::Push => ws.sync(SyncKind::Push),
             Command::SaveFile => ws.save(),

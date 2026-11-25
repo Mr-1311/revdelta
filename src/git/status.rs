@@ -55,12 +55,28 @@ pub struct FileEntry {
 pub struct RepoStatus {
     /// `None` when HEAD is detached.
     pub branch: Option<String>,
+    /// HEAD is detached: on a commit, not a branch.
+    pub detached: bool,
     /// `None` before the first commit.
     pub head: Option<String>,
     pub upstream: Option<String>,
+    /// The branch tracks an upstream that is no longer on the remote (git
+    /// reports no ahead/behind counts for it).
+    pub upstream_gone: bool,
     pub ahead: u32,
     pub behind: u32,
+    /// For a branch without an upstream: its commits on no remote yet,
+    /// what publishing it would push. Zero otherwise (filled in by
+    /// [`unpublished`], which `status` does not run).
+    pub unpublished: u32,
     pub entries: Vec<FileEntry>,
+}
+
+impl RepoStatus {
+    /// A branch is checked out that tracks nothing yet: pushing publishes it.
+    pub fn needs_publish(&self) -> bool {
+        self.branch.is_some() && self.upstream.is_none()
+    }
 }
 
 pub fn status(repo: &Path) -> Result<RepoStatus> {
@@ -77,11 +93,20 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
     Ok(parse(&out))
 }
 
+/// The commits of HEAD that are on no remote branch: what publishing a
+/// branch without an upstream would push.
+pub fn unpublished(repo: &Path) -> Result<u32> {
+    let out = run(repo, &["rev-list", "--count", "HEAD", "--not", "--remotes"])?;
+    Ok(out.trim().parse().unwrap_or(0))
+}
+
 fn parse(out: &str) -> RepoStatus {
     let mut status = RepoStatus::default();
+    let mut saw_ab = false;
     let mut records = out.split('\0');
     while let Some(record) = records.next() {
         if let Some(header) = record.strip_prefix("# ") {
+            saw_ab |= header.starts_with("branch.ab ");
             parse_header(header, &mut status);
             continue;
         }
@@ -130,6 +155,8 @@ fn parse(out: &str) -> RepoStatus {
             _ => {}
         }
     }
+    // An upstream git gives no counts for is gone from the remote.
+    status.upstream_gone = status.upstream.is_some() && !saw_ab;
     status
 }
 
@@ -139,7 +166,8 @@ fn parse_header(header: &str, status: &mut RepoStatus) {
     };
     match key {
         "branch.oid" if value != "(initial)" => status.head = Some(value.to_string()),
-        "branch.head" if value != "(detached)" => status.branch = Some(value.to_string()),
+        "branch.head" if value == "(detached)" => status.detached = true,
+        "branch.head" => status.branch = Some(value.to_string()),
         "branch.upstream" => status.upstream = Some(value.to_string()),
         "branch.ab" => {
             for part in value.split(' ') {
@@ -227,6 +255,77 @@ mod tests {
         let status = status(dir.path()).unwrap();
         assert_eq!(status.branch, None);
         assert!(status.head.is_some());
+    }
+
+    #[test]
+    fn upstream_states_parse_from_the_headers() {
+        let parsed = |headers: &[&str]| {
+            let out: String = headers.iter().map(|h| format!("# {h}\0")).collect();
+            parse(&out)
+        };
+        // Tracking, with counts.
+        let tracking = parsed(&[
+            "branch.oid abc",
+            "branch.head main",
+            "branch.upstream origin/main",
+            "branch.ab +2 -1",
+        ]);
+        assert_eq!(tracking.upstream.as_deref(), Some("origin/main"));
+        assert!(!tracking.upstream_gone && !tracking.detached);
+        assert!(!tracking.needs_publish());
+        assert_eq!((tracking.ahead, tracking.behind), (2, 1));
+        // The upstream was deleted on the remote: git names it, without counts.
+        let gone = parsed(&[
+            "branch.oid abc",
+            "branch.head feature",
+            "branch.upstream origin/feature",
+        ]);
+        assert!(gone.upstream_gone);
+        assert!(!gone.needs_publish());
+        // A branch that tracks nothing.
+        let local = parsed(&["branch.oid abc", "branch.head topic"]);
+        assert!(local.needs_publish());
+        assert!(!local.upstream_gone);
+        // Detached HEAD.
+        let detached = parsed(&["branch.oid abc", "branch.head (detached)"]);
+        assert!(detached.detached);
+        assert_eq!(detached.branch, None);
+        assert!(!detached.needs_publish());
+    }
+
+    #[test]
+    fn real_upstream_states() {
+        let remote = tempfile::tempdir().unwrap();
+        run(remote.path(), &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        let url = remote.path().to_str().unwrap();
+        let dir = repo();
+        let root = dir.path();
+        write(root, "a.txt", "one\n");
+        commit_all(root, "first");
+        run(root, &["remote", "add", "origin", url]).unwrap();
+        // Nothing on the remote yet: every commit is unpublished.
+        assert!(status(root).unwrap().needs_publish());
+        assert_eq!(unpublished(root).unwrap(), 1);
+        run(root, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        // A new branch off a pushed commit has only its own to publish.
+        run(root, &["switch", "-q", "-c", "topic"]).unwrap();
+        write(root, "b.txt", "two\n");
+        commit_all(root, "second");
+        write(root, "c.txt", "three\n");
+        commit_all(root, "third");
+        assert!(status(root).unwrap().needs_publish());
+        assert_eq!(unpublished(root).unwrap(), 2);
+        // Published, then deleted on the remote: the upstream is gone.
+        run(root, &["push", "-q", "-u", "origin", "topic"]).unwrap();
+        assert!(!status(root).unwrap().upstream_gone);
+        run(root, &["push", "-q", "origin", "--delete", "topic"]).unwrap();
+        let gone = status(root).unwrap();
+        assert!(gone.upstream_gone, "{gone:?}");
+        assert_eq!((gone.ahead, gone.behind), (0, 0));
+        // Detached.
+        run(root, &["switch", "-q", "--detach", "HEAD"]).unwrap();
+        let detached = status(root).unwrap();
+        assert!(detached.detached && detached.branch.is_none());
     }
 
     #[test]

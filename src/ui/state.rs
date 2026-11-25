@@ -7,12 +7,14 @@
 //! in tasks made under the root, so a row that goes away while its action
 //! runs does not take the action with it.
 
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nsh_base::rich_editor::view::{EditorSession, RichEditor, RichEditorApi};
 use nsh_base::{DiffView, DiffViewApi, Editor, EditorApi, EditorPosition, EditorSelection};
@@ -21,7 +23,9 @@ use nsh_core::prelude::*;
 use super::kit::{Toasts, choose, confirm};
 use super::markdown_view::RichDoc;
 use super::shell::Shell;
-use crate::app::{Repo, Selection, Shown, display_name, is_markdown, load_repos};
+use crate::app::{
+    Repo, Selection, Shown, display_name, is_markdown, known, load_repos, reload_repos,
+};
 use crate::git;
 use crate::git::branch::ResetMode;
 use crate::git::log::{Commit, CommitFile};
@@ -29,7 +33,7 @@ use crate::git::status::ChangeKind;
 use crate::media::{self, MediaKind};
 use crate::search::{self, Options, Results};
 use crate::tree::{FileTree, read_text};
-use crate::watcher::ProjectWatcher;
+use crate::watcher::{Changes, ProjectWatcher};
 
 /// How often file-system changes are folded into one refresh.
 const WATCH_INTERVAL: Duration = Duration::from_millis(300);
@@ -37,6 +41,8 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(300);
 pub const HISTORY_PAGE: usize = 200;
 /// Typing settles for this long before a search starts.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
+/// How many repositories Fetch All fetches at once.
+pub const FETCH_ALL_AT_ONCE: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -52,6 +58,87 @@ pub enum SyncKind {
     Fetch,
     Pull,
     Push,
+}
+
+/// What a refresh reads again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshScope {
+    /// Looks for the project's repositories again, then reads each.
+    Discover,
+    /// Reads every known repository again.
+    All,
+    /// Reads these repositories again.
+    Repos(HashSet<PathBuf>),
+}
+
+impl RefreshScope {
+    /// One refresh that does what both would.
+    fn merge(self, other: RefreshScope) -> RefreshScope {
+        use RefreshScope::*;
+        match (self, other) {
+            (Discover, _) | (_, Discover) => Discover,
+            (All, _) | (_, All) => All,
+            (Repos(mut a), Repos(b)) => {
+                a.extend(b);
+                Repos(a)
+            }
+        }
+    }
+}
+
+/// What the watcher's `changes` call for reading again, given the
+/// project's repositories: the repositories the paths are in, everything
+/// when a repository may have come or gone (or the watcher lost track),
+/// nothing when only files outside every repository changed.
+pub fn changed_scope(project: &Path, repos: &[PathBuf], changes: &Changes) -> Option<RefreshScope> {
+    if changes.rescan {
+        return Some(RefreshScope::Discover);
+    }
+    let mut hit: HashSet<PathBuf> = HashSet::new();
+    for path in &changes.paths {
+        if !path.starts_with(project) {
+            return Some(RefreshScope::Discover);
+        }
+        // A `.git` that appeared or went is a repository that did.
+        if path.file_name().is_some_and(|name| name == ".git") {
+            let known = path
+                .parent()
+                .is_some_and(|parent| repos.iter().any(|repo| repo == parent));
+            if known != path.exists() {
+                return Some(RefreshScope::Discover);
+            }
+        }
+        // The deepest repository holds it.
+        let owner = repos
+            .iter()
+            .filter(|repo| path.starts_with(repo))
+            .max_by_key(|repo| repo.as_os_str().len());
+        match owner {
+            Some(repo) => {
+                hit.insert(repo.clone());
+            }
+            None if path == project => {}
+            // A folder that went with repositories in it, or a new folder
+            // that may hold one.
+            None if path.is_dir() => return Some(RefreshScope::Discover),
+            None if !path.exists() && repos.iter().any(|repo| repo.starts_with(path)) => {
+                return Some(RefreshScope::Discover);
+            }
+            // A file outside every repository.
+            None => {}
+        }
+    }
+    if hit.iter().any(|repo| !repo.join(".git").exists()) {
+        return Some(RefreshScope::Discover);
+    }
+    (!hit.is_empty()).then_some(RefreshScope::Repos(hit))
+}
+
+/// The one refresh that runs at a time, and what to read once it is done.
+#[derive(Default)]
+struct Refreshing {
+    running: bool,
+    pending: Option<RefreshScope>,
 }
 
 /// A branch operation waiting for the user to type a name.
@@ -260,7 +347,6 @@ pub enum RemoteFormKind {
 /// Counters that tell a slow, superseded result to drop itself.
 #[derive(Default)]
 struct Generations {
-    repos: u64,
     diff: u64,
     history: u64,
     load: u64,
@@ -289,6 +375,9 @@ pub struct Ws {
     gens: Stored<Generations>,
     /// The ticker that polls the project's watcher.
     watcher: Stored<Option<Spawned<()>>>,
+    /// The project's watcher, told which repositories there are.
+    project_watcher: Stored<Option<Rc<ProjectWatcher>>>,
+    refreshing: Stored<Refreshing>,
     /// This tab is the one that shows.
     pub on_screen: Signal<bool>,
     pub project: Signal<Option<PathBuf>>,
@@ -330,10 +419,15 @@ pub struct Ws {
     pub diff_error: Signal<Option<SharedString>>,
     /// Git's message from the last failed action.
     pub error: Signal<Option<SharedString>>,
-    /// The repository the commit box targets and the Changes tab shows;
-    /// see [`active_index`] when unset.
+    /// The selected repository: the one the commit box targets, the
+    /// Changes tab and the history show, and syncing acts on. Only
+    /// [`Ws::set_active_repo`] changes it; see [`active_index`] when unset.
     pub active_repo: Signal<Option<PathBuf>>,
+    /// The commit message being written, for the selected repository.
     pub commit_message: Signal<String>,
+    /// The messages being written for the other repositories, kept while
+    /// another is selected.
+    drafts: Stored<HashMap<PathBuf, String>>,
     pub amend: Signal<bool>,
     /// History of the active repository, newest first.
     pub history: Signal<Vec<Commit>>,
@@ -351,8 +445,13 @@ pub struct Ws {
     /// Whether the next commit gets `commit_tag`.
     pub commit_tag_on: Signal<bool>,
     pub commit_tag: Signal<String>,
-    /// The remote operation in flight, if any.
-    pub syncing: Signal<Option<SyncKind>>,
+    /// The remote operation in flight in each repository.
+    pub syncing: Signal<HashMap<PathBuf, SyncKind>>,
+    /// Fetch All is running.
+    pub fetching_all: Signal<bool>,
+    /// When each repository last fetched, pulled or pushed: from here, or
+    /// from git's `FETCH_HEAD`.
+    pub last_fetch: Signal<HashMap<PathBuf, SystemTime>>,
     pub terminal_open: Signal<bool>,
     pub terminal_height: Signal<f32>,
     /// The folder the terminal's shell runs in; a new project starts a new one.
@@ -380,6 +479,8 @@ impl Ws {
             root: stored(Owner::current()),
             gens: stored(Generations::default()),
             watcher: stored(None),
+            project_watcher: stored(None),
+            refreshing: stored(Refreshing::default()),
             on_screen: signal(false),
             project: signal(None),
             repos: signal(Vec::new()),
@@ -408,6 +509,7 @@ impl Ws {
             error: signal(None),
             active_repo: signal(None),
             commit_message: signal(String::new()),
+            drafts: stored(HashMap::new()),
             amend: signal(false),
             history: signal(Vec::new()),
             history_more: signal(false),
@@ -418,7 +520,9 @@ impl Ws {
             tag_push: signal(true),
             commit_tag_on: signal(false),
             commit_tag: signal(String::new()),
-            syncing: signal(None),
+            syncing: signal(HashMap::new()),
+            fetching_all: signal(false),
+            last_fetch: signal(HashMap::new()),
             terminal_cwd: signal(None),
             search: SearchState {
                 query: signal(String::new()),
@@ -472,9 +576,9 @@ impl Ws {
         self.schedule_search(false);
     }
 
-    /// Refreshes whenever files under `project` change. Without a watcher
-    /// (it can fail on exotic file systems) the app still refreshes on
-    /// demand.
+    /// Refreshes whenever files under `project` change: the repositories
+    /// the changed files are in. Without a watcher (it can fail on exotic
+    /// file systems) the app still refreshes on demand.
     fn watch_project(self, project: &Path) {
         self.stop_watching();
         if !self.shell.watches() {
@@ -483,11 +587,14 @@ impl Ws {
         let Ok(watcher) = ProjectWatcher::new(project) else {
             return;
         };
+        let watcher = Rc::new(watcher);
+        self.project_watcher
+            .with(|slot| *slot = Some(watcher.clone()));
         let root = self.root.with(|root| *root);
         let ticker = root.run(|| {
             set_interval(WATCH_INTERVAL, move || {
-                if watcher.take_dirty() {
-                    self.refresh();
+                if let Some(changes) = watcher.take() {
+                    self.files_changed(&changes);
                 }
             })
         });
@@ -498,13 +605,49 @@ impl Ws {
         if let Some(ticker) = self.watcher.with(Option::take) {
             ticker.cancel();
         }
+        self.project_watcher.with(|slot| *slot = None);
     }
 
-    /// Re-reads repositories, status and the file tree, then the shown file.
-    pub fn refresh(self) {
+    /// Follows files that changed on disk: reads again the repositories
+    /// they are in (all of them, and looks for new ones, when unsure).
+    pub fn files_changed(self, changes: &Changes) {
         let Some(project) = self.project.get_untracked() else {
             return;
         };
+        let repos: Vec<PathBuf> = self
+            .repos
+            .with_untracked(|repos| repos.iter().map(|repo| repo.path.clone()).collect());
+        let scope = changed_scope(&project, &repos, changes);
+        self.request_refresh(scope);
+    }
+
+    /// Looks for the project's repositories again and re-reads each one's
+    /// status, the file tree, then the shown file (⌘R).
+    pub fn refresh(self) {
+        self.request_refresh(Some(RefreshScope::Discover));
+    }
+
+    /// Re-reads the status of every known repository, after an action
+    /// that may have changed any of them.
+    pub fn refresh_status(self) {
+        self.request_refresh(Some(RefreshScope::All));
+    }
+
+    /// Re-reads `repo`'s status, after an action on it.
+    pub fn refresh_repo(self, repo: &Path) {
+        self.request_refresh(Some(RefreshScope::Repos(HashSet::from([
+            repo.to_path_buf()
+        ]))));
+    }
+
+    /// Reloads the file tree and, for `scope`, repositories. One read of
+    /// repositories runs at a time: what is asked for meanwhile is folded
+    /// into one more that starts once it is done, so a steady stream of
+    /// changes still has each result shown.
+    pub fn request_refresh(self, scope: Option<RefreshScope>) {
+        if self.project.with_untracked(Option::is_none) {
+            return;
+        }
         self.tree.update(FileTree::reload);
         // Saved edits and new files show up in the results.
         if self.tab.get_untracked() == Tab::Search
@@ -512,45 +655,159 @@ impl Ws {
         {
             self.schedule_search(false);
         }
-        let generation = self.gens.with(|gens| {
-            gens.repos += 1;
-            gens.repos
-        });
-        self.task(async move {
-            let repos = Self::off(move || load_repos(&project)).await;
-            if self.gens.with(|gens| gens.repos) != generation {
-                return;
+        let Some(scope) = scope else {
+            return;
+        };
+        let start = self.refreshing.with(|refreshing| {
+            if refreshing.running {
+                refreshing.pending = Some(match refreshing.pending.take() {
+                    Some(pending) => pending.merge(scope.clone()),
+                    None => scope.clone(),
+                });
+                false
+            } else {
+                refreshing.running = true;
+                true
             }
-            batch(|| {
-                self.repos.set(repos);
-                self.loading.set(false);
-                self.reconcile_active();
-                self.reconcile_shown();
-                self.reconcile_picks();
+        });
+        if start {
+            self.run_refresh(scope);
+        }
+    }
+
+    /// Whether a read of repositories is running or waiting to.
+    pub fn is_refreshing(self) -> bool {
+        self.refreshing.with(|refreshing| refreshing.running)
+    }
+
+    fn run_refresh(self, scope: RefreshScope) {
+        let Some(project) = self.project.get_untracked() else {
+            self.refreshing
+                .with(|refreshing| *refreshing = Refreshing::default());
+            return;
+        };
+        let (known, paths) = self.repos.with_untracked(|repos| {
+            (
+                known(repos),
+                repos
+                    .iter()
+                    .map(|repo| repo.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let discover = scope == RefreshScope::Discover;
+        self.task(async move {
+            let loaded = Self::off(move || match scope {
+                RefreshScope::Discover => (load_repos(&project, &known), true),
+                RefreshScope::All => (reload_repos(&project, &paths, &known), true),
+                RefreshScope::Repos(only) => {
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|path| only.contains(path))
+                        .collect();
+                    (reload_repos(&project, &paths, &known), false)
+                }
+            })
+            .await;
+            self.apply_repos(loaded.0, loaded.1, discover);
+            let next = self.refreshing.with(|refreshing| {
+                let next = refreshing.pending.take();
+                refreshing.running = next.is_some();
+                next
             });
-            self.load_shown();
-            if self.tab.get_untracked() == Tab::History {
-                self.load_history(false);
+            if let Some(next) = next {
+                self.run_refresh(next);
             }
         });
     }
 
-    /// Keeps the repository the fallback picked once it has changes, so
-    /// that committing them does not switch the Changes tab to another.
+    /// Takes what a refresh read: every repository when `whole`, otherwise
+    /// some of them, each in its place.
+    fn apply_repos(self, loaded: Vec<Repo>, whole: bool, discovered: bool) {
+        let active = self.active_repo.get_untracked();
+        let touched_active = whole
+            || loaded
+                .iter()
+                .any(|repo| Some(&repo.path) == active.as_ref());
+        batch(|| {
+            let changed = self.repos.with_untracked(|repos| {
+                if whole {
+                    *repos != loaded
+                } else {
+                    loaded
+                        .iter()
+                        .any(|new| repos.iter().any(|old| old.path == new.path && old != new))
+                }
+            });
+            if changed {
+                self.repos.update(|repos| {
+                    if whole {
+                        *repos = loaded.clone();
+                    } else {
+                        for new in &loaded {
+                            if let Some(slot) = repos.iter_mut().find(|old| old.path == new.path) {
+                                *slot = new.clone();
+                            }
+                        }
+                    }
+                });
+            }
+            // git's own record of the last fetch counts too.
+            let newer: Vec<(PathBuf, SystemTime)> = self.last_fetch.with_untracked(|last| {
+                loaded
+                    .iter()
+                    .filter_map(|repo| Some((repo.path.clone(), repo.fetch_head?)))
+                    .filter(|(path, at)| last.get(path).is_none_or(|known| known < at))
+                    .collect()
+            });
+            if !newer.is_empty() {
+                self.last_fetch.update(|last| last.extend(newer));
+            }
+            if self.loading.get_untracked() {
+                self.loading.set(false);
+            }
+            self.reconcile_active();
+            self.reconcile_shown();
+            self.reconcile_picks();
+        });
+        if discovered {
+            let paths: Vec<PathBuf> = self
+                .repos
+                .with_untracked(|repos| repos.iter().map(|repo| repo.path.clone()).collect());
+            self.project_watcher.with(|watcher| {
+                if let Some(watcher) = watcher {
+                    watcher.set_repos(&paths);
+                }
+            });
+        }
+        self.load_shown();
+        if touched_active && self.tab.get_untracked() == Tab::History {
+            self.load_history(false);
+        }
+    }
+
+    /// Selects a repository once there are some: the one selected when the
+    /// project was last open, else the first with changes, else the first.
+    /// It stays selected (clean or not, whatever the others do) until the
+    /// user picks another or it goes away.
     fn reconcile_active(self) {
         let chosen = self.active_repo.get_untracked();
-        let fallback = self.repos.with_untracked(|repos| {
-            if chosen
-                .as_ref()
-                .is_some_and(|path| repos.iter().any(|repo| repo.path == *path))
-            {
+        let project = self.project.get_untracked();
+        let remembered = project.and_then(|project| {
+            self.shell
+                .read_store(|store| store.selected_repo.get(&project).cloned())
+        });
+        let pick = self.repos.with_untracked(|repos| {
+            let known = |path: &PathBuf| repos.iter().any(|repo| repo.path == *path);
+            if chosen.as_ref().is_some_and(known) {
                 return None;
             }
-            let repo = &repos[active_index(repos, None)?];
-            (!repo.status.entries.is_empty()).then(|| repo.path.clone())
+            remembered
+                .filter(known)
+                .or_else(|| Some(repos[active_index(repos, None)?].path.clone()))
         });
-        if let Some(path) = fallback {
-            self.active_repo.set(Some(path));
+        if let Some(path) = pick {
+            self.set_active_repo(path);
         }
     }
 
@@ -877,7 +1134,7 @@ impl Ws {
                 editing.stale = false;
             }
         });
-        self.refresh();
+        self.refresh_status();
         true
     }
 
@@ -963,6 +1220,13 @@ impl Ws {
     }
 
     fn show(self, shown: Shown) {
+        // A change of another repository selects it first (a file does
+        // not: files belong to the project).
+        if let Shown::Change(selection) = &shown
+            && self.active_untracked().map(|repo| repo.path).as_ref() != Some(&selection.repo)
+        {
+            self.set_active_repo(selection.repo.clone());
+        }
         batch(|| {
             self.whole_file.set(false);
             // The old picture would linger until the new one is read.
@@ -994,23 +1258,6 @@ impl Ws {
                 }
             } else {
                 self.tree_picked.set(Vec::new());
-            }
-            match &shown {
-                Shown::Change(selection) => self.active_repo.set(Some(selection.repo.clone())),
-                Shown::File(path) => {
-                    // The deepest repository wins when they nest.
-                    let owner = self.repos.with_untracked(|repos| {
-                        repos
-                            .iter()
-                            .filter(|repo| path.starts_with(&repo.path))
-                            .max_by_key(|repo| repo.path.as_os_str().len())
-                            .map(|repo| repo.path.clone())
-                    });
-                    if let Some(repo) = owner {
-                        self.active_repo.set(Some(repo));
-                    }
-                }
-                Shown::Commit { .. } => {}
             }
             self.shown.set(Some(shown));
         });
@@ -1345,7 +1592,7 @@ impl Ws {
         self.task(async move {
             let result = Self::off(action).await;
             self.error.set(result.err().map(|err| err.message.into()));
-            self.refresh();
+            self.refresh_status();
         });
     }
 
@@ -1613,22 +1860,31 @@ impl Ws {
             match result {
                 Ok(()) => {
                     self.error.set(None);
-                    self.toasts.push(if amend {
-                        "Amended the last commit"
+                    self.toasts.push(self.about(
+                        &repo,
+                        if amend {
+                            "Amended the last commit"
+                        } else {
+                            "Committed"
+                        },
+                    ));
+                    // The box empties if it still writes for this
+                    // repository; otherwise its kept draft goes.
+                    if self.active_repo.get_untracked().as_ref() == Some(&repo) {
+                        self.amend.set(false);
+                        self.commit_message.set(String::new());
+                        self.commit_tag_on.set(false);
+                        self.commit_tag.set(String::new());
                     } else {
-                        "Committed"
-                    });
-                    self.amend.set(false);
-                    self.commit_message.set(String::new());
-                    self.commit_tag_on.set(false);
-                    self.commit_tag.set(String::new());
+                        self.drafts.with(|drafts| drafts.remove(&repo));
+                    }
                     if let Some(name) = tag {
-                        self.create_tag(repo, name, None);
+                        self.create_tag(repo.clone(), name, None);
                     }
                 }
-                Err(err) => self.error.set(Some(err.message.into())),
+                Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh();
+            self.refresh_repo(&repo);
         });
     }
 
@@ -1644,9 +1900,12 @@ impl Ws {
             return;
         }
         self.task(async move {
-            let message = Self::off(move || git::commit::last_message(&repo)).await;
+            let read = repo.clone();
+            let message = Self::off(move || git::commit::last_message(&read)).await;
+            let still = self.amend.get_untracked()
+                && self.active_repo.get_untracked().as_ref() == Some(&repo);
             match message {
-                Ok(message) if self.amend.get_untracked() => self.commit_message.set(message),
+                Ok(message) if still => self.commit_message.set(message),
                 Ok(_) => {}
                 Err(err) => {
                     self.amend.set(false);
@@ -1656,31 +1915,142 @@ impl Ws {
         });
     }
 
-    /// Makes `repo` the target of the commit box, branch menu and history.
+    /// Selects `repo`: the target of the commit box, branch menu, syncing
+    /// and history. The only way the selection changes. Switching keeps
+    /// the message being written for the repository left (and brings back
+    /// the one written for `repo`), turns amend and the commit's tag off,
+    /// closes a branch or tag prompt, and stops showing what belonged to
+    /// the repository left.
     pub fn set_active_repo(self, repo: PathBuf) {
-        let same = self
-            .active_untracked()
-            .is_some_and(|active| active.path == repo);
-        // Picking the fallback keeps it.
-        if self.active_repo.get_untracked().as_ref() != Some(&repo) {
-            self.active_repo.set(Some(repo.clone()));
-        }
-        if same {
+        let previous = self.active_repo.get_untracked();
+        if previous.as_ref() == Some(&repo) {
             return;
         }
-        // The Changes tab hides the other repositories' rows.
-        self.picked
-            .update(|picked| picked.retain(|selection| selection.repo == repo));
-        self.picked_anchor.with(|anchor| {
-            if anchor.as_ref().is_some_and(|anchor| anchor.repo != repo) {
-                *anchor = None;
-            }
+        let several = self.repos.with_untracked(|repos| repos.len() > 1);
+        let cleared = batch(|| {
+            self.active_repo.set(Some(repo.clone()));
+            previous.is_some_and(|previous| self.switched_repo(previous, &repo))
         });
-        self.history.set(Vec::new());
-        self.history_more.set(false);
+        if several && let Some(project) = self.project.get_untracked() {
+            let stale = self
+                .shell
+                .read_store(|store| store.selected_repo.get(&project) != Some(&repo));
+            if stale {
+                self.shell.update_store(|store| {
+                    store.selected_repo.insert(project, repo.clone());
+                });
+            }
+        }
+        if cleared {
+            self.load_shown();
+        }
         if self.tab.get_untracked() == Tab::History {
             self.load_history(false);
         }
+    }
+
+    /// Resets what belonged to the repository `previous` once `repo` is
+    /// selected instead. True when what showed was of `previous` and went.
+    fn switched_repo(self, previous: PathBuf, repo: &Path) -> bool {
+        // An amend's message is the old commit's, not a draft.
+        let message = self.commit_message.get_untracked();
+        let keep = !self.amend.get_untracked() && !message.trim().is_empty();
+        let draft = self.drafts.with(|drafts| {
+            if keep {
+                drafts.insert(previous, message);
+            } else {
+                drafts.remove(&previous);
+            }
+            drafts.remove(repo).unwrap_or_default()
+        });
+        self.commit_message.set(draft);
+        self.amend.set(false);
+        self.commit_tag_on.set(false);
+        self.commit_tag.set(String::new());
+        if self
+            .branch_prompt
+            .with_untracked(|prompt| prompt.as_ref().is_some_and(|p| p.repo != repo))
+        {
+            self.branch_prompt.set(None);
+        }
+        self.picked.set(Vec::new());
+        self.picked_anchor.with(|anchor| *anchor = None);
+        if self
+            .commit_files
+            .with_untracked(|files| files.as_ref().is_some_and(|files| files.repo != repo))
+        {
+            self.commit_files.set(None);
+        }
+        self.commit_files_folded.set(false);
+        let elsewhere = match self.shown.get_untracked() {
+            Some(Shown::Change(selection)) => selection.repo != repo,
+            Some(Shown::Commit { repo: shown, .. }) => shown != repo,
+            Some(Shown::File(_)) | None => false,
+        };
+        if elsewhere {
+            self.shown.set(None);
+            self.editing.set(None);
+        }
+        self.history.set(Vec::new());
+        self.history_more.set(false);
+        elsewhere
+    }
+
+    /// The draft commit message kept for `repo` while another is selected;
+    /// the box's own for the selected one.
+    pub fn draft_message(self, repo: &Path) -> String {
+        if self.active_repo.get_untracked().as_deref() == Some(repo) {
+            return self.commit_message.get_untracked();
+        }
+        self.drafts
+            .with(|drafts| drafts.get(repo).cloned())
+            .unwrap_or_default()
+    }
+
+    /// `message` about `repo`, named when the project has several.
+    pub fn about(self, repo: &Path, message: impl Into<String>) -> String {
+        let message = message.into();
+        let name = self.repos.with_untracked(|repos| {
+            (repos.len() > 1)
+                .then(|| {
+                    repos
+                        .iter()
+                        .find(|r| r.path == repo)
+                        .map(|r| r.name.clone())
+                })
+                .flatten()
+        });
+        match name {
+            Some(name) => format!("{name}: {message}"),
+            None => message,
+        }
+    }
+
+    /// The remote operation running in `repo`, if any (tracked).
+    pub fn sync_state(self, repo: &Path) -> Option<SyncKind> {
+        self.syncing.with(|syncing| syncing.get(repo).copied())
+    }
+
+    /// When `repo` last fetched, pulled or pushed (tracked).
+    pub fn last_fetched(self, repo: &Path) -> Option<SystemTime> {
+        self.last_fetch.with(|last| last.get(repo).copied())
+    }
+
+    fn set_syncing(self, repo: &Path, kind: Option<SyncKind>) {
+        self.syncing.update(|syncing| match kind {
+            Some(kind) => {
+                syncing.insert(repo.to_path_buf(), kind);
+            }
+            None => {
+                syncing.remove(repo);
+            }
+        });
+    }
+
+    fn fetched_now(self, repo: &Path) {
+        self.last_fetch.update(|last| {
+            last.insert(repo.to_path_buf(), SystemTime::now());
+        });
     }
 
     pub fn set_tab(self, tab: Tab) {
@@ -1781,14 +2151,15 @@ impl Ws {
                 Ok(()) => {
                     self.error.set(None);
                     if push {
-                        self.push_tag(repo, name);
+                        self.push_tag(repo.clone(), name);
                     } else {
-                        self.toasts.push(format!("Tagged {name}"));
+                        self.toasts
+                            .push(self.about(&repo, format!("Tagged {name}")));
                     }
                 }
-                Err(err) => self.error.set(Some(err.message.into())),
+                Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh();
+            self.refresh_repo(&repo);
         });
     }
 
@@ -1845,19 +2216,21 @@ impl Ws {
                 self.toasts.push(format!("{name} was not pushed"));
                 return;
             }
-            let done = format!("Pushed {name} to {remote}");
-            self.syncing.set(Some(SyncKind::Push));
+            let done = self.about(&path, format!("Pushed {name} to {remote}"));
+            self.set_syncing(&path, Some(SyncKind::Push));
+            let pushed = path.clone();
             let result =
-                Self::off(move || git::tag::push(&path, &remote, &name, branch.as_deref())).await;
-            self.syncing.set(None);
+                Self::off(move || git::tag::push(&pushed, &remote, &name, branch.as_deref())).await;
+            self.set_syncing(&path, None);
             match result {
                 Ok(()) => {
                     self.error.set(None);
+                    self.fetched_now(&path);
                     self.toasts.push(done);
                 }
-                Err(err) => self.error.set(Some(err.message.into())),
+                Err(err) => self.error.set(Some(self.about(&path, err.message).into())),
             }
-            self.refresh();
+            self.refresh_repo(&path);
         });
     }
 
@@ -1907,18 +2280,13 @@ impl Ws {
             }
             return;
         }
-        // Through the repository the Changes tab shows: the shown change's,
-        // else the active one.
-        let shown = match self.shown.get_untracked() {
-            Some(Shown::Change(shown)) => Some(shown),
-            _ => None,
-        };
-        let Some(repo) = shown
-            .as_ref()
-            .map(|shown| shown.repo.clone())
-            .or_else(|| self.active_untracked().map(|repo| repo.path))
-        else {
+        // Through the selected repository, the one the Changes tab shows.
+        let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
             return;
+        };
+        let shown = match self.shown.get_untracked() {
+            Some(Shown::Change(shown)) if shown.repo == repo => Some(shown),
+            _ => None,
         };
         let selections: Vec<Selection> = self
             .change_selections()
@@ -2056,35 +2424,73 @@ impl Ws {
         });
     }
 
-    /// Fetches, pulls or pushes the active repository.
+    /// Fetches, pulls or pushes the selected repository, unless it is busy
+    /// with one already (another repository's sync does not hold it up).
     pub fn sync(self, kind: SyncKind) {
-        if self.syncing.get_untracked().is_some() {
-            return;
-        }
         let Some(repo) = self.active_untracked() else {
             return;
         };
+        if self
+            .syncing
+            .with_untracked(|syncing| syncing.contains_key(&repo.path))
+        {
+            return;
+        }
         let path = repo.path.clone();
-        let branch = repo.status.branch.clone();
-        let has_upstream = repo.status.upstream.is_some();
+        let status = &repo.status;
+        let branch = status.branch.clone();
+        let has_upstream = status.upstream.is_some();
         let Some(remote) = repo.push_remote().map(|remote| remote.name.clone()) else {
             self.error.set(Some(
-                "This repository has no remote. Add one from the remote menu.".into(),
+                self.about(
+                    &path,
+                    "This repository has no remote. Add one from the remote menu.",
+                )
+                .into(),
             ));
             return;
         };
+        let refused = match kind {
+            SyncKind::Fetch => None,
+            _ if status.detached => Some(format!(
+                "HEAD is detached. Check out a branch before {}.",
+                if kind == SyncKind::Pull {
+                    "pulling"
+                } else {
+                    "pushing"
+                }
+            )),
+            SyncKind::Pull if !has_upstream => Some(format!(
+                "{} has no upstream branch to pull from. Publish it first.",
+                branch.as_deref().unwrap_or("This branch")
+            )),
+            SyncKind::Pull if status.upstream_gone => Some(format!(
+                "{} is gone from the remote: there is nothing to pull.",
+                status.upstream.as_deref().unwrap_or("The upstream branch")
+            )),
+            _ => None,
+        };
+        if let Some(message) = refused {
+            self.error.set(Some(self.about(&path, message).into()));
+            return;
+        }
         let done = match (kind, &branch) {
             (SyncKind::Fetch, _) => format!("Fetched from {remote}"),
             (SyncKind::Pull, Some(branch)) => format!("Pulled {branch}"),
             (SyncKind::Pull, None) => "Pulled".to_string(),
+            (SyncKind::Push, Some(branch)) if !has_upstream => {
+                format!("Published {branch} to {remote}")
+            }
             (SyncKind::Push, Some(branch)) => format!("Pushed {branch} to {remote}"),
             (SyncKind::Push, None) => format!("Pushed to {remote}"),
         };
-        self.syncing.set(Some(kind));
+        let done = self.about(&path, done);
+        self.set_syncing(&path, Some(kind));
+        let synced = path.clone();
         self.task(async move {
             let result = Self::off(move || match kind {
-                SyncKind::Fetch => git::sync::fetch(&path),
-                SyncKind::Pull => git::sync::pull(&path),
+                SyncKind::Fetch => git::sync::fetch(&synced),
+                SyncKind::Pull => git::sync::pull(&synced),
                 SyncKind::Push => match branch {
                     Some(branch) => {
                         let upstream = if has_upstream {
@@ -2092,7 +2498,7 @@ impl Ws {
                         } else {
                             git::sync::Upstream::Publish { remote: &remote }
                         };
-                        git::sync::push(&path, &branch, upstream)
+                        git::sync::push(&synced, &branch, upstream)
                     }
                     None => Err(git::GitError {
                         message: "Check out a branch before pushing.".into(),
@@ -2100,16 +2506,107 @@ impl Ws {
                 },
             })
             .await;
-            self.syncing.set(None);
+            self.set_syncing(&path, None);
             match result {
                 Ok(()) => {
                     self.error.set(None);
+                    self.fetched_now(&path);
                     self.toasts.push(done);
                 }
-                Err(err) => self.error.set(Some(err.message.into())),
+                Err(err) => self.error.set(Some(self.about(&path, err.message).into())),
             }
-            self.refresh();
+            self.refresh_repo(&path);
         });
+    }
+
+    /// Fetches every repository of the project that has a remote, a few at
+    /// a time, then says in one toast how it went (and lists what failed).
+    /// Repositories busy syncing already are left alone.
+    pub fn fetch_all(self) {
+        if self.fetching_all.get_untracked() {
+            return;
+        }
+        let targets: Vec<(PathBuf, String)> = self.repos.with_untracked(|repos| {
+            self.syncing.with_untracked(|syncing| {
+                repos
+                    .iter()
+                    .filter(|repo| !repo.remotes.is_empty() && !syncing.contains_key(&repo.path))
+                    .map(|repo| (repo.path.clone(), repo.name.clone()))
+                    .collect()
+            })
+        });
+        if targets.is_empty() {
+            self.error.set(Some(
+                "No repository here has a remote to fetch from.".into(),
+            ));
+            return;
+        }
+        let total = targets.len();
+        batch(|| {
+            self.fetching_all.set(true);
+            self.syncing.update(|syncing| {
+                for (path, _) in &targets {
+                    syncing.insert(path.clone(), SyncKind::Fetch);
+                }
+            });
+        });
+        let queue = Rc::new(RefCell::new(targets.into_iter().collect::<VecDeque<_>>()));
+        let failed: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+        let workers = FETCH_ALL_AT_ONCE.min(total);
+        let running = Rc::new(Cell::new(workers));
+        for _ in 0..workers {
+            let (queue, failed, running) = (queue.clone(), failed.clone(), running.clone());
+            self.task(async move {
+                loop {
+                    let next = queue.borrow_mut().pop_front();
+                    let Some((path, name)) = next else {
+                        break;
+                    };
+                    let fetched = path.clone();
+                    let result = Self::off(move || git::sync::fetch(&fetched)).await;
+                    self.set_syncing(&path, None);
+                    match result {
+                        Ok(()) => self.fetched_now(&path),
+                        Err(err) => failed.borrow_mut().push((name, err.message)),
+                    }
+                    self.refresh_repo(&path);
+                }
+                running.set(running.get() - 1);
+                if running.get() > 0 {
+                    return;
+                }
+                self.fetching_all.set(false);
+                let failed = failed.take();
+                let fetched = total - failed.len();
+                let repositories = |n: usize| {
+                    if n == 1 {
+                        "1 repository".to_string()
+                    } else {
+                        format!("{n} repositories")
+                    }
+                };
+                if failed.is_empty() {
+                    self.error.set(None);
+                    self.toasts
+                        .push(format!("Fetched {}", repositories(fetched)));
+                } else {
+                    self.toasts
+                        .push(format!("Fetched {} of {total}", repositories(fetched)));
+                    let list: Vec<String> = failed
+                        .iter()
+                        .map(|(name, message)| format!("{name}: {message}"))
+                        .collect();
+                    self.error.set(Some(
+                        format!(
+                            "Could not fetch {}:\n{}",
+                            repositories(failed.len()),
+                            list.join("\n")
+                        )
+                        .into(),
+                    ));
+                }
+            });
+        }
     }
 
     /// Shows every line of the diffed files, or only the changed parts again.
@@ -2490,7 +2987,75 @@ fn trash_all(paths: &[PathBuf]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::human_bytes;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    use super::{RefreshScope, changed_scope, human_bytes};
+    use crate::watcher::Changes;
+
+    fn changes(paths: &[PathBuf]) -> Changes {
+        Changes {
+            paths: paths.iter().cloned().collect(),
+            rescan: false,
+        }
+    }
+
+    #[test]
+    fn changed_files_refresh_the_repositories_they_are_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for repo in ["a/.git", "b/.git", "docs"] {
+            std::fs::create_dir_all(root.join(repo)).unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        let repos = [root.join("a"), root.join("b")];
+        let scope = |paths: &[PathBuf]| changed_scope(&root, &repos, &changes(paths));
+        let only = |names: &[&str]| {
+            Some(RefreshScope::Repos(
+                names.iter().map(|name| root.join(name)).collect(),
+            ))
+        };
+        assert_eq!(scope(&[root.join("a/src/x.rs")]), only(&["a"]));
+        assert_eq!(scope(&[root.join("a/.git/index")]), only(&["a"]));
+        assert_eq!(
+            scope(&[root.join("a/x"), root.join("b/y")]),
+            only(&["a", "b"])
+        );
+        // Outside every repository: nothing of git to read.
+        assert_eq!(scope(&[root.join("notes.txt")]), None);
+        assert_eq!(scope(std::slice::from_ref(&root)), None);
+        // A repository that came or went, or a folder that may hold one.
+        std::fs::create_dir_all(root.join("c/.git")).unwrap();
+        assert_eq!(scope(&[root.join("c/.git")]), Some(RefreshScope::Discover));
+        assert_eq!(scope(&[root.join("docs")]), Some(RefreshScope::Discover));
+        std::fs::remove_dir_all(root.join("b/.git")).unwrap();
+        assert_eq!(scope(&[root.join("b/.git")]), Some(RefreshScope::Discover));
+        assert_eq!(scope(&[root.join("b/file")]), Some(RefreshScope::Discover));
+        // Unsure: everything.
+        assert_eq!(
+            scope(&[PathBuf::from("/elsewhere/x")]),
+            Some(RefreshScope::Discover)
+        );
+        let lost = Changes {
+            paths: HashSet::new(),
+            rescan: true,
+        };
+        assert_eq!(
+            changed_scope(&root, &repos, &lost),
+            Some(RefreshScope::Discover)
+        );
+    }
+
+    #[test]
+    fn refreshes_fold_into_one_that_does_both() {
+        let some = |names: &[&str]| RefreshScope::Repos(names.iter().map(PathBuf::from).collect());
+        assert_eq!(some(&["a"]).merge(some(&["b"])), some(&["a", "b"]));
+        assert_eq!(some(&["a"]).merge(RefreshScope::All), RefreshScope::All);
+        assert_eq!(
+            RefreshScope::All.merge(RefreshScope::Discover),
+            RefreshScope::Discover
+        );
+    }
 
     #[test]
     fn byte_counts_read_well() {

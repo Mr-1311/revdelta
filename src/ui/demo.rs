@@ -126,6 +126,19 @@ fn step_once(shell: Shell, step: &str) {
         "branch" => ws.begin_branch_prompt(BranchPromptKind::Create { start: None }),
         "tag" => ws.begin_branch_prompt(BranchPromptKind::Tag { start: None }),
         "message" => ws.commit_message.set(argument.replace("\\n", "\n")),
+        "fetch-all" => ws.fetch_all(),
+        // Selects the repository of that name.
+        "select" => {
+            let repo = ws.repos.with_untracked(|repos| {
+                repos
+                    .iter()
+                    .find(|repo| repo.name == argument)
+                    .map(|repo| repo.path.clone())
+            });
+            if let Some(repo) = repo {
+                ws.set_active_repo(repo);
+            }
+        }
         _ => log::warn!("unknown demo step: {step}"),
     }
 }

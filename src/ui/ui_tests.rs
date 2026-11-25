@@ -2220,3 +2220,457 @@ fn find_in_the_rich_editor_marks_selects_and_replaces() {
         "# Dogs\n\nDogs and **Dogs**.\n"
     );
 }
+
+// --- Several repositories: one selection, kept per project ---------------
+
+fn last_subject(repo: &Path) -> String {
+    git::run(repo, &["log", "-1", "--format=%s"])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// Commits `message` to `repo`, in a file of its own.
+fn commit_message_to(repo: &Path, message: &str) {
+    write(repo, "extra.txt", message);
+    commit_all(repo, message);
+}
+
+/// `root/name` as [`sub_repo`] makes it, pushed to a bare repository of
+/// its own under `remotes`.
+fn sub_repo_with_remote(root: &Path, remotes: &Path, name: &str) -> PathBuf {
+    let path = sub_repo(root, name, false);
+    let bare = remotes.join(format!("{name}.git"));
+    std::fs::create_dir_all(&bare).unwrap();
+    git::run(&bare, &["init", "-q", "--bare", "-b", "main"]).unwrap();
+    git::run(&path, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+    git::run(&path, &["push", "-q", "-u", "origin", "main"]).unwrap();
+    path
+}
+
+/// A commit pushed to `name`'s remote from a clone of it elsewhere, which
+/// the repository of that name then falls behind once it fetches.
+fn commit_upstream(remotes: &Path, name: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let bare = remotes.join(format!("{name}.git"));
+    git::run(
+        scratch.path(),
+        &["clone", "-q", bare.to_str().unwrap(), "clone"],
+    )
+    .unwrap();
+    let clone = scratch.path().join("clone");
+    for args in [
+        &["config", "user.name", "Other"][..],
+        &["config", "user.email", "other@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git::run(&clone, args).unwrap();
+    }
+    commit_message_to(&clone, "from elsewhere");
+    git::run(&clone, &["push", "-q"]).unwrap();
+}
+
+fn behind(ui: &mut Ui, repo: &Path) -> u32 {
+    let repo = repo.to_path_buf();
+    ui.ws(move |ws| {
+        ws.repos.with_untracked(|repos| {
+            repos
+                .iter()
+                .find(|r| r.path == repo)
+                .map_or(0, |r| r.status.behind)
+        })
+    })
+}
+
+fn has_toast(ui: &mut Ui, message: &str) -> bool {
+    let message = message.to_string();
+    ui.ws(move |ws| ws.toasts.messages().iter().any(|m| *m == message.as_str()))
+}
+
+#[test]
+fn amend_turns_off_when_another_repository_is_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", false);
+    commit_message_to(&alpha, "alpha message");
+    commit_message_to(&beta, "beta message");
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(alpha.clone()));
+    ui.ws(|ws| ws.toggle_amend());
+    ui.until("amend fills in the last message", |ws| {
+        ws.commit_message.get_untracked() == "alpha message"
+    });
+    let b = beta.clone();
+    ui.ws(move |ws| ws.set_active_repo(b));
+    assert_eq!(active_path(&mut ui), Some(beta.clone()));
+    // Amending was for alpha's last commit: beta's box starts empty.
+    let (amend, message) =
+        ui.ws(|ws| (ws.amend.get_untracked(), ws.commit_message.get_untracked()));
+    assert!(!amend);
+    assert_eq!(message, "");
+    ui.ws(|ws| ws.commit());
+    ui.until("the empty message is refused", |ws| {
+        ws.error.with(Option::is_some)
+    });
+    assert_eq!(last_subject(&beta), "beta message");
+    // Nor does alpha's old message come back as a draft.
+    let a = alpha.clone();
+    ui.ws(move |ws| ws.set_active_repo(a));
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
+    assert_eq!(last_subject(&alpha), "alpha message");
+}
+
+#[test]
+fn opening_a_file_of_another_repository_keeps_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", false);
+    commit_message_to(&alpha, "alpha only");
+    let mut ui = open(&root);
+    ui.ws(|ws| ws.set_tab(Tab::History));
+    ui.until("alpha's history shows", |ws| {
+        ws.history
+            .with_untracked(|h| h.first().is_some_and(|c| c.subject == "alpha only"))
+    });
+    ui.ws(|ws| ws.set_tab(Tab::Files));
+    let file = beta.join("beta.txt");
+    ui.ws(move |ws| ws.open(Shown::File(file)));
+    ui.until("the file shows", |ws| {
+        matches!(ws.shown.get_untracked(), Some(Shown::File(_)))
+    });
+    // Files belong to the project: the selection, and the history with
+    // it, stay alpha's.
+    assert_eq!(active_path(&mut ui), Some(alpha));
+    assert_eq!(ui.history().first().map(String::as_str), Some("alpha only"));
+}
+
+#[test]
+fn the_selection_stays_when_another_repository_gains_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", false);
+    let mut ui = open(&root);
+    // The first, clean, is selected and stays so.
+    assert_eq!(active_path(&mut ui), Some(alpha.clone()));
+    assert_eq!(
+        ui.ws(|ws| ws.active_repo.get_untracked()),
+        Some(alpha.clone())
+    );
+    write(&beta, "beta.txt", "edited elsewhere\n");
+    ui.ws(|ws| ws.refresh());
+    ui.until("beta has changes", |ws| {
+        ws.repos
+            .with_untracked(|r| r.iter().any(|r| !r.status.entries.is_empty()))
+    });
+    assert_eq!(active_path(&mut ui), Some(alpha));
+}
+
+#[test]
+fn refreshes_still_land_under_steady_churn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for i in 0..25 {
+        sub_repo(&root, &format!("r{i:02}"), false);
+    }
+    let mut ui = open(&root);
+    write(&root.join("r05"), "r05.txt", "changed\n");
+    // Refreshes asked for at the watcher's pace, as a busy tree asks:
+    // each finished one is shown, however many more are on the way.
+    let started = Instant::now();
+    let mut seen = false;
+    while started.elapsed() < PATIENCE {
+        ui.ws(|ws| ws.refresh());
+        std::thread::sleep(Duration::from_millis(300));
+        if ui.ws(|ws| {
+            ws.repos
+                .with_untracked(|r| r.iter().any(|r| !r.status.entries.is_empty()))
+        }) {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen, "no refresh was applied while more kept coming");
+    // Changes the watcher reports re-read the repository they are in.
+    write(&root.join("r07"), "r07.txt", "changed too\n");
+    let changes = crate::watcher::Changes {
+        paths: [root.join("r07/r07.txt")].into_iter().collect(),
+        rescan: false,
+    };
+    ui.ws(move |ws| ws.files_changed(&changes));
+    let r07 = root.join("r07");
+    ui.until("r07's change shows", move |ws| {
+        ws.repos.with_untracked(|r| {
+            r.iter()
+                .any(|r| r.path == r07 && !r.status.entries.is_empty())
+        })
+    });
+}
+
+#[test]
+fn next_file_stays_in_the_selected_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", true);
+    write(&alpha, "alpha2.txt", "n\n");
+    let beta = sub_repo(&root, "beta", true);
+    let mut ui = open(&root);
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("alpha.txt"));
+    ui.press("id:repo-beta");
+    assert_eq!(active_path(&mut ui), Some(beta.clone()));
+    // alpha's change no longer shows; the next file is beta's.
+    assert_eq!(ui.shown(), None);
+    ui.key("mod+alt+down");
+    assert_eq!(ui.shown_path().as_deref(), Some("beta.txt"));
+    assert_eq!(active_path(&mut ui), Some(beta));
+}
+
+#[test]
+fn each_repository_keeps_its_draft_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", true);
+    let beta = sub_repo(&root, "beta", true);
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(alpha.clone()));
+    ui.type_into("id:commit-message", "alpha draft");
+    let select = |ui: &mut Ui, repo: &Path| {
+        let repo = repo.to_path_buf();
+        ui.ws(move |ws| ws.set_active_repo(repo));
+    };
+    select(&mut ui, &beta);
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
+    ui.ws(|ws| ws.commit_message.set("beta draft".into()));
+    let a = alpha.clone();
+    assert_eq!(ui.ws(move |ws| ws.draft_message(&a)), "alpha draft");
+    select(&mut ui, &alpha);
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "alpha draft");
+    select(&mut ui, &beta);
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "beta draft");
+    // Committing empties the draft of the repository committed to only.
+    let row = change(&beta, "beta.txt", false);
+    ui.ws(move |ws| ws.set_staged(vec![row], true));
+    ui.until("beta's change is staged", |ws| {
+        ws.repos.with(|r| {
+            r[1].status
+                .entries
+                .first()
+                .is_some_and(|e| e.staged.is_some())
+        })
+    });
+    ui.ws(|ws| ws.commit());
+    ui.until("beta commits", |ws| {
+        ws.repos.with(|r| r[1].status.entries.is_empty())
+    });
+    assert_eq!(last_subject(&beta), "beta draft");
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
+    let a = alpha.clone();
+    assert_eq!(ui.ws(move |ws| ws.draft_message(&a)), "alpha draft");
+}
+
+#[test]
+fn switching_repository_drops_what_belonged_to_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let alpha = sub_repo(&root, "alpha", true);
+    let beta = sub_repo(&root, "beta", false);
+    commit_message_to(&beta, "beta's own");
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(alpha.clone()));
+    // A change shows, a tag is on and a branch is being named, all alpha's.
+    ui.press("id:change-u-alpha.txt");
+    ui.ws(|ws| {
+        ws.commit_tag_on.set(true);
+        ws.commit_tag.set("v1".into());
+        ws.begin_branch_prompt(BranchPromptKind::Create { start: None });
+    });
+    assert!(ui.ws(|ws| ws.branch_prompt.get_untracked().is_some()));
+    assert_eq!(ui.picked(), ["alpha.txt"]);
+    ui.ws(|ws| ws.set_tab(Tab::History));
+    ui.until("alpha's history shows", |ws| {
+        ws.history.with(|h| !h.is_empty())
+    });
+    let b = beta.clone();
+    ui.ws(move |ws| ws.set_active_repo(b));
+    assert_eq!(ui.shown(), None);
+    assert!(ui.picked().is_empty());
+    assert!(ui.ws(|ws| ws.branch_prompt.get_untracked().is_none()));
+    assert!(ui.ws(|ws| !ws.commit_tag_on.get_untracked()));
+    assert_eq!(ui.ws(|ws| ws.commit_tag.get_untracked()), "");
+    ui.until("beta's history shows", |ws| {
+        ws.history
+            .with(|h| h.first().is_some_and(|c| c.subject == "beta's own"))
+    });
+}
+
+#[test]
+fn the_selected_repository_is_remembered_per_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    sub_repo(&root, "alpha", false);
+    let beta = sub_repo(&root, "beta", true);
+    let gamma = sub_repo(&root, "gamma", false);
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(beta));
+    ui.press("id:repo-gamma");
+    assert_eq!(active_path(&mut ui), Some(gamma.clone()));
+    let store = Store::load(&ui.store);
+    assert_eq!(store.selected_repo.get(&root), Some(&gamma));
+    drop(ui);
+
+    // Opened again, gamma is selected though beta has the changes.
+    let config = tempfile::tempdir().unwrap();
+    store.save(&config.path().join("projects.json")).unwrap();
+    let mut ui = start(Some(&root), config, None);
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    assert_eq!(active_path(&mut ui), Some(gamma.clone()));
+    drop(ui);
+
+    // A remembered repository that went falls back to the first with changes.
+    std::fs::remove_dir_all(&gamma).unwrap();
+    let config = tempfile::tempdir().unwrap();
+    store.save(&config.path().join("projects.json")).unwrap();
+    let mut ui = start(Some(&root), config, None);
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    assert_eq!(active_path(&mut ui), Some(root.join("beta")));
+}
+
+#[test]
+fn syncing_is_per_repository_and_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let remotes = tempfile::tempdir().unwrap();
+    let alpha = sub_repo_with_remote(&root, remotes.path(), "alpha");
+    let beta = sub_repo_with_remote(&root, remotes.path(), "beta");
+    commit_upstream(remotes.path(), "beta");
+    let mut ui = open(&root);
+    assert_eq!(active_path(&mut ui), Some(alpha.clone()));
+    // alpha is busy: beta can still fetch.
+    let a = alpha.clone();
+    ui.ws(move |ws| {
+        ws.syncing
+            .update(|s| _ = s.insert(a, super::state::SyncKind::Fetch))
+    });
+    let b = beta.clone();
+    ui.ws(move |ws| ws.set_active_repo(b));
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Fetch));
+    ui.until("beta fetched", |ws| ws.syncing.with(|s| s.len() == 1));
+    let b = beta.clone();
+    ui.until("beta falls behind", move |ws| {
+        ws.repos
+            .with(|r| r.iter().any(|r| r.path == b && r.status.behind == 1))
+    });
+    assert!(has_toast(&mut ui, "beta: Fetched from origin"));
+    let (a, b) = (alpha.clone(), beta.clone());
+    let (alpha_busy, beta_fetched) = ui.ws(move |ws| {
+        (
+            untracked(|| ws.sync_state(&a)),
+            untracked(|| ws.last_fetched(&b)).is_some(),
+        )
+    });
+    assert_eq!(alpha_busy, Some(super::state::SyncKind::Fetch));
+    assert!(beta_fetched);
+    // Pull's count follows beta, which shows.
+    ui.app.wait_for("text:Pull 1").unwrap();
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Pull));
+    let b = beta.clone();
+    ui.until("beta pulls", move |ws| {
+        ws.repos
+            .with(|r| r.iter().any(|r| r.path == b && r.status.behind == 0))
+    });
+    assert!(has_toast(&mut ui, "beta: Pulled main"));
+    assert_eq!(last_subject(&beta), "from elsewhere");
+}
+
+#[test]
+fn fetch_all_fetches_every_repository_a_few_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let remotes = tempfile::tempdir().unwrap();
+    let names = ["r1", "r2", "r3", "r4", "r5"];
+    let repos: Vec<PathBuf> = names
+        .iter()
+        .map(|name| sub_repo_with_remote(&root, remotes.path(), name))
+        .collect();
+    // One without a remote is left out.
+    sub_repo(&root, "local", false);
+    commit_upstream(remotes.path(), "r2");
+    commit_upstream(remotes.path(), "r5");
+    let mut ui = open(&root);
+    ui.ws(|ws| ws.fetch_all());
+    assert!(ui.ws(|ws| ws.fetching_all.get_untracked()));
+    ui.until("every fetch is done", |ws| !ws.fetching_all.get_untracked());
+    assert!(has_toast(&mut ui, "Fetched 5 repositories"));
+    assert_eq!(ui.error(), None);
+    ui.until("the counts follow", |ws| !ws.is_refreshing());
+    assert_eq!(behind(&mut ui, &repos[1]), 1);
+    assert_eq!(behind(&mut ui, &repos[4]), 1);
+    assert_eq!(behind(&mut ui, &repos[0]), 0);
+    let fetched = ui.ws(|ws| ws.last_fetch.with_untracked(|last| last.len()));
+    assert!(fetched >= 5, "{fetched}");
+    assert!(ui.ws(|ws| ws.syncing.with_untracked(|s| s.is_empty())));
+
+    // A remote that cannot be reached is named; the rest still fetch.
+    git::run(
+        &repos[2],
+        &["remote", "set-url", "origin", "/nowhere/at/all.git"],
+    )
+    .unwrap();
+    ui.ws(|ws| ws.fetch_all());
+    ui.until("every fetch is done", |ws| !ws.fetching_all.get_untracked());
+    assert!(has_toast(&mut ui, "Fetched 4 repositories of 5"));
+    let error = ui.error().unwrap_or_default();
+    assert!(
+        error.starts_with("Could not fetch 1 repository:\nr3: "),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_branch_without_upstream_offers_to_publish() {
+    let (dir, remote) = with_remote();
+    let root = dir.path().canonicalize().unwrap();
+    git::run(&root, &["switch", "-q", "-c", "topic"]).unwrap();
+    commit_message_to(&root, "one");
+    write(&root, "b.txt", "b\n");
+    commit_all(&root, "two");
+    let mut ui = open(&root);
+    ui.app.wait_for("text:Publish 2").unwrap();
+    assert_eq!(
+        ui.ws(|ws| ws.repos.with_untracked(|r| r[0].status.unpublished)),
+        2
+    );
+    // Pulling has nothing to pull from.
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Pull));
+    assert!(ui.error().unwrap_or_default().contains("no upstream"));
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Push));
+    ui.until("the branch is published", |ws| {
+        ws.repos
+            .with(|r| r[0].status.upstream.as_deref() == Some("origin/topic"))
+    });
+    assert!(has_toast(&mut ui, "Published topic to origin"));
+    assert!(has_ref(remote.path(), "refs/heads/topic"));
+    ui.app.wait_for_gone("text:Publish 2", PATIENCE).unwrap();
+
+    // Deleted on the remote: the upstream is gone, not 0/0.
+    git::run(&root, &["push", "-q", "origin", "--delete", "topic"]).unwrap();
+    ui.ws(|ws| ws.refresh());
+    ui.until("the upstream is gone", |ws| {
+        ws.repos.with(|r| r[0].status.upstream_gone)
+    });
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Pull));
+    assert!(ui.error().unwrap_or_default().contains("is gone"));
+
+    // Detached: neither pulls nor pushes.
+    git::run(&root, &["switch", "-q", "--detach", "HEAD"]).unwrap();
+    ui.ws(|ws| ws.refresh());
+    ui.until("HEAD is detached", |ws| {
+        ws.repos.with(|r| r[0].status.detached)
+    });
+    ui.ws(|ws| ws.error.set(None));
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Push));
+    assert!(ui.error().unwrap_or_default().contains("detached"));
+}

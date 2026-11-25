@@ -103,6 +103,7 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
                 item(NewTag),
                 sep(),
                 item(Fetch),
+                item(FetchAll),
                 item(Pull),
                 item(Push),
             ],
@@ -194,6 +195,17 @@ mod tests {
         assert!(!shown("alt+z"));
         assert!(!shown("escape"));
         assert!(!shown("f"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hints_read_the_bindings() {
+        assert_eq!(
+            Command::Fetch.hint("Fetch from the remote"),
+            "Fetch from the remote (⇧⌘T)"
+        );
+        assert_eq!(Command::FetchAll.key_label().as_deref(), Some("⌥⇧⌘T"));
+        assert_eq!(Command::NewTag.hint("New Tag"), "New Tag");
     }
 
     #[test]

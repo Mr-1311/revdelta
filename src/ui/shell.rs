@@ -53,6 +53,9 @@ pub struct Shell {
     pub active: Signal<u64>,
     /// The repositories found under the home folder, once searched.
     pub found: Signal<Option<Vec<PathBuf>>>,
+    /// A terminal has the keyboard focus: the menu bar's Copy and Paste
+    /// are its own.
+    pub terminal_focused: Signal<bool>,
 }
 
 impl Shell {
@@ -82,6 +85,7 @@ impl Shell {
             pages: signal(Vec::new()),
             active: signal(0),
             found: signal(None),
+            terminal_focused: signal(false),
         };
         if let Some(project) = open {
             shell.update_store(|store| store.remember(&project));

@@ -21,6 +21,7 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{Size as BtnSize, Tone, btn, c, icon, icon_button, tok};
+use super::shell::Shell;
 use super::state::Ws;
 use crate::app::display_name;
 use crate::terminal::{Key, Size, TermMode, Terminal, TerminalEvent, key_bytes, paste_bytes};
@@ -395,6 +396,7 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
         // Another tab's terminal may be the one that has the keyboard.
         if session.focused.get_untracked() {
             FOCUSED.with(|focused| focused.set(None));
+            ws.shell.terminal_focused.set(false);
         }
         NEWEST.with(|newest| newest.set(None));
         if let Some(task) = session.events.with(Option::take) {
@@ -433,7 +435,7 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
                         .on_responder_release(move |_: &ResponderEvent| session.release())
                         .on_responder_terminate(move |_: &ResponderEvent| session.release()),
                 )
-                .child(keyboard(session)),
+                .child(keyboard(session, ws.shell)),
         )
         .into_element()
 }
@@ -506,7 +508,7 @@ const BLANK: char = '\u{200B}';
 
 /// The hidden input that holds the keyboard focus, and the keys bound
 /// while it does.
-fn keyboard(session: Session) -> View {
+fn keyboard(session: Session, shell: Shell) -> View {
     view()
         .absolute()
         .left(px(0.0))
@@ -526,10 +528,12 @@ fn keyboard(session: Session) -> View {
                 .on_focus(move |_: &()| {
                     session.focused.set(true);
                     FOCUSED.with(|focused| focused.set(Some(session)));
+                    shell.terminal_focused.set(true);
                 })
                 .on_blur(move |_: &()| {
                     session.focused.set(false);
                     FOCUSED.with(|focused| focused.set(None));
+                    shell.terminal_focused.set(false);
                 })
                 .on_change(move |text: &str| {
                     let text = text.replace(BLANK, "");

@@ -86,8 +86,18 @@ pub struct Editing {
     pub stale: bool,
     /// Bumped when the editor should start over with what it holds.
     pub load: u64,
-    /// A Markdown file shows in the rich editor rather than as its text.
-    pub rich: bool,
+    /// How the file shows.
+    pub look: Look,
+}
+
+/// How an open file shows: as its text in the code editor, or, for
+/// Markdown, in the rich editor, or rendered and read-only when the rich
+/// editor could not keep all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Text,
+    Rich,
+    Preview,
 }
 
 /// The diff the main pane shows.
@@ -628,8 +638,13 @@ impl Ws {
     }
 
     fn shows_rich(self) -> bool {
+        self.look() == Some(Look::Rich)
+    }
+
+    /// How the open file shows, if one is open.
+    fn look(self) -> Option<Look> {
         self.editing
-            .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.rich))
+            .with_untracked(|editing| editing.as_ref().map(|e| e.look))
     }
 
     pub fn is_dirty(self) -> bool {
@@ -711,25 +726,24 @@ impl Ws {
         }
     }
 
-    /// Switches a Markdown file between the rich editor and its text,
+    /// Switches a Markdown file between its text and the rich editor (or
+    /// the preview, when the rich editor would drop part of the text),
     /// unsaved edits and all.
     pub fn toggle_raw(self) {
-        let rich = self.editing.with_untracked(|editing| {
+        let look = self.editing.with_untracked(|editing| {
             editing
                 .as_ref()
                 .filter(|e| is_markdown(&e.path))
-                .map(|e| e.rich)
+                .map(|e| e.look)
         });
-        match rich {
-            Some(true) => self.show_raw(),
-            Some(false) => {
-                if self.read_rich(&self.editor_value()) {
-                    self.restart_editor(true);
-                } else {
-                    self.error
-                        .set(Some("This file could not be read as Markdown.".into()));
-                }
-            }
+        match look {
+            Some(Look::Rich | Look::Preview) => self.show_raw(),
+            Some(Look::Text) => match self.markdown_look(&self.editor_value()) {
+                Look::Text => self
+                    .error
+                    .set(Some("This file could not be read as Markdown.".into())),
+                look => self.restart_editor(look),
+            },
             None => {}
         }
     }
@@ -737,7 +751,22 @@ impl Ws {
     /// Shows the open file as its text, in the code editor.
     pub fn show_raw(self) {
         self.rich.with(|rich| *rich = None);
-        self.restart_editor(false);
+        self.restart_editor(Look::Text);
+    }
+
+    /// How Markdown `text` shows: in the rich editor, read into it, unless
+    /// the editor would drop part of it (front matter, HTML, ...): then
+    /// rendered, read-only. As text when it cannot be read.
+    fn markdown_look(self, text: &SharedString) -> Look {
+        if !super::markdown_view::source_losses(text).is_empty() {
+            self.rich.with(|rich| *rich = None);
+            return Look::Preview;
+        }
+        if self.read_rich(text) {
+            Look::Rich
+        } else {
+            Look::Text
+        }
     }
 
     /// Reads `text` into the rich editor's document: false when it cannot
@@ -749,15 +778,15 @@ impl Ws {
         read
     }
 
-    /// Starts the editor over with what it holds, rich or as text.
-    fn restart_editor(self, rich: bool) {
+    /// Starts the editor over with what it holds, shown as `look`.
+    fn restart_editor(self, look: Look) {
         let load = self.gens.with(|gens| {
             gens.load += 1;
             gens.load
         });
         self.editing.update(|editing| {
             if let Some(editing) = editing {
-                editing.rich = rich;
+                editing.look = look;
                 editing.load = load;
             }
         });
@@ -1227,14 +1256,14 @@ impl Ws {
                         }
                     } else if editing.saved != text {
                         self.editor_text.with(|t| *t = text.clone());
-                        // The rich editor starts over on the new text; the
-                        // code editor takes it in place.
-                        let rich = editing.rich && self.read_rich(&text);
+                        // The rich editor and the preview start over on the
+                        // new text; the code editor takes it in place.
+                        let look = (editing.look != Look::Text).then(|| self.markdown_look(&text));
                         self.editing.update(|e| {
                             if let Some(e) = e {
                                 e.saved = text.clone();
-                                if editing.rich {
-                                    e.rich = rich;
+                                if let Some(look) = look {
+                                    e.look = look;
                                     e.load = load;
                                 }
                             }
@@ -1255,13 +1284,18 @@ impl Ws {
                     if !from_search {
                         self.editor_search.set(None);
                     }
-                    // Markdown reads in the rich editor, unless a line of
-                    // it is to be shown: lines are the code editor's.
+                    // Markdown reads in the rich editor (or the preview),
+                    // unless a line of it is to be shown: lines are the
+                    // code editor's.
                     let to_line = self
                         .reveal
                         .with(|reveal| reveal.as_ref().is_some_and(|r| r.path == path));
-                    let rich = is_markdown(&path) && !to_line && self.read_rich(&text);
-                    if !rich {
+                    let look = if is_markdown(&path) && !to_line {
+                        self.markdown_look(&text)
+                    } else {
+                        Look::Text
+                    };
+                    if look != Look::Rich {
                         self.rich.with(|r| *r = None);
                     }
                     self.editor_text.with(|t| *t = text.clone());
@@ -1271,7 +1305,7 @@ impl Ws {
                         dirty: false,
                         stale: false,
                         load,
-                        rich,
+                        look,
                     }));
                 }
             }
@@ -2267,7 +2301,7 @@ impl Ws {
                         focus,
                     })
                 });
-                if loaded && self.shows_rich() {
+                if loaded && self.look() != Some(Look::Text) {
                     // Lines are the code editor's: the file shows as text.
                     self.show_raw();
                     self.task(async move {

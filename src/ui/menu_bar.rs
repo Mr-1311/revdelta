@@ -1,396 +1,213 @@
-//! The macOS menu bar: File, View and Repository menus beside the app,
-//! Edit and Window menus NSH makes.
+//! The macOS menu bar: the app menu, File, Edit, View, Repository and
+//! Window, built with NSH's application menu. A command's item runs it as
+//! its shortcut does.
 //!
-//! The menus are built with AppKit here (NSH had no Rust API for the
-//! application menu when they were written). A chosen item sends its command over a channel
-//! to a task on the engine's thread, which runs it as a shortcut would.
+//! The keymap sees a key before the menus' key equivalents do, so a
+//! keystroke bound in `shortcuts` runs its command once, from the keymap;
+//! an item's shortcut acts on its own only where the keymap leaves the
+//! key (a text field keeping ⌘A for itself, say), as AppKit's would.
 
-use std::sync::OnceLock;
-
-use dispatch2::DispatchQueue;
+use nsh_core::desktop::MenuRole;
+use nsh_core::element::desktop::{MenuItem, current_window, set_application_menu};
+use nsh_core::platform::Os;
 use nsh_core::prelude::*;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, NSObjectProtocol, Sel};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-use objc2_foundation::{NSObject, NSString};
 
 use super::shell::Shell;
 use super::shortcuts::Command;
 use crate::store::Appearance;
 
-/// What the menus ask the engine's thread to do.
-#[derive(Debug, Clone, Copy)]
-enum Message {
-    Run(Command),
-    Copy,
-    Paste,
-}
-
-static SENDER: OnceLock<async_channel::Sender<Message>> = OnceLock::new();
-
-fn send(message: Message) {
-    if let Some(sender) = SENDER.get() {
-        sender.try_send(message).ok();
-    }
-}
-
-define_class!(
-    /// The target of RevDelta's menu items.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RevDeltaMenuTarget"]
-    struct Target;
-
-    unsafe impl NSObjectProtocol for Target {}
-
-    impl Target {
-        /// A command's item: its tag is the command's index plus one.
-        #[unsafe(method(revdeltaCommand:))]
-        fn command(&self, item: &NSMenuItem) {
-            if let Some(command) = usize::try_from(item.tag() - 1)
-                .ok()
-                .and_then(|index| Command::ALL.get(index))
-            {
-                send(Message::Run(*command));
-            }
-        }
-
-        /// Copy: the terminal's selection while it has the keyboard, else
-        /// AppKit's own.
-        #[unsafe(method(revdeltaCopy:))]
-        fn copy(&self, _item: &NSMenuItem) {
-            send(Message::Copy);
-        }
-
-        #[unsafe(method(revdeltaPaste:))]
-        fn paste(&self, _item: &NSMenuItem) {
-            send(Message::Paste);
-        }
-
-        /// Select All: the text being edited's, else every row of the list.
-        #[unsafe(method(revdeltaSelectAll:))]
-        fn select_all(&self, _item: &NSMenuItem) {
-            if editing_text(MainThreadMarker::from(self)) {
-                forward(sel!(selectAll:));
-            } else {
-                send(Message::Run(Command::PickAll));
-            }
-        }
-    }
-);
-
-/// Whether a text view has the keyboard focus.
-fn editing_text(mtm: MainThreadMarker) -> bool {
-    let app = NSApplication::sharedApplication(mtm);
-    let Some(window) = app.keyWindow() else {
-        return false;
-    };
-    let Some(responder) = window.firstResponder() else {
-        return false;
-    };
-    AnyClass::get(c"NSText").is_some_and(|text| responder.isKindOfClass(text))
-}
-
-/// Sends a standard action down the responder chain.
-fn forward(action: Sel) {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: a standard action, sent to the first responder that answers.
-    unsafe {
-        app.sendAction_to_from(action, None, None);
-    }
-}
-
-/// Builds the menus and starts the task that runs their commands.
+/// Sets the menus, made again when the appearance changes (its check
+/// marks) or the terminal takes or gives up the keyboard (its Copy and
+/// Paste). Other desktops keep their windows' menu bars hidden with the
+/// title bar, and their keys are the keymap's alone.
 pub fn install(shell: Shell) {
-    let (sender, receiver) = async_channel::unbounded();
-    if SENDER.set(sender).is_err() {
-        // A second window shares the menus; the first one's task runs them.
+    if os() != Os::MacOs {
         return;
     }
-    shell.task(async move {
-        while let Ok(message) = receiver.recv().await {
-            match message {
-                Message::Run(command) => command.run(shell),
-                Message::Copy => {
-                    if !super::terminal_view::copy_selection() {
-                        DispatchQueue::main().exec_async(|| forward(sel!(copy:)));
-                    }
-                }
-                Message::Paste => {
-                    if !super::terminal_view::paste_clipboard() {
-                        DispatchQueue::main().exec_async(|| forward(sel!(paste:)));
-                    }
-                }
-            }
-        }
-    });
-    let appearance = shell.appearance.get_untracked();
-    DispatchQueue::main().exec_async(move || {
-        if let Some(mtm) = MainThreadMarker::new() {
-            build(mtm, appearance);
-        }
-    });
-    // The check mark follows the chosen appearance.
     effect(move || {
         let appearance = shell.appearance.get();
-        DispatchQueue::main().exec_async(move || {
-            if let Some(mtm) = MainThreadMarker::new() {
-                check_appearance(mtm, appearance);
-            }
-        });
+        let terminal = shell.terminal_focused.get();
+        set_application_menu(menus(shell, appearance, terminal));
     });
 }
 
-thread_local! {
-    /// The target of every item (menu items do not retain their targets).
-    static TARGET: std::cell::RefCell<Option<Retained<Target>>> = const { std::cell::RefCell::new(None) };
-}
-
-fn target(mtm: MainThreadMarker) -> Retained<Target> {
-    TARGET.with(|slot| {
-        slot.borrow_mut()
-            .get_or_insert_with(|| {
-                let target = Target::alloc(mtm).set_ivars(());
-                // SAFETY: NSObject's initializer.
-                unsafe { msg_send![super(target), init] }
-            })
-            .clone()
-    })
-}
-
-/// One entry of a menu.
-enum Entry {
-    Command(Command),
-    Separator,
-    Submenu(&'static str, Vec<Entry>),
-}
-
-fn build(mtm: MainThreadMarker, appearance: Appearance) {
+pub(crate) fn menus(shell: Shell, appearance: Appearance, terminal: bool) -> Vec<MenuItem> {
     use Command::*;
-    use Entry::{Command as C, Separator as S, Submenu};
-    let app = NSApplication::sharedApplication(mtm);
-    let Some(bar) = app.mainMenu() else {
-        return;
-    };
-    let file = vec![
-        C(NewTab),
-        C(AddProject),
-        C(CloseTab),
-        S,
-        C(Refresh),
-        S,
-        C(EditFile),
-        C(SaveFile),
-    ];
-    let view = vec![
-        C(ShowChanges),
-        C(ShowFiles),
-        C(ShowHistory),
-        C(ShowSearch),
-        C(FindInProject),
-        S,
-        C(ToggleDiffMode),
-        C(ToggleSoftWrap),
-        C(ToggleWholeFile),
-        S,
-        C(ToggleTerminal),
-        S,
-        Submenu(
-            "Appearance",
-            vec![
-                C(UseSystemAppearance),
-                S,
-                C(UseLightAppearance),
-                C(UseDarkAppearance),
+    let item = |command: Command| command_item(shell, command);
+    let check = |command: Command, on: bool| item(command).checked(on);
+    let sep = MenuItem::separator;
+    vec![
+        // AppKit titles the first menu with the app's name.
+        MenuItem::submenu(
+            "RevDelta",
+            [
+                MenuItem::role(MenuRole::About),
+                sep(),
+                MenuItem::role(MenuRole::Hide),
+                MenuItem::role(MenuRole::HideOthers),
+                sep(),
+                MenuItem::role(MenuRole::Quit),
             ],
         ),
-        S,
-        C(NextChange),
-        C(PreviousChange),
-        C(NextFile),
-        C(PreviousFile),
-        S,
-        C(NextTab),
-        C(PreviousTab),
-    ];
-    let repository = vec![
-        C(Commit),
-        C(NewBranch),
-        C(NewTag),
-        S,
-        C(Fetch),
-        C(Pull),
-        C(Push),
-    ];
-    // After the app menu: File; after Edit: View and Repository.
-    let edit_at = (0..bar.numberOfItems()).find(|&index| {
-        bar.itemAtIndex(index)
-            .and_then(|item| item.submenu())
-            .is_some_and(|menu| menu.title().to_string() == "Edit")
-    });
-    bar.insertItem_atIndex(&holder(mtm, "File", &file), 1);
-    let after_edit = edit_at.map_or(bar.numberOfItems(), |index| index + 2);
-    bar.insertItem_atIndex(&holder(mtm, "View", &view), after_edit);
-    bar.insertItem_atIndex(&holder(mtm, "Repository", &repository), after_edit + 1);
-    take_over_edit_menu(mtm, &bar);
-    free_close_key(&bar);
-    check_appearance(mtm, appearance);
+        MenuItem::submenu(
+            "File",
+            [
+                item(NewTab),
+                item(AddProject),
+                item(CloseTab),
+                sep(),
+                item(Refresh),
+                sep(),
+                item(EditFile),
+                item(SaveFile),
+            ],
+        ),
+        MenuItem::submenu("Edit", edit_menu(shell, terminal)),
+        MenuItem::submenu(
+            "View",
+            [
+                item(ShowChanges),
+                item(ShowFiles),
+                item(ShowHistory),
+                item(ShowSearch),
+                item(FindInProject),
+                sep(),
+                item(ToggleDiffMode),
+                item(ToggleSoftWrap),
+                item(ToggleWholeFile),
+                sep(),
+                item(ToggleTerminal),
+                sep(),
+                MenuItem::submenu(
+                    "Appearance",
+                    [
+                        check(UseSystemAppearance, appearance == Appearance::System),
+                        sep(),
+                        check(UseLightAppearance, appearance == Appearance::Light),
+                        check(UseDarkAppearance, appearance == Appearance::Dark),
+                    ],
+                ),
+                sep(),
+                item(NextChange),
+                item(PreviousChange),
+                item(NextFile),
+                item(PreviousFile),
+                sep(),
+                item(NextTab),
+                item(PreviousTab),
+            ],
+        ),
+        MenuItem::submenu(
+            "Repository",
+            [
+                item(Commit),
+                item(NewBranch),
+                item(NewTag),
+                sep(),
+                item(Fetch),
+                item(Pull),
+                item(Push),
+            ],
+        ),
+        MenuItem::submenu(
+            "Window",
+            [
+                MenuItem::role(MenuRole::Minimize),
+                MenuItem::role(MenuRole::Zoom),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+                sep(),
+                // ⌘W closes a tab: the window's Close goes without a key
+                // (a role would bring its ⌘W along).
+                MenuItem::new("Close").on_select(|| current_window().close()),
+            ],
+        ),
+    ]
 }
 
-fn holder(mtm: MainThreadMarker, title: &str, entries: &[Entry]) -> Retained<NSMenuItem> {
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
-    for entry in entries {
-        match entry {
-            Entry::Separator => menu.addItem(&NSMenuItem::separatorItem(mtm)),
-            Entry::Submenu(title, entries) => menu.addItem(&holder(mtm, title, entries)),
-            Entry::Command(command) => {
-                let (key, mask) = command
-                    .keystroke()
-                    .and_then(key_equivalent)
-                    .unwrap_or_else(|| (String::new(), NSEventModifierFlags::empty()));
-                // SAFETY: the action is the target's own.
-                let item = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(command.title()),
-                        Some(sel!(revdeltaCommand:)),
-                        &NSString::from_str(&key),
-                    )
-                };
-                if !key.is_empty() {
-                    item.setKeyEquivalentModifierMask(mask);
-                }
-                let index = Command::ALL.iter().position(|c| c == command).unwrap_or(0);
-                item.setTag(index as isize + 1);
-                // SAFETY: the target answers the action and lives as long as
-                // the app (it is kept in `TARGET`).
-                unsafe { item.setTarget(Some(&target(mtm))) };
-                menu.addItem(&item);
-            }
-        }
-    }
-    // SAFETY: an item with no action, holding the submenu.
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            None,
-            &NSString::from_str(""),
+/// The text commands, which the focused field carries out. While the
+/// terminal has the keyboard, Copy and Paste are its own: its hidden input
+/// holds no text to copy, and a paste goes to the shell as one.
+fn edit_menu(shell: Shell, terminal: bool) -> Vec<MenuItem> {
+    let (copy, paste) = if terminal {
+        (
+            MenuItem::new("Copy").shortcut("mod+c").on_select(|| {
+                super::terminal_view::copy_selection();
+            }),
+            MenuItem::new("Paste").shortcut("mod+v").on_select(|| {
+                super::terminal_view::paste_clipboard();
+            }),
+        )
+    } else {
+        (
+            MenuItem::role(MenuRole::Copy),
+            MenuItem::role(MenuRole::Paste),
         )
     };
-    item.setSubmenu(Some(&menu));
-    item
+    vec![
+        MenuItem::role(MenuRole::Undo),
+        MenuItem::role(MenuRole::Redo),
+        MenuItem::separator(),
+        MenuItem::role(MenuRole::Cut),
+        copy,
+        paste,
+        MenuItem::role(MenuRole::SelectAll),
+        // The rows' Select All: ⌘A picks them where no text has the
+        // keyboard; the item above is the text's.
+        MenuItem::new(Command::PickAll.title()).on_select(move || Command::PickAll.run(shell)),
+    ]
 }
 
-/// Points the Edit menu's Copy, Paste and Select All at the target, which
-/// decides between the terminal or the lists and AppKit's own handling.
-fn take_over_edit_menu(mtm: MainThreadMarker, bar: &NSMenu) {
-    for index in 0..bar.numberOfItems() {
-        let Some(menu) = bar.itemAtIndex(index).and_then(|item| item.submenu()) else {
-            continue;
-        };
-        for index in 0..menu.numberOfItems() {
-            let Some(item) = menu.itemAtIndex(index) else {
-                continue;
-            };
-            let replacement = match item.action() {
-                Some(action) if action == sel!(copy:) => sel!(revdeltaCopy:),
-                Some(action) if action == sel!(paste:) => sel!(revdeltaPaste:),
-                Some(action) if action == sel!(selectAll:) => sel!(revdeltaSelectAll:),
-                _ => continue,
-            };
-            // SAFETY: the target answers the replacement actions.
-            unsafe {
-                item.setAction(Some(replacement));
-                item.setTarget(Some(&target(mtm)));
-            }
-        }
+/// The item of `command`, with its shortcut shown when the menu may take
+/// it.
+fn command_item(shell: Shell, command: Command) -> MenuItem {
+    let item = MenuItem::new(command.title()).on_select(move || command.run(shell));
+    match command.keystroke().filter(|keystroke| shown(keystroke)) {
+        Some(keystroke) => item.shortcut(keystroke),
+        None => item,
     }
 }
 
-/// ⌘W closes a tab, not the window; the Window menu's Close keeps its name.
-fn free_close_key(bar: &NSMenu) {
-    for index in 0..bar.numberOfItems() {
-        let Some(menu) = bar.itemAtIndex(index).and_then(|item| item.submenu()) else {
-            continue;
-        };
-        for index in 0..menu.numberOfItems() {
-            if let Some(item) = menu.itemAtIndex(index)
-                && item.action() == Some(sel!(performClose:))
-            {
-                item.setKeyEquivalent(&NSString::from_str(""));
-            }
-        }
-    }
-}
-
-fn check_appearance(mtm: MainThreadMarker, appearance: Appearance) {
-    let app = NSApplication::sharedApplication(mtm);
-    let Some(bar) = app.mainMenu() else {
-        return;
-    };
-    for (command, on) in [
-        (
-            Command::UseSystemAppearance,
-            appearance == Appearance::System,
-        ),
-        (Command::UseLightAppearance, appearance == Appearance::Light),
-        (Command::UseDarkAppearance, appearance == Appearance::Dark),
-    ] {
-        let tag = Command::ALL.iter().position(|c| *c == command).unwrap_or(0) as isize + 1;
-        if let Some(item) = find(&bar, tag) {
-            item.setState(isize::from(on));
-        }
-    }
-}
-
-fn find(menu: &NSMenu, tag: isize) -> Option<Retained<NSMenuItem>> {
-    if let Some(item) = menu.itemWithTag(tag)
-        && item.submenu().is_none()
-    {
-        return Some(item);
-    }
-    (0..menu.numberOfItems()).find_map(|index| {
-        let sub = menu.itemAtIndex(index)?.submenu()?;
-        find(&sub, tag)
-    })
-}
-
-/// A keystroke as AppKit's key equivalent and modifier mask. Keys a text
-/// field or the terminal needs plain (Escape, Option letters) are left to
-/// the window.
-fn key_equivalent(keystroke: &str) -> Option<(String, NSEventModifierFlags)> {
-    let mut mask = NSEventModifierFlags::empty();
+/// Whether a keystroke goes on its menu item. A key a text field or the
+/// terminal types (Option letters, Escape, Return) is left to the window:
+/// as a key equivalent it would be the menu's even where the keymap lets
+/// the field have it.
+fn shown(keystroke: &str) -> bool {
     let mut parts: Vec<&str> = keystroke.split('+').collect();
-    let key = parts.pop()?;
-    for part in parts {
-        mask |= match part {
-            "mod" | "cmd" => NSEventModifierFlags::Command,
-            "shift" => NSEventModifierFlags::Shift,
-            "alt" => NSEventModifierFlags::Option,
-            "ctrl" => NSEventModifierFlags::Control,
-            _ => return None,
-        };
+    let key = parts.pop().unwrap_or_default();
+    let commands = parts
+        .iter()
+        .any(|part| matches!(*part, "mod" | "cmd" | "ctrl"));
+    let function = matches!(key, "up" | "down" | "left" | "right")
+        || key
+            .strip_prefix('f')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    commands || function
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown;
+    use crate::ui::shortcuts::Command;
+
+    #[test]
+    fn keys_a_field_types_stay_off_the_menus() {
+        assert!(shown("mod+t"));
+        assert!(shown("shift+ctrl+tab"));
+        assert!(shown("mod+alt+down"));
+        assert!(shown("f7"));
+        assert!(shown("shift+f7"));
+        assert!(!shown("alt+z"));
+        assert!(!shown("escape"));
+        assert!(!shown("f"));
     }
-    let function = |code: u32| char::from_u32(code).map(String::from);
-    let key = match key {
-        "enter" => "\r".to_owned(),
-        "tab" => "\t".to_owned(),
-        "up" => function(0xF700)?,
-        "down" => function(0xF701)?,
-        "f7" => function(0xF70A)?,
-        key if key.chars().count() == 1 => key.to_owned(),
-        _ => return None,
-    };
-    let plain_or_option = !mask
-        .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
-        && key.chars().all(|c| (c as u32) < 0xF700);
-    if plain_or_option {
-        return None;
+
+    #[test]
+    fn every_shown_keystroke_is_a_menu_shortcut() {
+        for command in Command::ALL {
+            if let Some(keystroke) = command.keystroke().filter(|k| shown(k)) {
+                nsh_core::desktop::Shortcut::parse(keystroke, true)
+                    .unwrap_or_else(|e| panic!("{command:?}: {e}"));
+            }
+        }
     }
-    Some((key, mask))
 }

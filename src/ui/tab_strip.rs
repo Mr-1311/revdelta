@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use nsh_core::element::desktop::title_bar;
+use nsh_base::{TitleBarElement, title_bar};
 use nsh_core::element::{ClaimRequest, ResponderEvent, TouchClaim};
 use nsh_core::prelude::*;
 
@@ -58,13 +58,12 @@ struct Drag {
     moved: f32,
 }
 
-/// The title bar.
-pub fn strip(shell: Shell) -> View {
+/// The title bar: NSH's, which drags the window, zooms it on a double
+/// click and keeps its content clear of the window's own buttons.
+pub fn strip(shell: Shell) -> TitleBarElement {
+    // The bar's width less the window's buttons.
     let bar_width = signal(0.0_f32);
-    let room = move || {
-        let insets = title_bar();
-        bar_width.get() - insets.left.0 - insets.right.0 - RESERVED
-    };
+    let room = move || bar_width.get() - RESERVED;
     let width = computed(move || tab_width(room(), shell.pages.with(Vec::len)));
     let row = computed(move || width.get() * shell.pages.with(Vec::len) as f32);
     let drag = signal(None::<Drag>);
@@ -85,16 +84,14 @@ pub fn strip(shell: Shell) -> View {
             scroller.scroll_to(point(px(target), px(0.0)), true);
         }
     });
-    view()
+    let content = view()
         .flex_row()
-        .flex_none()
+        .flex_1()
         .items_end()
+        // As tall in full screen, where the window has no buttons.
         .h(px(TITLE_BAR))
-        .pl(move || title_bar().left + px(8.0))
-        .pr(move || title_bar().right + px(8.0))
+        .px_2()
         .gap_1()
-        .bg(c("title-bar"))
-        .window_drag(true)
         .on_layout(move |frame: &Bounds<Points>| bar_width.set(frame.size.width.0))
         .child(
             // NSH keeps a horizontal scroll view's bar on the desktop, so
@@ -137,7 +134,8 @@ pub fn strip(shell: Shell) -> View {
                     shell.new_tab()
                 })),
         )
-        .child(spacer())
+        .child(spacer());
+    title_bar().bg(c("title-bar")).child(content)
 }
 
 /// The name each tab goes by, for tab `id`.

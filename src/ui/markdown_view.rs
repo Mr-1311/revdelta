@@ -1,8 +1,11 @@
 //! Markdown files in NSH's rich editor: the file read into a document of
 //! the starter kit (with tables), its Markdown written back as it is
-//! edited, and what saving from there would drop of the file.
+//! edited, and what saving from there would drop of the file. A file with
+//! what the editor would drop shows rendered instead, read-only, in NSH's
+//! text view.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use markdown::mdast;
 use nsh_base::rich_editor::extensions::{ExtensionManager, kit, markdown::markdown};
@@ -11,9 +14,13 @@ use nsh_base::rich_editor::state::{EditorState, EditorStateConfig};
 use nsh_base::rich_editor::view::{
     EditorSession, NodeViews, RichEditorChange, RichEditorClasses, rich_editor,
 };
+use nsh_base::text_view::{CustomNode, Document, MarkdownOptions, Parser};
+use nsh_base::{TextViewClasses, TextViewLinks, text_view};
 use nsh_core::prelude::*;
 use serde_json::json;
 
+use super::icons::Icon;
+use super::kit::{Size, Tone, btn, c, icon, mono, tok};
 use super::state::Ws;
 
 /// A Markdown file's document in the rich editor.
@@ -106,7 +113,7 @@ impl RichDoc {
 }
 
 /// What `text` has that the editor reads as plain text or drops.
-fn source_losses(text: &str) -> Vec<&'static str> {
+pub fn source_losses(text: &str) -> Vec<&'static str> {
     let mut options = markdown::ParseOptions::gfm();
     options.constructs.frontmatter = true;
     let Ok(root) = markdown::to_mdast(text, &options) else {
@@ -158,6 +165,141 @@ pub fn rich_view(ws: Ws, session: EditorSession) -> impl IntoElement {
             .on_change(move |_: &RichEditorChange| ws.rich_changed())
             .flex_1(),
     )
+}
+
+/// `text` rendered, read-only, for a file in `folder` the rich editor
+/// would not keep whole; a note above says why and offers its text.
+pub fn preview(ws: Ws, source: &str, folder: &Path) -> impl IntoElement {
+    let losses = source_losses(source);
+    let what = match losses.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let note = view()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .m_2()
+        .mb_0()
+        .pl_3()
+        .pr_1()
+        .py_1()
+        .gap_2()
+        .rounded(px(7.0))
+        .bg(move || tok("blue").opacity(0.08))
+        .border_1()
+        .border_color(move || tok("blue").opacity(0.3))
+        .child(icon(Icon::FileText, 15.0, c("blue")))
+        .child(
+            text(format!(
+                "A preview: the rich editor can't keep this file's {what}. Edit it as text instead."
+            ))
+            .flex_1()
+            .text_sm()
+            .text_color(c("foreground")),
+        )
+        .child(btn(
+            Tone::Ghost,
+            Size::Tiny,
+            Some(Icon::FileCode),
+            Some("Edit as Text".into()),
+            move || ws.toggle_raw(),
+        ));
+    let page = text_view()
+        .document(Some(document(source, folder)))
+        .selectable(true)
+        .links(TextViewLinks::Open)
+        .classes(preview_classes())
+        .render_custom(|node: &CustomNode| front_matter(node))
+        .w_full()
+        .max_w(px(768.0))
+        .self_center()
+        .px_10()
+        .pt_6()
+        .pb_24();
+    view()
+        .test_id("markdown-preview")
+        .flex_1()
+        .min_h(px(0.0))
+        .child(note)
+        .child(scroll().flex_1().child(page))
+}
+
+/// The front matter, as its YAML in a quiet block: the only custom node
+/// the preview reads.
+fn front_matter(node: &CustomNode) -> AnyElement {
+    view()
+        .mb_4()
+        .px_4()
+        .py_3()
+        .rounded_md()
+        .bg(c("muted"))
+        .child(
+            text(node.text.trim_end().to_owned())
+                .font_family(mono())
+                .text_size(px(12.5))
+                .line_height(px(20.0))
+                .text_color(c("muted-foreground")),
+        )
+        .into_element()
+}
+
+/// `text` read as GitHub shows a README (front matter, HTML, formulas,
+/// alerts), its images' relative paths made the files' in `folder`: NSH
+/// loads a file only by its full path.
+fn document(text: &str, folder: &Path) -> Document {
+    let options = MarkdownOptions {
+        frontmatter: true,
+        ..MarkdownOptions::default()
+    };
+    let document = Parser::new().options(options).markdown(text);
+    let Ok(mut value) = serde_json::to_value(&document) else {
+        return document;
+    };
+    resolve_images(&mut value, folder);
+    serde_json::from_value(value).unwrap_or(document)
+}
+
+/// Makes the `src` of every image in `value` (a document as JSON) a path
+/// in `folder` when it is relative: not a URL, a `data:` URI or a path
+/// from the root.
+fn resolve_images(value: &mut serde_json::Value, folder: &Path) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|t| t.as_str()) == Some("image")
+                && let Some(serde_json::Value::String(src)) = map.get_mut("src")
+                && !src.is_empty()
+                && !src.contains(':')
+                && !src.starts_with('/')
+                && !src.starts_with('#')
+            {
+                *src = folder.join(&*src).display().to_string();
+            }
+            for child in map.values_mut() {
+                resolve_images(child, folder);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                resolve_images(item, folder);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The preview's look, the rich editor's.
+fn preview_classes() -> TextViewClasses {
+    TextViewClasses {
+        root: Some("text-[15px] leading-relaxed gap-3".into()),
+        heading1: Some("text-[28px] leading-tight pb-2 border-b border-border".into()),
+        heading2: Some("text-[22px] leading-snug pb-1.5 border-b border-border".into()),
+        code: Some("font-mono text-[13px] bg-muted".into()),
+        code_block: Some("rounded-md bg-muted".into()),
+        link: Some("text-primary underline".into()),
+        ..TextViewClasses::default()
+    }
 }
 
 /// The document's look, in the theme's colors: GitHub's reading of
@@ -231,6 +373,26 @@ fn classes() -> RichEditorClasses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preview_finds_images_beside_the_file() {
+        let source = "![a](img/a.png) ![b](https://example.com/b.png) ![c](/abs/c.png)\n\n\
+                      <img src=\"d.png\">\n";
+        let document = document(source, Path::new("/repo/docs"));
+        let json = serde_json::to_string(&document).unwrap();
+        assert!(json.contains(r#""src":"/repo/docs/img/a.png""#), "{json}");
+        assert!(
+            json.contains(r#""src":"https://example.com/b.png""#),
+            "{json}"
+        );
+        assert!(json.contains(r#""src":"/abs/c.png""#), "{json}");
+        assert!(json.contains(r#""src":"/repo/docs/d.png""#), "{json}");
+        // Front matter is a block of its own, not a rule and a heading.
+        let document = super::document("---\ntitle: x\n---\n\n# Hi\n", Path::new("/"));
+        let json = serde_json::to_string(&document).unwrap();
+        assert!(json.contains(r#""name":"frontmatter""#), "{json}");
+        assert!(!json.contains(r#""type":"rule""#), "{json}");
+    }
 
     #[test]
     fn an_unedited_document_is_its_source() {

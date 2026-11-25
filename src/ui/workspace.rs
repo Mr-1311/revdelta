@@ -16,7 +16,7 @@ use super::kit::{
     icon, icon_button, line, mono, row_icon, spacer, tip, tok, toolbar, toolbar_end, toolbar_start,
 };
 use super::shell::Shell;
-use super::state::{Tab, Ws};
+use super::state::{Look, Tab, Ws};
 use super::tab_strip::{self, TITLE_BAR};
 use super::{
     changes_panel, dialogs, diff_ruler, files_panel, history_panel, markdown_view, new_tab,
@@ -107,7 +107,6 @@ fn window_content(
     super::shortcuts::bind(shell);
     #[cfg(debug_assertions)]
     super::demo::run(shell);
-    #[cfg(all(target_os = "macos", not(test)))]
     super::menu_bar::install(shell);
     // The theme follows the choice made last time.
     if shell.appearance.get_untracked() != Appearance::System {
@@ -497,16 +496,24 @@ fn content(ws: Ws) -> AnyElement {
 
 fn file_editor(ws: Ws) -> AnyElement {
     // A new file (or one reloaded from disk, or switched between the rich
-    // editor and its text) starts a new editor; typing does not.
+    // editor, the preview and its text) starts a new editor; typing does
+    // not.
     let key = computed(move || {
         ws.editing
-            .with(|editing| editing.as_ref().map(|e| (e.path.clone(), e.load, e.rich)))
+            .with(|editing| editing.as_ref().map(|e| (e.path.clone(), e.load, e.look)))
     });
     dynamic(move || {
-        let (path, _, rich) = key.get()?;
-        if rich {
-            let session = ws.rich_session()?;
-            return Some(markdown_view::rich_view(ws, session).into_element());
+        let (path, _, look) = key.get()?;
+        match look {
+            Look::Rich => {
+                let session = ws.rich_session()?;
+                return Some(markdown_view::rich_view(ws, session).into_element());
+            }
+            Look::Preview => {
+                let folder = path.parent().unwrap_or(&path);
+                return Some(markdown_view::preview(ws, &ws.editor_value(), folder).into_element());
+            }
+            Look::Text => {}
         }
         let language = language_for(&path);
         Some(
@@ -736,8 +743,9 @@ fn view_toggles(ws: Ws, diff: bool) -> View {
         ))
 }
 
-/// Switches a Markdown file between the rich editor and its text.
-fn raw_toggle(ws: Ws, rich: bool) -> View {
+/// Switches a Markdown file between its text and the rich editor or the
+/// preview.
+fn raw_toggle(ws: Ws, look: Look) -> View {
     tip(
         btn(
             Tone::Ghost,
@@ -746,12 +754,11 @@ fn raw_toggle(ws: Ws, rich: bool) -> View {
             Some("Raw".into()),
             move || ws.toggle_raw(),
         )
-        .toggled(move || !rich)
+        .toggled(move || look == Look::Text)
         .test_id("raw-toggle"),
-        if rich {
-            "Edit the Markdown as text"
-        } else {
-            "Back to the rich editor"
+        match look {
+            Look::Text => "Show the Markdown formatted",
+            Look::Rich | Look::Preview => "Edit the Markdown as text",
         },
     )
 }
@@ -942,15 +949,16 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             };
             let changed = untracked(|| ws.change_for(&path)).is_some();
             let dirty = editing.dirty;
-            let rich = editing.rich;
+            let look = editing.look;
             Some(
                 toolbar()
                     .child(toolbar_start().child(path_label(ws, &path)).child(state))
                     .child(
                         toolbar_end()
-                            .child(is_markdown(&path).then(|| raw_toggle(ws, rich)))
-                            // The rich editor wraps its text itself.
-                            .child((!rich).then(|| view_toggles(ws, false)))
+                            .child(is_markdown(&path).then(|| raw_toggle(ws, look)))
+                            // The rich editor and the preview wrap their
+                            // text themselves.
+                            .child((look == Look::Text).then(|| view_toggles(ws, false)))
                             .child(divider())
                             .child(changed.then(|| {
                                 tip(

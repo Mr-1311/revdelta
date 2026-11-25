@@ -46,11 +46,6 @@ usvg = { version = "0.46", default-features = false }
 # and video).
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math"] }
-# The menu bar, which the app builds itself in AppKit.
-dispatch2 = "0.3"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow", "NSEvent"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSThread", "NSGeometry", "NSArray"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math", "net", "sound"] }

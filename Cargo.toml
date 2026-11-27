@@ -57,6 +57,11 @@ nsh-platform-linux = { version = "=0.7.0", default-features = false, features = 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math", "net", "media"] }
 
+# Puts the icon and the name Explorer, the taskbar and Task Manager show
+# into the Windows exe (build.rs). Windows' resource compiler does the work.
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
 [dev-dependencies]
 nsh-engine = { version = "=0.7.0", default-features = false }
 nsh-testing = { version = "=0.7.0", default-features = false }

@@ -105,7 +105,8 @@ jobs:
 
       # The C runtime goes inside the exe, so a clean Windows does not need
       # the Visual C++ redistributable. --target keeps that flag away from
-      # proc macros, which are built for the host.
+      # proc macros, which are built for the host. build.rs puts the icon
+      # and the app's name in the exe; a release without them fails here.
       - name: Bundle for Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -113,6 +114,10 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc
+          $exe = Get-Item target/x86_64-pc-windows-msvc/release/revdelta.exe
+          if ($exe.VersionInfo.FileDescription -ne 'RevDelta') {
+            throw "revdelta.exe has no version resource: build.rs did not embed it"
+          }
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path target/x86_64-pc-windows-msvc/release/revdelta.exe, LICENSE, README.md -DestinationPath "dist/$env:ARCHIVE.zip"
 

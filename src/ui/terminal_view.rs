@@ -441,8 +441,17 @@ const KEYS: &[(&str, &str)] = &[
     ("alt+.", "\x1b."),
 ];
 
+/// Whether the desktop keeps `keystroke` for itself on `os` (F11 toggles
+/// full screen on Windows and Linux): NSH refuses to bind such a key, with
+/// a panic, so the terminal leaves it to the desktop.
+fn reserved(keystroke: &str, os: nsh_core::platform::Os, apple: bool) -> bool {
+    nsh_core::keymap::Keystroke::parse_with(keystroke, apple)
+        .is_ok_and(|parsed| parsed.reserved(os).is_some())
+}
+
 /// Binds [`KEYS`] and ⌘K, for as long as the calling scope lives.
 fn bind_keys(session: Session) {
+    let (os, apple) = (os(), apple_keys());
     let bind = |keystroke: &str, run: Box<dyn Fn()>| {
         on_key_with(
             keystroke,
@@ -457,6 +466,9 @@ fn bind_keys(session: Session) {
         );
     };
     for &(keystroke, bytes) in KEYS {
+        if reserved(keystroke, os, apple) {
+            continue;
+        }
         bind(keystroke, Box::new(move || session.write(bytes.as_bytes())));
     }
     bind("mod+k", Box::new(move || session.clear()));
@@ -464,7 +476,8 @@ fn bind_keys(session: Session) {
 
 #[cfg(test)]
 mod tests {
-    use super::KEYS;
+    use super::{KEYS, reserved};
+    use nsh_core::platform::Os;
 
     #[test]
     fn every_key_parses() {
@@ -473,5 +486,24 @@ mod tests {
                 nsh_core::keymap::Keystroke::parse_with(keys, apple).unwrap();
             }
         }
+    }
+
+    /// The keys NSH would refuse to bind (with a panic, the app's end) are
+    /// the ones the terminal skips: F11 off the Mac, nothing on it.
+    #[test]
+    fn skips_the_keys_each_desktop_keeps() {
+        let skipped = |os, apple| {
+            KEYS.iter()
+                .map(|(keys, _)| *keys)
+                .filter(|keys| reserved(keys, os, apple))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(skipped(Os::Windows, false), ["f11"]);
+        assert_eq!(skipped(Os::Linux, false), ["f11"]);
+        assert!(skipped(Os::MacOs, true).is_empty());
+        assert!(reserved("f11", Os::Windows, false));
+        assert!(reserved("f11", Os::Linux, false));
+        assert!(!reserved("f11", Os::MacOs, true));
+        assert!(!reserved("f12", Os::Windows, false));
     }
 }

@@ -2,7 +2,7 @@
 //! without being asked: it collects which paths changed, and the views
 //! re-read only the repositories they are in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -65,10 +65,14 @@ impl ProjectWatcher {
                         Ok(rel) if canonical != given => given.join(rel),
                         _ => path.clone(),
                     };
-                    if is_ignore_file(&path) {
-                        rules.write().unwrap().reload(&path);
-                    }
-                    if !rules.read().unwrap().is_relevant(&path) {
+                    let relevant = {
+                        let mut rules = rules.write().unwrap();
+                        if is_ignore_file(&path) {
+                            rules.reload(&path);
+                        }
+                        rules.is_relevant(&path)
+                    };
+                    if !relevant {
                         continue;
                     }
                     let mut changes = sink.lock().unwrap();
@@ -115,11 +119,15 @@ fn is_ignore_file(path: &Path) -> bool {
 }
 
 /// Which changes cannot change what the app shows: build output,
-/// dependencies, what a repository's own ignore rules leave out, and git's
-/// object store and lock files.
+/// dependencies, what a repository's own ignore rules leave out, and what
+/// git keeps in `.git` besides the files that say where HEAD, the index and
+/// the branches are.
 struct Filter {
     root: PathBuf,
     repos: Vec<(PathBuf, Gitignore)>,
+    /// The `.gitignore` of each folder below a repository's top that has
+    /// been looked at, read once (`None`: the folder has none).
+    nested: HashMap<PathBuf, Option<Gitignore>>,
     global: Gitignore,
 }
 
@@ -128,6 +136,7 @@ impl Filter {
         Self {
             root: root.to_path_buf(),
             repos: Vec::new(),
+            nested: HashMap::new(),
             global: Gitignore::global().0,
         }
     }
@@ -146,10 +155,15 @@ impl Filter {
         // The deepest repository is looked at first.
         self.repos
             .sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
+        self.nested.clear();
     }
 
-    /// Reads the rules of the repository whose ignore file `path` is again.
+    /// Reads the ignore file `path` again: a repository's top rules, or a
+    /// nested `.gitignore`, which is read the next time it is needed.
     fn reload(&mut self, path: &Path) {
+        if let Some(folder) = path.parent() {
+            self.nested.remove(folder);
+        }
         if let Some((repo, rules)) = self
             .repos
             .iter_mut()
@@ -159,28 +173,25 @@ impl Filter {
         }
     }
 
-    fn is_relevant(&self, path: &Path) -> bool {
+    fn is_relevant(&mut self, path: &Path) -> bool {
         // Above the project (a project inside a folder named `target`)
         // nothing is left out.
         let Ok(rel) = path.strip_prefix(&self.root) else {
             return true;
         };
-        let repo = self.repos.iter().find(|(repo, _)| path.starts_with(repo));
-        let in_repo = repo.and_then(|(repo, rules)| Some((path.strip_prefix(repo).ok()?, rules)));
-        // HEAD, the index and refs are how commits, staging and branch
-        // switches made elsewhere are noticed; objects and locks churn.
         let mut names = rel.components().map(|c| c.as_os_str().to_string_lossy());
         let mut depth = 0;
         while let Some(name) = names.next() {
             match name.as_ref() {
                 ".git" => {
-                    return match names.next() {
-                        None => true,
-                        Some(next) if next == "objects" => false,
-                        Some(_) => !path
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().ends_with(".lock")),
+                    let Some(next) = names.next() else {
+                        // The repository itself appearing or going away.
+                        return true;
                     };
+                    let is_lock = path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with(".lock"));
+                    return !is_lock && git_state(&next);
                 }
                 "node_modules" => return false,
                 // A build folder at the top of the project or of one of
@@ -190,33 +201,98 @@ impl Filter {
             }
             depth += 1;
         }
-        if let Some((rel, rules)) = in_repo
-            && !rel.as_os_str().is_empty()
+        let Some(repo) = self
+            .repos
+            .iter()
+            .position(|(repo, _)| path.starts_with(repo))
+        else {
+            return true;
+        };
+        let repo_path = self.repos[repo].0.clone();
+        let Ok(rel) = path.strip_prefix(&repo_path) else {
+            return true;
+        };
+        if rel.as_os_str().is_empty() {
+            return true;
+        }
+        if rel
+            .components()
+            .next()
+            .is_some_and(|c| c.as_os_str() == "target")
         {
-            if rel
-                .components()
-                .next()
-                .is_some_and(|c| c.as_os_str() == "target")
-            {
-                return false;
+            return false;
+        }
+        let is_dir = path.is_dir();
+        // As git reads them: the `.gitignore` of the nearest folder that
+        // has a rule for the path decides, then the repository's top
+        // `.gitignore` and `info/exclude`, then the user's global rules.
+        for folder in path.ancestors().skip(1) {
+            if folder == repo_path || !folder.starts_with(&repo_path) {
+                break;
             }
-            let is_dir = path.is_dir();
-            if rules.matched_path_or_any_parents(rel, is_dir).is_ignore()
-                || self
-                    .global
-                    .matched_path_or_any_parents(rel, is_dir)
-                    .is_ignore()
+            let rules = self
+                .nested
+                .entry(folder.to_path_buf())
+                .or_insert_with(|| nested_ignores(folder));
+            if let Some(rules) = rules
+                && let Ok(below) = path.strip_prefix(folder)
             {
-                return false;
+                let matched = rules.matched_path_or_any_parents(below, is_dir);
+                if !matched.is_none() {
+                    return !matched.is_ignore();
+                }
             }
         }
-        true
+        let rules = &self.repos[repo].1;
+        !(rules.matched_path_or_any_parents(rel, is_dir).is_ignore()
+            || self
+                .global
+                .matched_path_or_any_parents(rel, is_dir)
+                .is_ignore())
     }
 }
 
+/// Whether a change to `name`, an entry at the top of `.git`, can change
+/// what the app shows: where HEAD and the branches point (HEAD, refs,
+/// packed-refs), what is staged (index), a merge, rebase, cherry-pick or
+/// revert under way, the last fetch, the remotes (config) and the ignore
+/// rules (info/exclude). The rest (objects, logs, hooks, Git LFS's
+/// temporary files, ...) changes all the time and shows nowhere.
+fn git_state(name: &str) -> bool {
+    matches!(
+        name,
+        "HEAD"
+            | "index"
+            | "refs"
+            | "packed-refs"
+            | "config"
+            | "info"
+            | "FETCH_HEAD"
+            | "ORIG_HEAD"
+            | "MERGE_HEAD"
+            | "MERGE_MSG"
+            | "CHERRY_PICK_HEAD"
+            | "REVERT_HEAD"
+            | "REBASE_HEAD"
+            | "rebase-merge"
+            | "rebase-apply"
+    )
+}
+
+/// The `.gitignore` of `folder`, below a repository's top, if it has one.
+fn nested_ignores(folder: &Path) -> Option<Gitignore> {
+    let file = folder.join(".gitignore");
+    if !file.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(folder);
+    builder.add(file);
+    builder.build().ok()
+}
+
 /// The ignore rules of `repo`: its top `.gitignore` and `.git/info/exclude`.
-/// Nested `.gitignore` files are not read; what they leave out still
-/// refreshes.
+/// Those of the folders below it are read as paths in them change
+/// ([`nested_ignores`]).
 fn ignores(repo: &Path) -> Gitignore {
     let mut builder = GitignoreBuilder::new(repo);
     for file in [repo.join(".gitignore"), repo.join(".git/info/exclude")] {
@@ -240,12 +316,18 @@ mod tests {
 
     #[test]
     fn ignores_build_output_and_git_internals() {
-        let filter = filter(Path::new("/p"), &[""]);
+        let mut filter = filter(Path::new("/p"), &[""]);
         for path in [
             "/p/src/main.rs",
             "/p/.git/HEAD",
             "/p/.git/index",
             "/p/.git/refs/heads/main",
+            "/p/.git/packed-refs",
+            "/p/.git/FETCH_HEAD",
+            "/p/.git/MERGE_HEAD",
+            "/p/.git/rebase-merge/done",
+            "/p/.git/config",
+            "/p/.git/info/exclude",
             "/p/.git",
             "/p/src/target/notes.txt",
         ] {
@@ -257,6 +339,10 @@ mod tests {
             "/p/.git/objects/ab/cdef",
             "/p/.git/index.lock",
             "/p/.git/refs/heads/main.lock",
+            // Git LFS touches these on every git command that reads a file.
+            "/p/.git/lfs/tmp/3366049994",
+            "/p/.git/hooks/pre-push",
+            "/p/.git/logs/HEAD",
         ] {
             assert!(!filter.is_relevant(Path::new(path)), "{path}");
         }
@@ -264,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_target_folder_above_the_project_is_not_build_output() {
-        let filter = filter(Path::new("/work/target/p"), &["a"]);
+        let mut filter = filter(Path::new("/work/target/p"), &["a"]);
         assert!(filter.is_relevant(Path::new("/work/target/p/a/src/x.rs")));
         assert!(!filter.is_relevant(Path::new("/work/target/p/a/target/debug/x")));
         assert!(!filter.is_relevant(Path::new("/work/target/p/target/x")));
@@ -290,6 +376,33 @@ mod tests {
         std::fs::write(root.join("a/.gitignore"), "dist/\n").unwrap();
         filter.reload(&root.join("a/.gitignore"));
         assert!(filter.is_relevant(&root.join("a/run.log")));
+    }
+
+    /// A Unity project in a folder of the repository: its `.gitignore`
+    /// leaves out `Library`, which the editor writes to all the time.
+    #[test]
+    fn follows_the_gitignore_of_each_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("game/Library/Pipeline")).unwrap();
+        std::fs::create_dir_all(root.join("game/Assets/keep")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(root.join("game/.gitignore"), "/[Ll]ibrary/\n*.log\n").unwrap();
+        std::fs::write(root.join("game/Assets/keep/.gitignore"), "!*.log\n").unwrap();
+        let mut filter = filter(&root, &[""]);
+        assert!(!filter.is_relevant(&root.join("game/Library/Pipeline/port")));
+        assert!(!filter.is_relevant(&root.join("game/Assets/run.log")));
+        assert!(!filter.is_relevant(&root.join("game/Assets/a.tmp")));
+        assert!(filter.is_relevant(&root.join("game/Assets/Player.cs")));
+        // `/Library/` is anchored to its folder.
+        assert!(filter.is_relevant(&root.join("Library/x")));
+        // A deeper folder's rule wins.
+        assert!(filter.is_relevant(&root.join("game/Assets/keep/run.log")));
+        // A nested file is read again when it changes.
+        std::fs::write(root.join("game/.gitignore"), "/[Ll]ibrary/\n").unwrap();
+        filter.reload(&root.join("game/.gitignore"));
+        assert!(filter.is_relevant(&root.join("game/Assets/run.log")));
     }
 
     #[test]

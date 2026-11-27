@@ -191,7 +191,26 @@ impl Filter {
                     let is_lock = path
                         .file_name()
                         .is_some_and(|name| name.to_string_lossy().ends_with(".lock"));
-                    return !is_lock && git_state(&next);
+                    if is_lock {
+                        return false;
+                    }
+                    return match next.as_ref() {
+                        // A submodule's or a linked worktree's own git
+                        // folder (`modules/<name>/HEAD`): the same entries
+                        // count in it.
+                        "modules" | "worktrees" => {
+                            for name in names {
+                                if git_noise(&name) {
+                                    return false;
+                                }
+                                if git_state(&name) {
+                                    return true;
+                                }
+                            }
+                            false
+                        }
+                        name => git_state(name),
+                    };
                 }
                 "node_modules" => return false,
                 // A build folder at the top of the project or of one of
@@ -257,7 +276,9 @@ impl Filter {
 /// packed-refs), what is staged (index), a merge, rebase, cherry-pick or
 /// revert under way, the last fetch, the remotes (config) and the ignore
 /// rules (info/exclude). The rest (objects, logs, hooks, Git LFS's
-/// temporary files, ...) changes all the time and shows nowhere.
+/// temporary files, ...) changes all the time and shows nowhere; each
+/// change that matters to the app also writes one of these (a commit
+/// writes objects, then moves a ref).
 fn git_state(name: &str) -> bool {
     matches!(
         name,
@@ -265,6 +286,10 @@ fn git_state(name: &str) -> bool {
             | "index"
             | "refs"
             | "packed-refs"
+            // Git 2.45's other ref store.
+            | "reftable"
+            | "shallow"
+            | "sequencer"
             | "config"
             | "info"
             | "FETCH_HEAD"
@@ -277,6 +302,11 @@ fn git_state(name: &str) -> bool {
             | "rebase-merge"
             | "rebase-apply"
     )
+}
+
+/// The folders of a git folder that churn without changing what it shows.
+fn git_noise(name: &str) -> bool {
+    matches!(name, "objects" | "logs" | "hooks" | "lfs")
 }
 
 /// The `.gitignore` of `folder`, below a repository's top, if it has one.
@@ -328,6 +358,15 @@ mod tests {
             "/p/.git/rebase-merge/done",
             "/p/.git/config",
             "/p/.git/info/exclude",
+            "/p/.git/reftable/tables.list",
+            "/p/.git/sequencer/todo",
+            // A submodule's own HEAD, index and refs live in its parent's
+            // git folder, as a linked worktree's do.
+            "/p/.git/modules/lib/HEAD",
+            "/p/.git/modules/lib/index",
+            "/p/.git/modules/lib/refs/heads/main",
+            "/p/.git/modules/lib/modules/inner/HEAD",
+            "/p/.git/worktrees/feature/HEAD",
             "/p/.git",
             "/p/src/target/notes.txt",
         ] {
@@ -343,6 +382,10 @@ mod tests {
             "/p/.git/lfs/tmp/3366049994",
             "/p/.git/hooks/pre-push",
             "/p/.git/logs/HEAD",
+            "/p/.git/modules/lib/objects/ab/cdef",
+            "/p/.git/modules/lib/logs/refs/heads/main",
+            "/p/.git/modules/lib/lfs/tmp/123",
+            "/p/.git/modules/lib/index.lock",
         ] {
             assert!(!filter.is_relevant(Path::new(path)), "{path}");
         }

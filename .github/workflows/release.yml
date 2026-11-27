@@ -121,12 +121,27 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path target/x86_64-pc-windows-msvc/release/revdelta.exe, LICENSE, README.md -DestinationPath "dist/$env:ARCHIVE.zip"
 
+      # The installer, beside the zip: Inno Setup 6, installed if the
+      # runner has none.
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "could not install Inno Setup" }
+          }
+          & $iscc /Q "/DExe=target\x86_64-pc-windows-msvc\release\revdelta.exe" "/DOutputName=$env:ARCHIVE-setup" script\windows-installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "the installer did not build" }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ARCHIVE }}
           path: |
             dist/RevDelta-*.zip
             dist/RevDelta-*.tar.gz
+            dist/RevDelta-*-setup.exe
           if-no-files-found: error
           retention-days: 7
 

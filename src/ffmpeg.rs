@@ -6,11 +6,11 @@
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::app::find_program;
+use crate::app::{background_command, find_program};
 
 pub fn ffmpeg() -> Option<PathBuf> {
     find_program("ffmpeg")
@@ -45,7 +45,7 @@ impl Probe {
 
 pub fn probe(file: &Path) -> Result<Probe, String> {
     let ffprobe = find_program("ffprobe").ok_or("ffprobe was not found next to ffmpeg.")?;
-    let out = Command::new(ffprobe)
+    let out = background_command(ffprobe)
         .args(["-v", "error", "-show_entries"])
         .arg("stream=codec_type,codec_name,width,height,avg_frame_rate:format=duration")
         .args(["-of", "default=noprint_wrappers=1"])
@@ -147,7 +147,7 @@ pub fn to_mp4(
     // Written aside and moved in place, so a stopped run leaves no half file.
     let partial = out.with_extension("partial.mp4");
     let run = |args: &[&str], step: &dyn Fn(Option<f32>)| -> Result<(), String> {
-        let mut child = Command::new(&ffmpeg)
+        let mut child = background_command(&ffmpeg)
             .args(["-nostdin", "-v", "error", "-y", "-i"])
             .arg(file)
             .args(args)

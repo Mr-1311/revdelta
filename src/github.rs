@@ -3,7 +3,7 @@
 //! never make them on the UI thread.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::git::{self, GitError, Result};
 
@@ -26,7 +26,7 @@ fn gh(args: &[&str], cwd: Option<&Path>) -> Result<String> {
     let path = gh_path().ok_or_else(|| GitError {
         message: "The GitHub CLI (gh) is not installed.".into(),
     })?;
-    let mut cmd = Command::new(path);
+    let mut cmd = crate::app::background_command(path);
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")

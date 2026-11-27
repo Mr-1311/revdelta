@@ -33,7 +33,7 @@ impl std::error::Error for GitError {}
 pub type Result<T> = std::result::Result<T, GitError>;
 
 fn command(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::app::background_command("git");
     cmd.arg("-C")
         .arg(repo)
         // Paths come back verbatim instead of octal-escaped.

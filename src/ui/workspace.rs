@@ -382,7 +382,7 @@ pub fn open_externally(path: &Path) {
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(&path).status();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
+        let _ = crate::app::background_command("cmd")
             .args(["/C", "start", ""])
             .arg(&path)
             .status();

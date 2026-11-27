@@ -229,6 +229,22 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// A command for a console program the app runs out of sight (git, gh,
+/// ffmpeg). On Windows the app has no console of its own, so each such
+/// program would get a console window that flashes up and closes; it is
+/// started with none (and what it starts in turn, such as ssh, shares that).
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Whether a file is Markdown (`.md`, `.markdown`), which opens in the rich
 /// editor.
 pub fn is_markdown(path: &Path) -> bool {

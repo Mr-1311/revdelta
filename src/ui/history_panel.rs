@@ -115,8 +115,27 @@ pub fn panel(ws: Ws) -> AnyElement {
         view()
             .flex_1()
             .min_h(px(0.0))
+            .child(dynamic(move || file_banner(ws)))
             .child(dynamic(move || {
                 if ws.history.with(Vec::is_empty) {
+                    if ws.history_file.with(Option::is_some) {
+                        let (title, detail) = match ws.history_lines.get() {
+                            Some(lines) if lines.head.is_none() => (
+                                "Selected lines aren't committed yet",
+                                "Their history starts with the commit that adds them.",
+                            ),
+                            Some(_) => (
+                                "No commits of these lines",
+                                "Their history shows up here once a commit changes them.",
+                            ),
+                            None => (
+                                "No commits of this file",
+                                "Its history shows up here once a commit changes it.",
+                            ),
+                        };
+                        return empty_state(Icon::History, title, Some(detail.into()))
+                            .into_element();
+                    }
                     return empty_state(
                         Icon::GitCommitVertical,
                         "No commits yet",
@@ -147,6 +166,80 @@ pub fn panel(ws: Ws) -> AnyElement {
             ))
             .into_element()
     })
+}
+
+/// Over a file's history: which file, and the way back to every commit.
+fn file_banner(ws: Ws) -> Option<View> {
+    let (repo, path) = ws.history_file.get()?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let file = repo.join(&path);
+    // "stats.rs · L42–50": the lines stay whole, the name gives way.
+    let lines = ws.history_lines.get().map(|lines| match lines.shown {
+        (a, b) if a == b => format!("L{a}"),
+        (a, b) => format!("L{a}–{b}"),
+    });
+    let hint = match &lines {
+        Some(lines) => format!("{path}, lines {}", &lines[1..]),
+        None => path.clone(),
+    };
+    Some(
+        view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .mx_2()
+            .mt_1()
+            .mb_1()
+            .h(px(36.0))
+            .pl_2p5()
+            .pr_1()
+            .gap_2()
+            .rounded(px(7.0))
+            .bg(c("row-active"))
+            .border_1()
+            .border_color(move || tok("row-active-border").opacity(0.45))
+            .test_id("file-history-banner")
+            .child(icon(Icon::History, 14.0, c("row-active-border")))
+            .child(tip(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1()
+                    // Lines leave the name the room: the icon says history.
+                    .child(lines.is_none().then(|| {
+                        text("History of")
+                            .flex_none()
+                            .text_sm()
+                            .text_color(c("muted-foreground"))
+                    }))
+                    .child(
+                        line(name)
+                            .flex_shrink(1.0)
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(lines.map(|lines| {
+                        text(format!("· {lines}"))
+                            .flex_none()
+                            .text_sm()
+                            .text_color(c("muted-foreground"))
+                            .test_id("line-history-range")
+                    })),
+                hint,
+            ))
+            .child(file.is_file().then(|| {
+                super::kit::icon_button(Icon::Pencil, "Open the File", move || {
+                    ws.open(Shown::File(file.clone()))
+                })
+            }))
+            .child(super::kit::icon_button(
+                Icon::X,
+                "Show Every Commit",
+                move || ws.clear_file_history(),
+            )),
+    )
 }
 
 fn list(ws: Ws, repo: PathBuf) -> View {
@@ -195,9 +288,32 @@ fn commit_row(
         )
     });
     let selected = move || selected.get();
+    // In a file's history: what the commit did to the file, which it opens
+    // to; its other files are a press on the stepper away.
+    let change = ws
+        .history_changes
+        .with_untracked(|changes| changes.get(&commit.hash).cloned());
+    let file_mode = change.is_some();
     // Its files show under it, unless folded away.
     let expanded = move || selected() && !ws.commit_files_folded.get();
     let target = (repo.clone(), commit.hash.clone(), commit.subject.clone());
+    let opened = change.clone();
+    let counts = change.as_ref().and_then(|change| {
+        let (added, deleted) = change.added.zip(change.deleted)?;
+        Some(
+            view()
+                .flex_row()
+                .flex_none()
+                .gap_1()
+                .child(
+                    (added > 0).then(|| text(format!("+{added}")).text_xs().text_color(c("green"))),
+                )
+                .child(
+                    (deleted > 0)
+                        .then(|| text(format!("−{deleted}")).text_xs().text_color(c("red"))),
+                ),
+        )
+    });
     let head = commit
         .refs
         .iter()
@@ -253,7 +369,19 @@ fn commit_row(
         .label(commit.subject.clone())
         .on_press(move || {
             let (repo, hash, subject) = target.clone();
-            ws.press_commit(repo, hash, subject)
+            match &opened {
+                Some(change) => {
+                    let from = ws.history_file.get_untracked().map(|(repo, path)| {
+                        let line = ws
+                            .history_lines
+                            .get_untracked()
+                            .map(|lines| lines.shown.0.saturating_sub(1) as usize);
+                        (repo.join(path), line)
+                    });
+                    ws.open_file_commit(repo, hash, subject, change.path.clone(), from)
+                }
+                None => ws.press_commit(repo, hash, subject),
+            }
         })
         .child(rail)
         .child(dot)
@@ -293,26 +421,33 @@ fn commit_row(
                                 .font_family(mono())
                                 .text_color(c("muted-foreground")),
                         )
-                        .child(author_age(commit.author.clone(), commit.timestamp, now)),
+                        .child(author_age(commit.author.clone(), commit.timestamp, now))
+                        .child(view().flex_1())
+                        .child(counts),
                 ),
         )
         // Whether its files are out; a press on the row folds them.
         .child(dynamic(move || {
-            icon(
-                if expanded() {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
-                12.0,
-                c("muted-foreground"),
+            if file_mode {
+                return None;
+            }
+            Some(
+                icon(
+                    if expanded() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    12.0,
+                    c("muted-foreground"),
+                )
+                .ml_1()
+                .opacity(0.8)
+                .test_id(&format!(
+                    "commit-chevron-{ix}-{}",
+                    if expanded() { "open" } else { "closed" }
+                )),
             )
-            .ml_1()
-            .opacity(0.8)
-            .test_id(&format!(
-                "commit-chevron-{ix}-{}",
-                if expanded() { "open" } else { "closed" }
-            ))
         }));
     with_menu(row, move || commit_menu(ws, repo.clone(), commit.clone())).into_element()
 }
@@ -328,7 +463,8 @@ fn commit_files(ws: Ws, repo: PathBuf, hash: String, last: bool) -> AnyElement {
         )
     });
     dynamic(move || {
-        if !open.get() || ws.commit_files_folded.get() {
+        // A file's history opens each commit at the file.
+        if !open.get() || ws.commit_files_folded.get() || ws.history_file.with(Option::is_some) {
             return None;
         }
         let files = ws.commit_files.with(|files| {

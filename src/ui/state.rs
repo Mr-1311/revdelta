@@ -28,7 +28,7 @@ use crate::app::{
 };
 use crate::git;
 use crate::git::branch::ResetMode;
-use crate::git::log::{Commit, CommitFile};
+use crate::git::log::{Commit, CommitFile, FileCommit};
 use crate::git::status::ChangeKind;
 use crate::media::{self, MediaKind};
 use crate::search::{self, Options, Results};
@@ -347,6 +347,15 @@ pub enum RemoteFormKind {
     Rename { name: String },
 }
 
+/// Lines of a file whose history is listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineScope {
+    /// As the editor numbers them, from 1, both counted.
+    pub shown: (u32, u32),
+    /// As HEAD's copy numbers them; `None` when every one is new since.
+    pub head: Option<(u32, u32)>,
+}
+
 /// Counters that tell a slow, superseded result to drop itself.
 #[derive(Default)]
 struct Generations {
@@ -385,6 +394,9 @@ pub struct Ws {
     pub on_screen: Signal<bool>,
     pub project: Signal<Option<PathBuf>>,
     pub repos: Signal<Vec<Repo>>,
+    /// Counts the reads of repositories done: one more after each, though
+    /// their status read the same (a changed file stays "modified").
+    pub refreshes: Signal<u64>,
     pub loading: Signal<bool>,
     pub tab: Signal<Tab>,
     pub shown: Signal<Option<Shown>>,
@@ -436,6 +448,18 @@ pub struct Ws {
     pub history: Signal<Vec<Commit>>,
     /// Whether older commits remain to be loaded.
     pub history_more: Signal<bool>,
+    /// The file whose history the History tab lists in place of the
+    /// repository's: its repository, and its path in it.
+    pub history_file: Signal<Option<(PathBuf, String)>>,
+    /// The lines of that file whose history is listed, when not all of it.
+    pub history_lines: Signal<Option<LineScope>>,
+    /// What each commit of that history did to the file, by hash.
+    pub history_changes: Signal<HashMap<String, FileCommit>>,
+    /// The file (and line) a commit was opened from, its blame or its
+    /// history: Back to File goes there again.
+    pub return_to: Signal<Option<(PathBuf, Option<usize>)>>,
+    /// Who last changed the open file's lines.
+    pub blame: super::blame_bar::BlameState,
     /// The files of the commit last opened from the history.
     pub commit_files: Signal<Option<CommitFiles>>,
     /// Whether the open commit's files are folded away under its row: it
@@ -494,6 +518,7 @@ impl Ws {
             on_screen: signal(false),
             project: signal(None),
             repos: signal(Vec::new()),
+            refreshes: signal(0),
             loading: signal(false),
             tab: signal(Tab::Changes),
             shown: signal(None),
@@ -523,6 +548,11 @@ impl Ws {
             amend: signal(false),
             history: signal(Vec::new()),
             history_more: signal(false),
+            history_file: signal(None),
+            history_lines: signal(None),
+            history_changes: signal(HashMap::new()),
+            return_to: signal(None),
+            blame: super::blame_bar::BlameState::new(),
             commit_files: signal(None),
             commit_files_folded: signal(false),
             branch_prompt: signal(None),
@@ -559,6 +589,11 @@ impl Ws {
             repo_menu: signal(false),
             branch_menu: signal(false),
         };
+        // The Stats tab's range, as the project last had it.
+        let span = shell.read_store(|store| store.stats_span.get(&project).cloned());
+        if let Some(span) = span.as_deref().and_then(crate::git::stats::Span::from_key) {
+            ws.stats.span.set(span);
+        }
         ws.open_project(project);
         ws
     }
@@ -777,6 +812,7 @@ impl Ws {
             if self.loading.get_untracked() {
                 self.loading.set(false);
             }
+            self.refreshes.update(|n| *n += 1);
             self.reconcile_active();
             self.reconcile_shown();
             self.reconcile_picks();
@@ -989,6 +1025,7 @@ impl Ws {
     /// Updates the dirty mark from the editor's text.
     pub fn editor_changed(self, value: &SharedString) {
         self.follow_editor(value, false);
+        self.blame.edited(self);
     }
 
     /// Takes the editor's text; `unwritten`: it has edits the text does
@@ -1286,6 +1323,12 @@ impl Ws {
                 }
             } else {
                 self.tree_picked.set(Vec::new());
+            }
+            // Back to File is a commit's way back, and only a commit's.
+            if !matches!(&shown, Shown::Commit { .. })
+                && self.return_to.with_untracked(Option::is_some)
+            {
+                self.return_to.set(None);
             }
             self.shown.set(Some(shown));
         });
@@ -2062,6 +2105,15 @@ impl Ws {
         }
         self.history.set(Vec::new());
         self.history_more.set(false);
+        // A file's history is of the repository it is in.
+        if self
+            .history_file
+            .with_untracked(|file| file.as_ref().is_some_and(|(of, _)| of != repo))
+        {
+            self.history_file.set(None);
+            self.history_lines.set(None);
+            self.history_changes.set(HashMap::new());
+        }
         elsewhere
     }
 
@@ -2154,23 +2206,197 @@ impl Ws {
         } else {
             (0, shown.max(HISTORY_PAGE))
         };
+        // One file's history, while one is asked for in this repository.
+        let file = self
+            .history_file
+            .get_untracked()
+            .filter(|(of, _)| *of == repo)
+            .map(|(_, path)| path);
+        let lines = self.history_lines.get_untracked();
         self.task(async move {
-            let result = Self::off(move || git::log::log(&repo, skip, limit)).await;
+            let result = Self::off(move || {
+                let changes = match (file, lines) {
+                    (None, _) => {
+                        return git::log::log(&repo, skip, limit).map(|commits| (commits, None));
+                    }
+                    (Some(path), None) => git::log::file_log(&repo, &path, skip, limit),
+                    (Some(path), Some(lines)) => match lines.head {
+                        Some(head) => git::log::line_log(&repo, &path, head, skip, limit),
+                        // Lines new since HEAD: no commit has them yet.
+                        None => Ok(Vec::new()),
+                    },
+                }?;
+                let commits = changes.iter().map(|c| c.commit.clone()).collect();
+                Ok((commits, Some(changes)))
+            })
+            .await;
             if self.gens.with(|gens| gens.history) != generation {
                 return;
             }
             match result {
-                Ok(commits) => batch(|| {
+                Ok((commits, changes)) => batch(|| {
                     self.history_more.set(commits.len() == limit);
+                    let changes: HashMap<String, FileCommit> = changes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| (c.commit.hash.clone(), c))
+                        .collect();
                     if more {
+                        self.history_changes.update(|known| known.extend(changes));
                         self.history.update(|history| history.extend(commits));
-                    } else if self.history.with_untracked(|history| *history != commits) {
-                        self.history.set(commits);
+                    } else {
+                        if self
+                            .history_changes
+                            .with_untracked(|known| *known != changes)
+                        {
+                            self.history_changes.set(changes);
+                        }
+                        if self.history.with_untracked(|history| *history != commits) {
+                            self.history.set(commits);
+                        }
                     }
                 }),
                 Err(err) => self.error.set(Some(err.message.into())),
             }
         });
+    }
+
+    /// The repository `path` is in (the innermost, when nested) and its
+    /// path there, with `/` between folders as git writes it.
+    pub fn repo_of(self, path: &Path) -> Option<(PathBuf, String)> {
+        self.repos.with_untracked(|repos| {
+            repos
+                .iter()
+                .filter(|repo| path.starts_with(&repo.path))
+                .max_by_key(|repo| repo.path.components().count())
+                .and_then(|repo| {
+                    let rel = path.strip_prefix(&repo.path).ok()?;
+                    let rel: Vec<String> = rel
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    (!rel.is_empty()).then(|| (repo.path.clone(), rel.join("/")))
+                })
+        })
+    }
+
+    /// Whether git tracks nothing of `path` yet (a new file), as the
+    /// status of its repository says.
+    pub fn is_untracked(self, repo: &Path, rel: &str) -> bool {
+        self.repos.with_untracked(|repos| {
+            repos
+                .iter()
+                .filter(|r| r.path == repo)
+                .flat_map(|r| &r.status.entries)
+                .any(|e| e.path == rel && e.unstaged == Some(ChangeKind::Untracked))
+        })
+    }
+
+    /// Lists the history of the file at `path` in the History tab.
+    pub fn show_file_history(self, path: PathBuf) {
+        let Some((repo, rel)) = self.repo_of(&path) else {
+            return;
+        };
+        self.set_active_repo(repo.clone());
+        self.scope_history(repo, rel, None);
+    }
+
+    /// Lists the history of lines `shown` (from 1, both counted, as the
+    /// editor numbers them) of the file at `path` in the History tab.
+    pub fn show_line_history(self, path: PathBuf, shown: (u32, u32)) {
+        let Some((repo, rel)) = self.repo_of(&path) else {
+            return;
+        };
+        self.set_active_repo(repo.clone());
+        self.task(async move {
+            let (read_repo, read_rel) = (repo.clone(), rel.clone());
+            let head = Self::off(move || git::log::head_lines(&read_repo, &read_rel, shown)).await;
+            match head {
+                Ok(head) => self.scope_history(repo, rel, Some(LineScope { shown, head })),
+                Err(err) => self.error.set(Some(err.message.into())),
+            }
+        });
+    }
+
+    /// Lists the history of `rel` (of `lines` of it) in `repo`.
+    fn scope_history(self, repo: PathBuf, rel: String, lines: Option<LineScope>) {
+        batch(|| {
+            self.history_lines.set(lines);
+            self.history_file.set(Some((repo, rel)));
+            self.history.set(Vec::new());
+            self.history_changes.set(HashMap::new());
+            self.history_more.set(false);
+        });
+        if self.tab.get_untracked() == Tab::History {
+            self.load_history(false);
+        } else {
+            self.set_tab(Tab::History);
+        }
+    }
+
+    /// Lists the whole repository's history again.
+    pub fn clear_file_history(self) {
+        if self.history_file.with_untracked(Option::is_none) {
+            return;
+        }
+        batch(|| {
+            self.history_file.set(None);
+            self.history_lines.set(None);
+            self.history_changes.set(HashMap::new());
+            self.history.set(Vec::new());
+            self.history_more.set(false);
+        });
+        self.load_history(false);
+    }
+
+    /// Shows what commit `hash` did to `file` (its path in that commit),
+    /// from the blame or the history of the file `from` names, which Back
+    /// to File opens again.
+    pub fn open_file_commit(
+        self,
+        repo: PathBuf,
+        hash: String,
+        subject: String,
+        file: String,
+        from: Option<(PathBuf, Option<usize>)>,
+    ) {
+        self.commit_files_folded.set(false);
+        let known = self
+            .commit_files
+            .with_untracked(|files| files.as_ref().is_some_and(|files| files.of(&repo, &hash)));
+        if !known {
+            self.load_commit_files(repo.clone(), hash.clone());
+        }
+        if from.is_some() {
+            self.return_to.set(from);
+        }
+        self.open(Shown::Commit {
+            repo,
+            hash,
+            subject,
+            file: Some(file),
+        });
+    }
+
+    /// Opens the file a commit was opened from again, at its line.
+    pub fn back_to_file(self) {
+        let Some((path, line)) = self.return_to.get_untracked() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        if let Some(line) = line {
+            self.reveal.with(|reveal| {
+                *reveal = Some(Reveal {
+                    path: path.clone(),
+                    line,
+                    first: 0..0,
+                    focus: false,
+                })
+            });
+        }
+        self.open(Shown::File(path));
     }
 
     /// Opens the name field for a branch operation on the active repository.
@@ -2434,11 +2660,27 @@ impl Ws {
                 }
             };
             let first = files.first().map(|file| file.path.clone());
+            // A renamed file shown before its old name was known showed as
+            // added: its diff is read again with it.
+            let renamed = match self.shown.get_untracked() {
+                Some(Shown::Commit {
+                    repo: r,
+                    hash: h,
+                    file: Some(shown),
+                    ..
+                }) if r == repo && h == hash => files
+                    .iter()
+                    .any(|file| file.path == shown && file.orig_path.is_some()),
+                _ => false,
+            };
             self.commit_files.set(Some(CommitFiles {
                 repo: repo.clone(),
                 hash: hash.clone(),
                 files,
             }));
+            if renamed {
+                self.load_shown();
+            }
             if let Some(Shown::Commit {
                 repo: r,
                 hash: h,

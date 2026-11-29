@@ -31,6 +31,10 @@ pub struct Store {
     pub appearance: Appearance,
     /// Each project's selected repository, for a project of several.
     pub selected_repo: HashMap<PathBuf, PathBuf>,
+    /// The open file's gutter marks each line's age.
+    pub line_age: bool,
+    /// Each project's Stats time range, as `Span::key` writes it.
+    pub stats_span: HashMap<PathBuf, String>,
 }
 
 impl Default for Store {
@@ -44,6 +48,8 @@ impl Default for Store {
             terminal_height: 260.,
             appearance: Appearance::System,
             selected_repo: HashMap::new(),
+            line_age: false,
+            stats_span: HashMap::new(),
         }
     }
 }
@@ -87,6 +93,7 @@ impl Store {
         self.projects.retain(|known| known != project);
         self.open_tabs.retain(|open| open != project);
         self.selected_repo.remove(project);
+        self.stats_span.remove(project);
         if self.last_project.as_deref() == Some(project) {
             self.last_project = None;
         }
@@ -122,7 +129,14 @@ mod tests {
         store.save(&path).unwrap();
         assert_eq!(Store::load(&path), store);
 
+        store
+            .stats_span
+            .insert(PathBuf::from("/a"), "2026-11-01..2026-11-20".into());
+        store.save(&path).unwrap();
+        assert_eq!(Store::load(&path), store);
+
         store.forget(Path::new("/a"));
+        assert!(store.stats_span.is_empty());
         assert_eq!(store.projects, [PathBuf::from("/b")]);
         assert_eq!(store.last_project, None);
     }

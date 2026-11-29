@@ -361,19 +361,62 @@ pub enum Span {
     #[default]
     Year,
     All,
+    /// The days from `from` to `to`, both counted.
+    Custom {
+        from: NaiveDate,
+        to: NaiveDate,
+    },
 }
 
 impl Span {
+    /// The ready-made spans, as the sidebar lists them.
     pub const ALL: [Span; 4] = [Span::Month, Span::Quarter, Span::Year, Span::All];
 
-    /// The days it covers, today among them; `None` for the whole history.
+    /// The days a preset covers, today among them; `None` for the whole
+    /// history and a custom range.
     pub fn days(self) -> Option<u32> {
         match self {
             Span::Month => Some(30),
             Span::Quarter => Some(90),
             Span::Year => Some(365),
-            Span::All => None,
+            Span::All | Span::Custom { .. } => None,
         }
+    }
+
+    /// The first day counted (`None`: from the first commit) and the last,
+    /// as days since the common era, `today` being the local date now. A
+    /// custom range ends today at the latest.
+    pub fn window(self, today: NaiveDate) -> (Option<i32>, i32) {
+        let today_n = today.num_days_from_ce();
+        match self {
+            Span::Custom { from, to } => {
+                let end = to.num_days_from_ce().min(today_n);
+                (Some(from.num_days_from_ce().min(end)), end)
+            }
+            span => (span.days().map(|days| today_n - days as i32 + 1), today_n),
+        }
+    }
+
+    /// How the span is kept between runs: `30d`, `90d`, `1y`, `all`, or
+    /// `2026-11-01..2026-11-20`.
+    pub fn key(self) -> String {
+        match self {
+            Span::Custom { from, to } => {
+                format!("{}..{}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
+            }
+            span => span.label().to_lowercase(),
+        }
+    }
+
+    /// The span `key` names; `None` for anything else.
+    pub fn from_key(key: &str) -> Option<Span> {
+        if let Some(span) = Span::ALL.into_iter().find(|span| span.key() == key) {
+            return Some(span);
+        }
+        let (from, to) = key.split_once("..")?;
+        let date = |d: &str| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+        let (from, to) = (date(from)?, date(to)?);
+        (from <= to).then_some(Span::Custom { from, to })
     }
 
     pub fn label(self) -> &'static str {
@@ -382,15 +425,20 @@ impl Span {
             Span::Quarter => "90D",
             Span::Year => "1Y",
             Span::All => "All",
+            Span::Custom { .. } => "Custom",
         }
     }
 
-    pub fn describe(self) -> &'static str {
+    pub fn describe(self) -> String {
         match self {
-            Span::Month => "Last 30 days",
-            Span::Quarter => "Last 90 days",
-            Span::Year => "Last 12 months",
-            Span::All => "All time",
+            Span::Month => "Last 30 days".into(),
+            Span::Quarter => "Last 90 days".into(),
+            Span::Year => "Last 12 months".into(),
+            Span::All => "All time".into(),
+            Span::Custom { from, to } if from == to => from.format("%Y-%m-%d").to_string(),
+            Span::Custom { from, to } => {
+                format!("{} – {}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"))
+            }
         }
     }
 }
@@ -414,7 +462,8 @@ pub struct Calendar {
     /// The first day shown, from `start` (days before it are not in the
     /// span).
     pub first: usize,
-    /// Today, from `start`; later days are not shown.
+    /// The span's last day (today, but for a custom range), from `start`;
+    /// later days are not shown.
     pub today: usize,
     pub max: u32,
 }
@@ -430,15 +479,16 @@ impl Calendar {
 /// How long a [`Bucket`] of the lines chart is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Unit {
+    Day,
     #[default]
     Week,
     Month,
 }
 
-/// Lines added and removed over a week or a month.
+/// Lines added and removed over a day, a week or a month.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bucket {
-    /// Its first day: a Monday, or the first of a month.
+    /// Its first day: the day, a Monday, or the first of a month.
     pub start: NaiveDate,
     pub commits: u32,
     pub added: u64,
@@ -473,9 +523,25 @@ pub struct KindRow {
     pub files: u32,
 }
 
+/// The numbers of the days just before a span, as many as it has: what
+/// the span's own are compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Previous {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub commits: u32,
+    pub added: u64,
+    pub removed: u64,
+    /// Distinct files changed.
+    pub files: u32,
+}
+
 /// Everything the Stats tab shows, for one [`Filter`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Summary {
+    /// The period before the span, for a span of a set length (not the
+    /// whole history).
+    pub previous: Option<Previous>,
     pub commits: u32,
     pub authors: u32,
     pub added: u64,
@@ -504,29 +570,34 @@ const TOP_AUTHORS: usize = 10;
 const HOTSPOTS: usize = 15;
 const KINDS: usize = 8;
 
-/// Spans of up to this many days are charted by the week, longer by the
-/// month.
+/// Spans shorter than this many days are charted by the day, shorter than
+/// `WEEKLY_DAYS` by the week, longer by the month.
+const DAILY_DAYS: i64 = 31;
 const WEEKLY_DAYS: i64 = 2 * 366;
 
 /// The numbers of the commits `filter` lets through, `today` being the
 /// local date now.
 pub fn summarize(history: &History, filter: &Filter, today: NaiveDate) -> Summary {
-    let today_n = today.num_days_from_ce();
-    let since = filter.span.days().map(|days| today_n - days as i32 + 1);
+    let (since, end_n) = filter.span.window(today);
+    let end = NaiveDate::from_num_days_from_ce_opt(end_n).unwrap_or(today);
+    // The calendar shows the span, and a year for the whole history.
+    let calendar_days = since.map_or(365, |since| (end_n - since + 1).clamp(1, 365) as u32);
     let author = match &filter.author {
         None => None,
         Some(name) => match history.authors.iter().position(|a| &a.name == name) {
             Some(id) => Some(id as u32),
             // Nobody of that name here: nothing counts.
-            None => return empty_summary(today, filter.span),
+            None => return empty_summary(end, calendar_days),
         },
     };
     let counts = |commit: &&Commit| {
         since.is_none_or(|since| commit.day >= since)
+            && commit.day <= end_n
             && author.is_none_or(|author| commit.author == author)
     };
 
-    let mut s = empty_summary(today, filter.span);
+    let mut s = empty_summary(end, calendar_days);
+    s.previous = since.map(|since| previous(history, since, end_n, author));
     let mut author_rows: Vec<(u32, u64, u64)> = vec![(0, 0, 0); history.authors.len()];
     let mut file_rows: Vec<(u32, u64, u64)> = vec![(0, 0, 0); history.paths.len()];
     let mut first_day = i32::MAX;
@@ -562,28 +633,35 @@ pub fn summarize(history: &History, filter: &Filter, today: NaiveDate) -> Summar
     }
 
     // From the span's start, or the first commit in it when later: a young
-    // repository is not charted over a year of nothing.
-    let start = since
-        .map_or(first_day, |since| since.max(first_day))
-        .min(today_n);
-    let weeks = f64::from(today_n - start + 1) / 7.0;
+    // repository is not charted over a year of nothing. A range picked by
+    // hand is charted whole.
+    let start = match filter.span {
+        Span::Custom { .. } => since.unwrap_or(first_day),
+        _ => since.map_or(first_day, |since| since.max(first_day)),
+    }
+    .min(end_n);
+    let weeks = f64::from(end_n - start + 1) / 7.0;
     s.per_week = f64::from(s.commits) / weeks.max(1.0);
 
-    // The lines chart, to today.
-    s.unit = if i64::from(today_n - start) < WEEKLY_DAYS {
+    // The lines chart, to the span's end.
+    let length = i64::from(end_n - start);
+    s.unit = if length < DAILY_DAYS {
+        Unit::Day
+    } else if length < WEEKLY_DAYS {
         Unit::Week
     } else {
         Unit::Month
     };
-    let start_date = NaiveDate::from_num_days_from_ce_opt(start).unwrap_or(today);
+    let start_date = NaiveDate::from_num_days_from_ce_opt(start).unwrap_or(end);
     let bucket_of = |date: NaiveDate| -> NaiveDate {
         match s.unit {
+            Unit::Day => date,
             Unit::Week => monday_of(date),
             Unit::Month => date.with_day(1).unwrap_or(date),
         }
     };
     let mut at = bucket_of(start_date);
-    let last = bucket_of(today);
+    let last = bucket_of(end);
     let mut index: HashMap<NaiveDate, usize> = HashMap::new();
     while at <= last {
         index.insert(at, s.buckets.len());
@@ -594,6 +672,7 @@ pub fn summarize(history: &History, filter: &Filter, today: NaiveDate) -> Summar
             removed: 0,
         });
         at = match s.unit {
+            Unit::Day => at + Days::new(1),
             Unit::Week => at + Days::new(7),
             Unit::Month => at
                 .checked_add_months(chrono::Months::new(1))
@@ -690,18 +769,50 @@ pub fn summarize(history: &History, filter: &Filter, today: NaiveDate) -> Summar
     s
 }
 
+/// The numbers of the days before `since` (to `end`'s length), of
+/// `author`'s commits or everyone's.
+fn previous(history: &History, since: i32, end: i32, author: Option<u32>) -> Previous {
+    let length = end - since + 1;
+    let (from, to) = (since - length, since - 1);
+    let date = |n: i32| NaiveDate::from_num_days_from_ce_opt(n).unwrap_or_default();
+    let mut p = Previous {
+        from: date(from),
+        to: date(to),
+        commits: 0,
+        added: 0,
+        removed: 0,
+        files: 0,
+    };
+    let mut files = std::collections::HashSet::new();
+    let counted = history.commits.iter().filter(|commit| {
+        (from..=to).contains(&commit.day) && author.is_none_or(|author| commit.author == author)
+    });
+    for commit in counted {
+        p.commits += 1;
+        p.added += u64::from(commit.added);
+        p.removed += u64::from(commit.removed);
+        let (start, stop) = commit.changes;
+        files.extend(
+            history.changes[start as usize..stop as usize]
+                .iter()
+                .map(|change| change.path),
+        );
+    }
+    p.files = files.len() as u32;
+    p
+}
+
 /// The Monday of `date`'s week.
 fn monday_of(date: NaiveDate) -> NaiveDate {
     date - Days::new(u64::from(date.weekday().num_days_from_monday()))
 }
 
-/// A summary with no commits: the calendar laid out for `span`, empty.
-fn empty_summary(today: NaiveDate, span: Span) -> Summary {
-    // The calendar shows the span, and a year for the whole history.
-    let days = span.days().unwrap_or(365).min(365);
-    let first_day = today - Days::new(u64::from(days - 1));
+/// A summary with no commits: the calendar laid out for the `days` up to
+/// `end`, empty.
+fn empty_summary(end: NaiveDate, days: u32) -> Summary {
+    let first_day = end - Days::new(u64::from(days.max(1) - 1));
     let start = monday_of(first_day);
-    let today_at = (today - start).num_days() as usize;
+    let today_at = (end - start).num_days() as usize;
     let weeks = today_at / 7 + 1;
     Summary {
         calendar: Calendar {
@@ -872,12 +983,14 @@ mod tests {
         );
         assert_eq!(month.commits, 2);
         assert_eq!(month.first, Some(at("2026-11-20", 22)));
-        // By the week, from the first commit in the span's (November 16)
-        // to today's.
-        assert_eq!(month.unit, Unit::Week);
-        assert_eq!(month.buckets.len(), 2);
-        assert_eq!(month.buckets[0].start, day("2026-11-16"));
-        assert_eq!(month.buckets.last().unwrap().added, 3);
+        // By the day, from the first commit in the span's (November 20)
+        // to today.
+        assert_eq!(month.unit, Unit::Day);
+        assert_eq!(month.buckets.len(), 6);
+        assert_eq!(month.buckets[0].start, day("2026-11-20"));
+        assert_eq!(month.buckets[4].start, day("2026-11-24"));
+        assert_eq!(month.buckets[4].added, 3);
+        assert_eq!(month.buckets.last().unwrap().added, 0);
         let bob = summarize(
             &history,
             &Filter {
@@ -897,6 +1010,124 @@ mod tests {
         );
         assert_eq!(nobody.commits, 0);
         assert!(nobody.hotspots.is_empty());
+    }
+
+    #[test]
+    fn a_custom_range_counts_its_days_only() {
+        let history = sample();
+        let today = day("2026-11-25");
+        let custom = |from: &str, to: &str| {
+            summarize(
+                &history,
+                &Filter {
+                    span: Span::Custom {
+                        from: day(from),
+                        to: day(to),
+                    },
+                    author: None,
+                },
+                today,
+            )
+        };
+        // Bob's commit alone: Ada's are a day later and a year before.
+        let one = custom("2026-11-01", "2026-11-23");
+        assert_eq!((one.commits, one.added), (1, 12));
+        assert_eq!(one.unit, Unit::Day);
+        // The chart and the calendar cover the range, not today.
+        assert_eq!(one.buckets.first().unwrap().start, day("2026-11-01"));
+        assert_eq!(one.buckets.last().unwrap().start, day("2026-11-23"));
+        assert_eq!(one.buckets.len(), 23);
+        assert_eq!(one.calendar.date(one.calendar.today), day("2026-11-23"));
+        assert_eq!(one.calendar.date(one.calendar.first), day("2026-11-01"));
+        // One day, both ends counted.
+        let single = custom("2026-11-24", "2026-11-24");
+        assert_eq!(single.commits, 1);
+        assert_eq!(single.buckets.len(), 1);
+        // Past today, the range ends today.
+        let ahead = custom("2025-10-01", "2027-01-01");
+        assert_eq!(ahead.commits, 3);
+        assert_eq!(ahead.calendar.date(ahead.calendar.today), today);
+        assert_eq!(ahead.unit, Unit::Week);
+        assert_eq!(
+            Span::Custom {
+                from: day("2026-11-01"),
+                to: day("2026-11-23")
+            }
+            .describe(),
+            "2026-11-01 – 2026-11-23"
+        );
+    }
+
+    #[test]
+    fn a_span_is_compared_with_the_days_before_it() {
+        let history = sample();
+        let today = day("2026-11-25");
+        // November 24 alone, then the 23rd before it: nothing.
+        let day_span = Span::Custom {
+            from: day("2026-11-24"),
+            to: day("2026-11-24"),
+        };
+        let one = summarize(
+            &history,
+            &Filter {
+                span: day_span,
+                author: None,
+            },
+            today,
+        );
+        let previous = one.previous.unwrap();
+        assert_eq!(
+            (previous.from, previous.to),
+            (day("2026-11-23"), day("2026-11-23"))
+        );
+        assert_eq!(previous.commits, 0);
+        // November 21–24, then 17–20: Bob's commit.
+        let four = summarize(
+            &history,
+            &Filter {
+                span: Span::Custom {
+                    from: day("2026-11-21"),
+                    to: day("2026-11-24"),
+                },
+                author: None,
+            },
+            today,
+        );
+        let previous = four.previous.unwrap();
+        assert_eq!(
+            (
+                previous.commits,
+                previous.added,
+                previous.removed,
+                previous.files
+            ),
+            (1, 12, 2, 2)
+        );
+        assert_eq!(previous.from, day("2026-11-17"));
+        // The whole history has nothing before it.
+        let all = summarize(
+            &history,
+            &Filter {
+                span: Span::All,
+                author: None,
+            },
+            today,
+        );
+        assert_eq!(all.previous, None);
+    }
+
+    #[test]
+    fn spans_are_kept_by_their_keys() {
+        let custom = Span::Custom {
+            from: day("2026-11-01"),
+            to: day("2026-11-20"),
+        };
+        for span in [Span::Month, Span::Quarter, Span::Year, Span::All, custom] {
+            assert_eq!(Span::from_key(&span.key()), Some(span));
+        }
+        assert_eq!(custom.key(), "2026-11-01..2026-11-20");
+        assert_eq!(Span::from_key("2026-11-20..2026-11-01"), None);
+        assert_eq!(Span::from_key("soon"), None);
     }
 
     #[test]

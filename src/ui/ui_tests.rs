@@ -2929,3 +2929,280 @@ fn search_looks_through_this_repository_or_all() {
         ws.search.results.with(|r| r.files.len() == 2)
     });
 }
+
+// --- Uncommitted numbers, custom ranges, blame and file history ----------
+
+/// Commits all as `name`.
+fn commit_as(root: &Path, name: &str, message: &str) {
+    git::run(root, &["add", "-A"]).unwrap();
+    let user = format!("user.name={name}");
+    git::run(
+        root,
+        &[
+            "-c",
+            &user,
+            "-c",
+            "user.email=someone@example.com",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_stats_page_counts_what_is_not_committed_and_takes_any_range() {
+    use crate::git::stats::Span;
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\ntwo\n");
+    commit_all(&root, "init");
+    write(&root, "a.txt", "one\ntwo\nthree\n");
+    git::run(&root, &["add", "a.txt"]).unwrap();
+    write(&root, "a.txt", "one\ntwo\nthree\nfour\n");
+    write(&root, "new.txt", "x\ny\n");
+    let mut ui = open(&root);
+    ui.key("mod+5");
+    ui.app.wait_for("id:stats-working-tree").unwrap();
+    ui.until("the working tree is counted", |ws| {
+        ws.stats.uncommitted.with(|u| {
+            u.as_ref().is_some_and(|u| {
+                u.as_ref().is_ok_and(|u| {
+                    (
+                        u.staged.files,
+                        u.unstaged.files,
+                        u.untracked.files,
+                        u.total.files,
+                    ) == (1, 1, 1, 2)
+                        && u.total.added == 4
+                })
+            })
+        })
+    });
+    assert!(ui.app.screen().shows("Uncommitted changes"));
+    ui.app.wait_for("id:stats-total").unwrap();
+
+    // Committed, it reads clean once the status is read again.
+    commit_all(&root, "more");
+    ui.ws(|ws| ws.refresh());
+    ui.app.wait_for("id:stats-clean").unwrap();
+
+    // A range from the picker's presets.
+    ui.press("id:stats-range");
+    ui.press("text:Last 7 days");
+    let today = chrono::Local::now().date_naive();
+    ui.until("the range is picked", move |ws| {
+        ws.stats.span.get()
+            == Span::Custom {
+                from: today - chrono::Days::new(6),
+                to: today,
+            }
+    });
+    ui.until("the week is summed up", |ws| {
+        ws.stats
+            .summary
+            .with(|s| s.as_ref().is_some_and(|s| s.commits == 2))
+    });
+    // A range with no commits offers the whole history again.
+    ui.ws(|ws| {
+        ws.stats.span.set(Span::Custom {
+            from: chrono::NaiveDate::from_ymd_opt(2001, 1, 1).unwrap(),
+            to: chrono::NaiveDate::from_ymd_opt(2001, 1, 31).unwrap(),
+        })
+    });
+    ui.press("id:stats-show-all");
+    assert_eq!(ui.ws(|ws| ws.stats.span.get_untracked()), Span::All);
+    // A preset leaves the custom range.
+    ui.ws(move |ws| {
+        ws.stats.span.set(Span::Custom {
+            from: today,
+            to: today,
+        })
+    });
+    ui.press("id:stats-span-90d");
+    assert_eq!(ui.ws(|ws| ws.stats.span.get_untracked()), Span::Quarter);
+}
+
+#[test]
+fn the_blame_bar_names_who_changed_the_caret_line() {
+    use super::blame_bar::Lines;
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\ntwo\n");
+    commit_as(&root, "Bob", "first");
+    write(&root, "a.txt", "one\ntwo\nthree\n");
+    commit_as(&root, "Ada", "add three");
+    let mut ui = open(&root);
+    let a = root.join("a.txt");
+    open_file(&mut ui, &a);
+    ui.app.wait_for("id:blame-bar").unwrap();
+    ui.until("the lines are blamed", |ws| {
+        ws.blame.blamed.with(|b| {
+            b.as_ref()
+                .is_some_and(|b| matches!(b.lines, Lines::Read(_)))
+        })
+    });
+    // The first line is Bob's; the file last changed in Ada's commit.
+    ui.app.wait_for("id:blame-line").unwrap();
+    ui.app.wait_for("text:Bob").unwrap();
+    ui.app.wait_for("id:blame-file").unwrap();
+    assert!(ui.app.screen().shows("Ada"));
+    // The caret on the third line: Ada's.
+    ui.ws(|ws| ws.blame.caret.set(2));
+    ui.app.wait_for("text:Ln 3").unwrap();
+    ui.until("the line names its commit", |ws| {
+        ws.blame.blamed.with(|b| {
+            b.as_ref().is_some_and(|b| match &b.lines {
+                Lines::Read(blame) => blame.at(2).is_some_and(|c| c.author == "Ada"),
+                _ => false,
+            })
+        })
+    });
+
+    // Pressing it shows what that commit did to the file, and comes back.
+    ui.press("id:blame-line");
+    ui.until("the commit shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { subject, file: Some(file), .. })
+            if subject == "add three" && file == "a.txt")
+    });
+    ui.press("id:back-to-file");
+    let back = a.clone();
+    ui.until("the file shows again", move |ws| {
+        ws.shown.get() == Some(Shown::File(back.clone()))
+    });
+
+    // An unsaved edit: the new line has no commit yet.
+    ui.until("the lines are blamed", |ws| {
+        ws.blame.blamed.with(|b| {
+            b.as_ref()
+                .is_some_and(|b| matches!(b.lines, Lines::Read(_)))
+        })
+    });
+    ui.ws(|ws| ws.editor_changed(&"zero\none\ntwo\nthree\n".into()));
+    ui.until("the edit is blamed", |ws| {
+        ws.blame.blamed.with(|b| {
+            b.as_ref().is_some_and(|b| match &b.lines {
+                Lines::Read(blame) => {
+                    blame.lines.len() == 4
+                        && blame.at(0).is_some_and(|c| c.uncommitted())
+                        && blame.at(1).is_some_and(|c| c.author == "Bob")
+                }
+                _ => false,
+            })
+        })
+    });
+}
+
+#[test]
+fn a_files_history_lists_only_its_commits() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    write(&root, "b.txt", "one\n");
+    commit_all(&root, "both");
+    write(&root, "b.txt", "two\n");
+    commit_all(&root, "b only");
+    write(&root, "a.txt", "one\ntwo\n");
+    commit_all(&root, "a again");
+    write(&root, "new.txt", "x\n");
+    let mut ui = open(&root);
+
+    // A new file has none yet.
+    open_file(&mut ui, &root.join("new.txt"));
+    ui.app.wait_for("id:file-history").unwrap();
+    assert!(
+        ui.app.press("id:file-history").is_err(),
+        "a new file has no history"
+    );
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Changes);
+
+    open_file(&mut ui, &root.join("a.txt"));
+    ui.press("id:file-history");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::History);
+    ui.until("the file's commits show", |ws| {
+        ws.history.with(|h| h.len() == 2)
+    });
+    assert_eq!(ui.history(), ["a again", "both"]);
+    ui.app.wait_for("id:file-history-banner").unwrap();
+    ui.app.wait_for("text:+1").unwrap();
+
+    // A commit opens at the file, with the way back to it.
+    ui.press("id:commit-1");
+    ui.until("its change to the file shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { subject, file: Some(file), .. })
+            if subject == "both" && file == "a.txt")
+    });
+    ui.app.wait_for("id:back-to-file").unwrap();
+
+    // Every commit again.
+    ui.press("label:Show Every Commit");
+    ui.until("every commit shows", |ws| ws.history.with(|h| h.len() == 3));
+    assert_eq!(ui.app.screen().count("id:file-history-banner").unwrap(), 0);
+}
+
+#[test]
+fn the_selected_lines_have_a_history_and_an_age() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\ntwo\nthree\nfour\n");
+    commit_all(&root, "add");
+    write(&root, "a.txt", "one\nTWO\nthree\nfour\n");
+    commit_all(&root, "second line");
+    write(&root, "a.txt", "one\nTWO\nthree\nFOUR\n");
+    commit_all(&root, "fourth line");
+    let mut ui = open(&root);
+    let a = root.join("a.txt");
+    open_file(&mut ui, &a);
+    ui.until("the lines are blamed", |ws| {
+        ws.blame.blamed.with(|b| {
+            b.as_ref()
+                .is_some_and(|b| matches!(b.lines, super::blame_bar::Lines::Read(_)))
+        })
+    });
+
+    // Each line's age in the gutter, once asked for.
+    assert!(ui.ws(|ws| super::blame_bar::age_marks(ws).is_empty()));
+    ui.press("id:line-age");
+    assert!(ui.shell(|shell| shell.line_age.get_untracked()));
+    assert_eq!(ui.ws(|ws| super::blame_bar::age_marks(ws).len()), 4);
+
+    // Lines 2 to 3 selected, to the start of line 4: line 4 is not in it.
+    ui.ws(|ws| {
+        ws.editor
+            .api::<EditorApi>()
+            .unwrap()
+            .set_selections(vec![nsh_base::EditorSelection::new(
+                nsh_base::EditorPosition::new(1, 0),
+                nsh_base::EditorPosition::new(3, 0),
+            )])
+    });
+    ui.app.wait_for("text:Ln 2–3").unwrap();
+    ui.press("id:line-history");
+    ui.until("the History tab opens", |ws| ws.tab.get() == Tab::History);
+    ui.until("the lines' commits show", |ws| {
+        ws.history.with(|h| h.len() == 2)
+    });
+    assert_eq!(ui.history(), ["second line", "add"]);
+    ui.app.wait_for("text:· L2–3").unwrap();
+
+    // A commit opens at the file; Back to File returns to the lines.
+    ui.press("id:commit-0");
+    ui.until("its change shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { subject, .. }) if subject == "second line")
+    });
+    ui.press("id:back-to-file");
+    let back = a.clone();
+    ui.until("the file shows again", move |ws| {
+        ws.shown.get() == Some(Shown::File(back.clone()))
+    });
+
+    // Unsaved edits: git reads the file on disk, so save first.
+    ui.ws(|ws| ws.editor_changed(&"zero\none\nTWO\nthree\nFOUR\n".into()));
+    ui.app.wait_for("id:line-history").unwrap();
+    assert!(
+        ui.app.press("id:line-history").is_err(),
+        "unsaved lines have no history"
+    );
+}

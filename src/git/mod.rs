@@ -1,6 +1,7 @@
 //! Thin wrapper over the system `git` binary. Blocking and free of GPUI
 //! types: callers run these on a background executor.
 
+pub mod blame;
 pub mod branch;
 pub mod commit;
 pub mod diff;
@@ -10,6 +11,7 @@ pub mod stats;
 pub mod status;
 pub mod sync;
 pub mod tag;
+pub mod uncommitted;
 
 use std::fmt;
 use std::io::Write;

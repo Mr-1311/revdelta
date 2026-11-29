@@ -4,6 +4,7 @@
 //! and each viewer of the main pane has a module of its own, and `kit`
 //! holds the pieces they share (buttons, menus, dialogs, rows).
 
+pub mod blame_bar;
 pub mod changes_panel;
 #[cfg(debug_assertions)]
 mod demo;

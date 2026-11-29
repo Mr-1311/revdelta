@@ -88,6 +88,58 @@ fn step_once(shell: Shell, step: &str) {
                 ws.open(Shown::File(project.join(argument)));
             }
         }
+        // `range`: the Stats tab's calendar opens; `custom 2026-11-01
+        // 2026-11-20`: that range is the span.
+        "range" => ws.stats.range_open.set(true),
+        "custom" => {
+            let mut dates = argument
+                .split_whitespace()
+                .filter_map(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+            if let (Some(from), Some(to)) = (dates.next(), dates.next()) {
+                ws.stats
+                    .span
+                    .set(crate::git::stats::Span::Custom { from, to });
+            }
+        }
+        // `line 12`: the caret goes to line 12 of the open file.
+        "line" => {
+            let line = argument.parse::<u32>().unwrap_or(1).saturating_sub(1);
+            if let Some(api) = ws.editor.api::<nsh_base::EditorApi>() {
+                let at = nsh_base::EditorPosition::new(line, 0);
+                api.set_selections(vec![nsh_base::EditorSelection::caret(at)]);
+                api.reveal_position(at, true);
+            }
+        }
+        // `lines 10 20`: lines 10 to 20 of the open file are selected.
+        "lines" => {
+            let mut lines = argument
+                .split_whitespace()
+                .filter_map(|n| n.parse::<u32>().ok());
+            if let (Some(a), Some(b), Some(api)) = (
+                lines.next(),
+                lines.next(),
+                ws.editor.api::<nsh_base::EditorApi>(),
+            ) {
+                let (a, b) = (a.saturating_sub(1), b.saturating_sub(1));
+                api.set_selections(vec![nsh_base::EditorSelection::new(
+                    nsh_base::EditorPosition::new(a, 0),
+                    nsh_base::EditorPosition::new(b, 4),
+                )]);
+                api.reveal_position(nsh_base::EditorPosition::new(a, 0), true);
+            }
+        }
+        "line-age" => shell.toggle_line_age(),
+        "line-history" => {
+            if let Some(Shown::File(path)) = ws.shown.get_untracked() {
+                let (a, b) = ws.blame.selected.get_untracked();
+                ws.show_line_history(path, (a + 1, b + 1));
+            }
+        }
+        "file-history" => {
+            if let Some(Shown::File(path)) = ws.shown.get_untracked() {
+                ws.show_file_history(path);
+            }
+        }
         "expand" => {
             if let Some(project) = project {
                 ws.tree.update(|tree| tree.toggle(&project.join(argument)));

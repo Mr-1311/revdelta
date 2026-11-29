@@ -649,7 +649,17 @@ fn content(ws: Ws) -> AnyElement {
     }
 }
 
+/// The open file, and under it who last changed it.
 fn file_editor(ws: Ws) -> AnyElement {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(file_text(ws))
+        .child(super::blame_bar::bar(ws))
+        .into_element()
+}
+
+fn file_text(ws: Ws) -> AnyElement {
     // A new file (or one reloaded from disk, or switched between the rich
     // editor, the preview and its text) starts a new editor; typing does
     // not.
@@ -688,7 +698,33 @@ fn file_editor(ws: Ws) -> AnyElement {
                 .on_search_change(move |found: &nsh_base::EditorSearchResult| {
                     find_bar::editor_found(ws, found)
                 })
+                .decorations(move || super::blame_bar::age_marks(ws))
                 .on_change(move |value: &SharedString| ws.editor_changed(value))
+                .on_selection_change(move |selections: &Vec<nsh_base::EditorSelection>| {
+                    // The primary selection is the last.
+                    if let Some(primary) = selections.last() {
+                        let (a, b) = if primary.anchor <= primary.head {
+                            (primary.anchor, primary.head)
+                        } else {
+                            (primary.head, primary.anchor)
+                        };
+                        // A selection that ends at a line's start (Shift+Down)
+                        // does not take that line.
+                        let last = if b.line > a.line && b.column == 0 {
+                            b.line - 1
+                        } else {
+                            b.line
+                        };
+                        batch(|| {
+                            if ws.blame.caret.get_untracked() != primary.head.line {
+                                ws.blame.caret.set(primary.head.line);
+                            }
+                            if ws.blame.selected.get_untracked() != (a.line, last) {
+                                ws.blame.selected.set((a.line, last));
+                            }
+                        });
+                    }
+                })
                 .flex_1()
                 .into_element(),
         )
@@ -1119,16 +1155,59 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             let changed = untracked(|| ws.change_for(&path)).is_some();
             let dirty = editing.dirty;
             let look = editing.look;
+            // A file in a repository has a history once it is committed.
+            let history = ws.repo_of(&path).map(|(repo, rel)| {
+                let new = ws.is_untracked(&repo, &rel);
+                let path = path.clone();
+                tip(
+                    btn(
+                        Tone::Ghost,
+                        Size::Tiny,
+                        Some(Icon::History),
+                        Some("History".into()),
+                        move || ws.show_file_history(path.clone()),
+                    )
+                    .disabled(new)
+                    .test_id("file-history"),
+                    if new {
+                        "No commit history yet"
+                    } else {
+                        "Every commit that changed this file"
+                    },
+                )
+            });
+            // Each line's age in the gutter, for a committed file's text.
+            let tracked = ws
+                .repo_of(&path)
+                .is_some_and(|(repo, rel)| !ws.is_untracked(&repo, &rel));
+            let line_age = (tracked && look == Look::Text).then(|| {
+                let on = ws.shell.line_age;
+                tip(
+                    btn(
+                        Tone::Ghost,
+                        Size::Tiny,
+                        Some(Icon::Clock),
+                        None,
+                        move || ws.shell.toggle_line_age(),
+                    )
+                    .toggled(move || on.get())
+                    .label("Line Age in Gutter")
+                    .test_id("line-age"),
+                    "Line age in gutter: newer lines stronger",
+                )
+            });
             Some(
                 toolbar()
                     .child(toolbar_start().child(path_label(ws, &path)).child(state))
                     .child(
                         toolbar_end()
                             .child(is_markdown(&path).then(|| raw_toggle(ws, look)))
+                            .child(line_age)
                             // The rich editor and the preview wrap their
                             // text themselves.
                             .child((look == Look::Text).then(|| view_toggles(ws, false)))
                             .child(divider())
+                            .child(history)
                             .child(changed.then(|| {
                                 tip(
                                     btn(
@@ -1196,7 +1275,27 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                             )
                             .child(commit_file_stepper(ws, &repo, &hash, &file)),
                     )
-                    .child(toolbar_end().child(view_toggles(ws, true)))
+                    .child(toolbar_end().child(view_toggles(ws, true)).child(
+                        ws.return_to.get().map(|(path, _)| {
+                            view()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
+                                .child(divider())
+                                .child(tip(
+                                    btn(
+                                        Tone::Ghost,
+                                        Size::Tiny,
+                                        Some(Icon::Pencil),
+                                        Some("Back to File".into()),
+                                        move || ws.back_to_file(),
+                                    )
+                                    .disabled(!path.is_file())
+                                    .test_id("back-to-file"),
+                                    "Open the file again where you were",
+                                ))
+                        }),
+                    ))
                     .into_element(),
             )
         }

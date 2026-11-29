@@ -47,6 +47,8 @@ pub struct Shell {
     pub appearance: Signal<Appearance>,
     /// Long lines wrap instead of scrolling sideways.
     pub soft_wrap: Signal<bool>,
+    /// The open file's gutter marks each line's age.
+    pub line_age: Signal<bool>,
     /// The tabs, in the order they show.
     pub pages: Signal<Vec<Page>>,
     /// The id of the tab that shows.
@@ -73,6 +75,7 @@ impl Shell {
             projects: signal(store.projects.clone()),
             appearance: signal(store.appearance),
             soft_wrap: signal(store.soft_wrap),
+            line_age: signal(store.line_age),
             store: stored(store),
             store_path: stored(store_path),
             root: stored(Owner::current()),
@@ -447,6 +450,12 @@ impl Shell {
             Appearance::Dark => nsh_core::element::Appearance::Dark,
         });
         self.update_store(|store| store.appearance = appearance);
+    }
+
+    pub fn toggle_line_age(self) {
+        let on = !self.line_age.get_untracked();
+        self.line_age.set(on);
+        self.update_store(|store| store.line_age = on);
     }
 
     pub fn toggle_soft_wrap(self) {

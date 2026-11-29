@@ -590,6 +590,16 @@ pub fn file_menu_items(ws: Ws, file: PathBuf, relative: Option<String>) -> Vec<E
         let revealed = file.clone();
         entries.push(item(reveal_label(), move || reveal(&revealed)).icon(Icon::FolderOpen));
     }
+    // A committed file of a repository: every commit that changed it.
+    if let Some((repo, rel)) = ws.repo_of(&file)
+        && !file.is_dir()
+        && !ws.is_untracked(&repo, &rel)
+    {
+        let shown = file.clone();
+        entries.push(
+            item("File History", move || ws.show_file_history(shown.clone())).icon(Icon::History),
+        );
+    }
     entries.push(Entry::Separator);
     let absolute = file.display().to_string();
     entries.push(

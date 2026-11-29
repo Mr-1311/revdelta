@@ -392,6 +392,7 @@ pub(super) fn lines_card(s: &Summary) -> View {
             };
             SharedString::from(match (unit, span_years) {
                 (Unit::Month, _) => format!("{} {}", month_name(*date), date.year()),
+                (Unit::Day, _) => format!("{} {}", month_name(*date), date.day()),
                 (Unit::Week, true) => format!(
                     "{} {} ’{:02}",
                     month_name(*date),
@@ -410,6 +411,7 @@ pub(super) fn lines_card(s: &Summary) -> View {
                 return SharedString::default();
             };
             let when = match unit {
+                Unit::Day => b.start.format("%Y-%m-%d").to_string(),
                 Unit::Week => format!("Week of {}", b.start.format("%Y-%m-%d")),
                 Unit::Month => format!("{} {}", month_name(b.start), b.start.year()),
             };
@@ -500,6 +502,7 @@ pub(super) fn lines_card(s: &Summary) -> View {
         "{} by the {}  ·  +{}  −{}",
         plural(s.commits.into(), "commit", "commits"),
         match unit {
+            Unit::Day => "day",
             Unit::Week => "week",
             Unit::Month => "month",
         },

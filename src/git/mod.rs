@@ -6,6 +6,7 @@ pub mod branch;
 pub mod commit;
 pub mod diff;
 pub mod log;
+pub mod merge;
 pub mod remote;
 pub mod stats;
 pub mod status;

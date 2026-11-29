@@ -1627,7 +1627,9 @@ impl Ws {
                     let to_line = self
                         .reveal
                         .with(|reveal| reveal.as_ref().is_some_and(|r| r.path == path));
-                    let look = if is_markdown(&path) && !to_line {
+                    // Conflict markers are resolved in the text.
+                    let look = if is_markdown(&path) && !to_line && !git::merge::has_markers(&text)
+                    {
                         self.markdown_look(&text)
                     } else {
                         Look::Text
@@ -2738,6 +2740,214 @@ impl Ws {
         });
     }
 
+    /// Settles unsaved edits to a file of `repo` (true: fine to go on).
+    async fn settle_unsaved_in(self, repo: &Path) -> bool {
+        let mine = self.editing.with_untracked(|editing| {
+            editing
+                .as_ref()
+                .is_some_and(|e| e.dirty && e.path.starts_with(repo))
+        });
+        !mine || self.settle_unsaved().await
+    }
+
+    /// Merges `source` into `repo`'s current branch. Conflicts are a state
+    /// to resolve, not an error: the Changes tab shows them.
+    pub fn merge_into_current(self, repo: PathBuf, source: String) {
+        use git::merge::Outcome;
+        self.task(async move {
+            if !self.settle_unsaved_in(&repo).await {
+                return;
+            }
+            let branch = self
+                .repos
+                .with_untracked(|repos| {
+                    repos
+                        .iter()
+                        .find(|r| r.path == repo)
+                        .and_then(|r| r.status.branch.clone())
+                })
+                .unwrap_or_default();
+            let (path, other) = (repo.clone(), source.clone());
+            let result = Self::off(move || git::merge::merge(&path, &other)).await;
+            match result {
+                Ok(outcome) => {
+                    self.error.set(None);
+                    let note = match outcome {
+                        Outcome::UpToDate => {
+                            format!("{branch} is already up to date with {source}")
+                        }
+                        Outcome::FastForward => format!("Fast-forwarded {branch} to {source}"),
+                        Outcome::Merged => format!("Merged {source} into {branch}"),
+                        Outcome::Conflicts => String::new(),
+                    };
+                    if note.is_empty() {
+                        self.set_tab(Tab::Changes);
+                    } else {
+                        self.toasts.push(self.about(&repo, note));
+                    }
+                }
+                Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
+            }
+            self.refresh_repo(&repo);
+        });
+    }
+
+    /// Gives up the merge (or cherry-pick, revert, rebase) `repo` is in the
+    /// middle of, once the user confirms: it throws away what resolving it
+    /// had done.
+    pub fn abort_operation(self, repo: PathBuf) {
+        let Some((operation, prepared)) = self.repos.with_untracked(|repos| {
+            let repo = repos.iter().find(|r| r.path == repo)?;
+            Some((repo.operation?, repo.prepared_message.clone()))
+        }) else {
+            return;
+        };
+        let noun = operation.noun();
+        self.task(async move {
+            let confirmed = confirm(
+                format!("Abort {}?", noun.to_lowercase()),
+                format!(
+                    "The branch and files go back to how they were before the {}. \
+                     Conflicts you resolved and unsaved edits to its files are discarded.",
+                    noun.to_lowercase()
+                ),
+                match operation {
+                    git::merge::Operation::Merge => "Abort Merge",
+                    git::merge::Operation::CherryPick => "Abort Cherry-Pick",
+                    git::merge::Operation::Revert => "Abort Revert",
+                    git::merge::Operation::Rebase => "Abort Rebase",
+                },
+                true,
+            )
+            .await;
+            if !confirmed {
+                return;
+            }
+            let path = repo.clone();
+            let result = Self::off(move || git::merge::abort(&path, operation)).await;
+            match result {
+                Ok(()) => {
+                    self.error.set(None);
+                    // The message git prepared goes with what it was for.
+                    if self.active_repo_is(&repo)
+                        && prepared.as_deref().map(str::trim)
+                            == Some(self.commit_message.get_untracked().trim())
+                    {
+                        self.commit_message.set(String::new());
+                    }
+                    self.reload_open_file_in(&repo);
+                }
+                Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
+            }
+            self.refresh_repo(&repo);
+        });
+    }
+
+    fn active_repo_is(self, repo: &Path) -> bool {
+        self.active_untracked()
+            .is_some_and(|active| active.path == repo)
+    }
+
+    /// The open file of `repo`, read again from disk with its unsaved edits
+    /// dropped, after git rewrote it.
+    fn reload_open_file_in(self, repo: &Path) {
+        let mine = self
+            .editing
+            .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.path.starts_with(repo)));
+        if mine {
+            self.revert_file();
+        }
+    }
+
+    /// The conflict of `path` in `repo`, while it has one.
+    pub fn conflict_of(self, repo: &Path, path: &str) -> Option<git::status::Conflict> {
+        self.repos.with_untracked(|repos| {
+            repos
+                .iter()
+                .find(|r| r.path == repo)?
+                .status
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)?
+                .conflict
+        })
+    }
+
+    /// Resolves conflicted `path` with one side's whole file.
+    pub fn take_side(self, repo: PathBuf, path: String, side: git::merge::Side) {
+        let Some(conflict) = self.conflict_of(&repo, &path) else {
+            return;
+        };
+        let deleted = match side {
+            git::merge::Side::Ours => conflict.ours_deleted,
+            git::merge::Side::Theirs => conflict.theirs_deleted,
+        };
+        let full = repo.join(&path);
+        self.task(async move {
+            if self.is_dirty_file(&full) && !self.settle_unsaved().await {
+                return;
+            }
+            let at = repo.clone();
+            let result = Self::off(move || git::merge::take(&at, &path, side, deleted)).await;
+            match result {
+                Ok(()) => {
+                    self.error.set(None);
+                    if self.is_open_file(&full) {
+                        self.revert_file();
+                    }
+                }
+                Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
+            }
+            self.refresh_repo(&repo);
+        });
+    }
+
+    /// Marks conflicted `path` resolved as it is: saved first when it is
+    /// open with edits, and after asking when conflict markers are left.
+    pub fn mark_resolved(self, repo: PathBuf, path: String) {
+        let full = repo.join(&path);
+        self.task(async move {
+            if self.is_dirty_file(&full) && !self.save_edits().await {
+                return;
+            }
+            let read = full.clone();
+            let markers = Self::off(move || {
+                std::fs::read_to_string(&read).is_ok_and(|text| git::merge::has_markers(&text))
+            })
+            .await;
+            if markers
+                && !confirm(
+                    format!("Conflict markers remain in “{}”", display_name(&full)),
+                    "This file still has unresolved conflict markers. Mark it resolved anyway?"
+                        .into(),
+                    "Mark Resolved",
+                    false,
+                )
+                .await
+            {
+                return;
+            }
+            let at = repo.clone();
+            let result = Self::off(move || git::merge::mark_resolved(&at, &path)).await;
+            self.error.set(
+                result
+                    .err()
+                    .map(|err| self.about(&repo, err.message).into()),
+            );
+            self.refresh_repo(&repo);
+        });
+    }
+
+    fn is_open_file(self, path: &Path) -> bool {
+        self.editing
+            .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.path == path))
+    }
+
+    fn is_dirty_file(self, path: &Path) -> bool {
+        self.editing
+            .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.dirty && e.path == path))
+    }
+
     /// Fetches, pulls or pushes the selected repository, unless it is busy
     /// with one already (another repository's sync does not hold it up).
     pub fn sync(self, kind: SyncKind) {
@@ -3272,7 +3482,8 @@ pub fn active_index(repos: &[Repo], chosen: Option<&Path>) -> Option<usize> {
         .or_else(|| (!repos.is_empty()).then_some(0))
 }
 
-/// Every change row of `repos` in sidebar order.
+/// Every change row of `repos` in sidebar order. Conflicted files are not
+/// among them: they open as files, to be resolved, and are never picked.
 pub fn change_selections(repos: &[Repo]) -> Vec<Selection> {
     let mut selections = Vec::new();
     for repo in repos {
@@ -3282,7 +3493,9 @@ pub fn change_selections(repos: &[Repo]) -> Vec<Selection> {
                     .entries
                     .iter()
                     .filter(|entry| {
-                        if staged {
+                        if entry.conflicted() {
+                            false
+                        } else if staged {
                             entry.staged.is_some()
                         } else {
                             entry.unstaged.is_some()

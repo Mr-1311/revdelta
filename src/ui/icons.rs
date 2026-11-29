@@ -48,6 +48,7 @@ pub enum Icon {
     GitBranchPlus,
     GitCommitHorizontal,
     GitCommitVertical,
+    GitMerge,
     GitCompare,
     Github,
     Globe,
@@ -125,6 +126,7 @@ impl Icon {
                 include_str!("../../assets/icons/git-commit-horizontal.svg")
             }
             Icon::GitCommitVertical => include_str!("../../assets/icons/git-commit-vertical.svg"),
+            Icon::GitMerge => include_str!("../../assets/icons/git-merge.svg"),
             Icon::GitCompare => include_str!("../../assets/icons/git-compare.svg"),
             Icon::Github => include_str!("../../assets/icons/github.svg"),
             Icon::Globe => include_str!("../../assets/icons/globe.svg"),

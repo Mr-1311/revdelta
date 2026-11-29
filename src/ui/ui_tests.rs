@@ -3206,3 +3206,117 @@ fn the_selected_lines_have_a_history_and_an_age() {
         "unsaved lines have no history"
     );
 }
+
+/// `feature` and `main` both change `a.txt`; `feature` also adds `c.txt`.
+fn conflicting_branches(root: &Path) {
+    write(root, "a.txt", "one\ntwo\n");
+    commit_all(root, "init");
+    git::run(root, &["switch", "-q", "-c", "feature"]).unwrap();
+    write(root, "a.txt", "ONE\ntwo\n");
+    write(root, "c.txt", "c\n");
+    commit_all(root, "feature's");
+    git::run(root, &["switch", "-q", "main"]).unwrap();
+    write(root, "a.txt", "uno\ntwo\n");
+    commit_all(root, "main's");
+}
+
+fn operation(ui: &mut Ui) -> Option<git::merge::Operation> {
+    ui.ws(|ws| ws.repos.with_untracked(|r| r[0].operation))
+}
+
+#[test]
+fn a_branch_merges_from_the_branch_menu_and_its_conflicts_resolve_in_place() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    conflicting_branches(&root);
+    let mut ui = open(&root);
+    ui.key("shift+mod+b");
+    ui.press("text:Merge into main");
+    ui.press("id:merge-item-feature");
+    ui.until("the merge stops on its conflict", |ws| {
+        ws.repos
+            .with(|r| r[0].operation.is_some() && r[0].conflicts() == 1)
+    });
+    // A conflict is a state, not an error: Changes shows it.
+    assert_eq!(ui.error(), None);
+    ui.until("Changes shows", |ws| ws.tab.get() == Tab::Changes);
+    ui.app.wait_for("id:operation-card").unwrap();
+    ui.app.wait_for("text:Merging feature").unwrap();
+    ui.app.wait_for("text:1 conflict").unwrap();
+    ui.app.wait_for("text:Merging · 1 conflict").unwrap();
+    ui.app.wait_for("id:conflicts-section").unwrap();
+    ui.until("the prepared message fills the box", |ws| {
+        ws.commit_message
+            .get()
+            .starts_with("Merge branch 'feature'")
+    });
+    // The merge's other file is staged; the conflicted one only in
+    // Conflicts, and the commit waits for it.
+    assert!(ui.app.press("text:Commit Merge").is_err());
+    ui.app.wait_for("id:change-s-c.txt").unwrap();
+    assert_eq!(ui.app.screen().count("id:change-u-a.txt").unwrap(), 0);
+
+    // It opens as a file, markers and all; marking it resolved as it is
+    // asks first.
+    ui.press("id:change-c-a.txt");
+    let a = root.join("a.txt");
+    ui.until("the file opens", move |ws| {
+        ws.shown.get() == Some(Shown::File(a.clone())) && ws.editing.with(Option::is_some)
+    });
+    assert!(ui.ws(|ws| ws.editor_value()).contains("<<<<<<<"));
+    ui.app.wait_for("text:Conflict").unwrap();
+    ui.app.answer_dialogs_myself();
+    ui.press("id:mark-resolved");
+    ui.answer_dialog("Cancel");
+    assert_eq!(ui.ws(|ws| ws.repos.with_untracked(|r| r[0].conflicts())), 1);
+
+    // Theirs wins; the editor follows the file.
+    ui.press("id:resolve-menu");
+    ui.press("text:Use Theirs (feature)");
+    ui.until("the conflict is resolved", |ws| {
+        ws.repos.with(|r| r[0].conflicts() == 0)
+    });
+    ui.until("the editor follows", |ws| {
+        ws.editor_value().replace("\r\n", "\n") == "ONE\ntwo\n"
+    });
+    ui.app.wait_for("text:Ready to commit").unwrap();
+    ui.press("text:Commit Merge");
+    ui.until("the merge is committed", |ws| {
+        ws.repos.with(|r| r[0].operation.is_none())
+    });
+    assert_eq!(ui.error(), None);
+    let parents = git::run(&root, &["rev-list", "--parents", "-n1", "HEAD"]).unwrap();
+    assert_eq!(parents.split_whitespace().count(), 3, "a merge commit");
+    assert_eq!(ui.app.screen().count("id:operation-pill").unwrap(), 0);
+
+    // Merged already: nothing to do, and said so.
+    ui.ws(|ws| ws.merge_into_current(ws.active().unwrap().path, "feature".into()));
+    ui.until("it says so", |ws| {
+        ws.toasts
+            .messages()
+            .iter()
+            .any(|m| m == "main is already up to date with feature")
+    });
+}
+
+#[test]
+fn a_merge_in_progress_aborts_after_asking() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    conflicting_branches(&root);
+    let mut ui = open(&root);
+    ui.ws(|ws| ws.merge_into_current(ws.active().unwrap().path, "feature".into()));
+    ui.until("the merge stops", |ws| {
+        ws.repos.with(|r| r[0].operation.is_some())
+    });
+    assert_eq!(operation(&mut ui), Some(git::merge::Operation::Merge));
+    ui.app.answer_dialogs_myself();
+    ui.press("id:abort-operation");
+    ui.answer_dialog("Abort Merge");
+    ui.until("the merge is gone", |ws| {
+        ws.repos.with(|r| r[0].operation.is_none())
+    });
+    assert_eq!(read(&root, "a.txt").replace("\r\n", "\n"), "uno\ntwo\n");
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
+    assert!(ui.entries().is_empty());
+}

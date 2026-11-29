@@ -240,6 +240,7 @@ fn bar(ws: Ws) -> View {
             move || any.get(),
             move || history_panel::branch_menu(ws),
         ))
+        .child(dynamic(move || operation_pill(ws)))
         .child(spacer())
         .child(dynamic(move || dialogs::remote_menu(ws)))
         .child(dynamic(move || history_panel::sync_buttons(ws)))
@@ -1196,11 +1197,76 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                     "Line age in gutter: newer lines stronger",
                 )
             });
+            // A file a merge left conflicted: resolved here, as it is or
+            // with one side's whole file.
+            let conflict = ws.repo_of(&path).filter(|(repo, rel)| {
+                ws.repos.with(|repos| {
+                    repos.iter().any(|r| {
+                        r.path == *repo
+                            && r.status
+                                .entries
+                                .iter()
+                                .any(|e| e.path == *rel && e.conflicted())
+                    })
+                })
+            });
+            let resolve = conflict.map(|(repo, rel)| {
+                let (menu_repo, menu_rel) = (repo.clone(), rel.clone());
+                let trigger = view()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(c("border"))
+                    .hover(|s| s.bg(c("hover")))
+                    .cursor(Cursor::Pointer)
+                    .test_id("resolve-menu")
+                    .child(
+                        text("Resolve")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")));
+                view()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(tip(
+                        view().child(dropdown(trigger, move || {
+                            changes_panel::resolve_items(ws, menu_repo.clone(), menu_rel.clone())
+                        })),
+                        "Keep one side's whole file",
+                    ))
+                    .child(tip(
+                        btn(
+                            Tone::Secondary,
+                            Size::Tiny,
+                            Some(Icon::Check),
+                            Some("Mark Resolved".into()),
+                            move || ws.mark_resolved(repo.clone(), rel.clone()),
+                        )
+                        .test_id("mark-resolved"),
+                        "Saves the file and marks its conflict resolved",
+                    ))
+                    .child(divider())
+            });
+            let conflicted = resolve.is_some();
             Some(
                 toolbar()
-                    .child(toolbar_start().child(path_label(ws, &path)).child(state))
+                    .child(
+                        toolbar_start()
+                            .child(path_label(ws, &path))
+                            .child(conflicted.then(|| chip("Conflict", "danger")))
+                            .child(state),
+                    )
                     .child(
                         toolbar_end()
+                            .child(resolve)
                             .child(is_markdown(&path).then(|| raw_toggle(ws, look)))
                             .child(line_age)
                             // The rich editor and the preview wrap their
@@ -1413,6 +1479,56 @@ fn placeholder(ws: Ws) -> View {
 /// Tests run code on the engine's thread with the window's state, as the
 /// old `workspace.update` did: jobs sent for the window whose store is at a
 /// path run on it there.
+/// Beside the branch while the active repository is in the middle of a
+/// merge (or a cherry-pick, revert or rebase): what it is doing and the
+/// conflicts left, red while there are some. Pressing it goes to Changes,
+/// where it is finished or aborted.
+fn operation_pill(ws: Ws) -> Option<View> {
+    let repo = ws.active()?;
+    let operation = repo.operation?;
+    let conflicts = repo.conflicts();
+    let (label, color) = match conflicts {
+        0 => (operation.doing().to_string(), "yellow"),
+        1 => (format!("{} · 1 conflict", operation.doing()), "danger"),
+        n => (format!("{} · {n} conflicts", operation.doing()), "danger"),
+    };
+    let hint = match repo.merge_source() {
+        Some(source) => format!(
+            "Merging {source} into {}: finish or abort it in Changes",
+            repo.status.branch.clone().unwrap_or_default()
+        ),
+        None => format!(
+            "{} in progress: finish or abort it in Changes",
+            operation.noun()
+        ),
+    };
+    Some(tip(
+        view()
+            .role(AccessibilityRole::Button)
+            .test_id("operation-pill")
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(22.0))
+            .px_2()
+            .rounded(px(5.0))
+            .cursor(Cursor::Pointer)
+            .bg(move || tok(color).opacity(0.14))
+            .hover(move |s| s.bg(tok(color).opacity(0.22)))
+            .on_press(move || ws.set_tab(Tab::Changes))
+            .child(icon(Icon::GitMerge, 12.0, c(color)))
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(color))
+                    .number_of_lines(1),
+            ),
+        hint,
+    ))
+}
+
 #[cfg(test)]
 pub(crate) mod test_hook {
     use std::collections::HashMap;

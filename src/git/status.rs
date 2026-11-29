@@ -48,7 +48,21 @@ pub struct FileEntry {
     pub orig_path: Option<String>,
     pub staged: Option<ChangeKind>,
     pub unstaged: Option<ChangeKind>,
-    pub conflicted: bool,
+    /// Set while a merge has left the file conflicted.
+    pub conflict: Option<Conflict>,
+}
+
+impl FileEntry {
+    pub fn conflicted(&self) -> bool {
+        self.conflict.is_some()
+    }
+}
+
+/// Which sides of a conflicted file deleted it (git's `DU`, `UD`, `DD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conflict {
+    pub ours_deleted: bool,
+    pub theirs_deleted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,13 +149,18 @@ fn parse(out: &str) -> RepoStatus {
             }
             // u XY sub m1 m2 m3 mW h1 h2 h3 path
             "u" => {
+                let mut codes = rest.chars();
+                let conflict = Conflict {
+                    ours_deleted: codes.next() == Some('D'),
+                    theirs_deleted: codes.next() == Some('D'),
+                };
                 if let Some(path) = rest.splitn(10, ' ').nth(9) {
                     status.entries.push(FileEntry {
                         path: path.to_string(),
                         orig_path: None,
                         staged: None,
                         unstaged: Some(ChangeKind::Modified),
-                        conflicted: true,
+                        conflict: Some(conflict),
                     });
                 }
             }
@@ -150,7 +169,7 @@ fn parse(out: &str) -> RepoStatus {
                 orig_path: None,
                 staged: None,
                 unstaged: Some(ChangeKind::Untracked),
-                conflicted: false,
+                conflict: None,
             }),
             _ => {}
         }
@@ -189,7 +208,7 @@ fn changed(xy: &str, path: &str, orig_path: Option<String>) -> FileEntry {
         orig_path,
         staged: codes.next().and_then(ChangeKind::from_code),
         unstaged: codes.next().and_then(ChangeKind::from_code),
-        conflicted: false,
+        conflict: None,
     }
 }
 

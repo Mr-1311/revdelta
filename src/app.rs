@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use crate::discover::discover;
 use crate::git::branch::{self, Branch};
+use crate::git::merge::Operation;
 use crate::git::remote::{self, Remote};
 use crate::git::status::{self, RepoStatus, status};
 
@@ -25,6 +26,10 @@ pub struct Repo {
     pub fetch_head: Option<SystemTime>,
     /// Set when git could not report status.
     pub error: Option<String>,
+    /// A merge (or a cherry-pick, revert or rebase) git is in the middle of.
+    pub operation: Option<Operation>,
+    /// The message git prepared for the commit that finishes it.
+    pub prepared_message: Option<String>,
 }
 
 impl Repo {
@@ -34,6 +39,20 @@ impl Repo {
             .iter()
             .find(|remote| remote.name == "origin")
             .or_else(|| self.remotes.first())
+    }
+
+    /// The files a merge left conflicted.
+    pub fn conflicts(&self) -> usize {
+        self.status
+            .entries
+            .iter()
+            .filter(|entry| entry.conflicted())
+            .count()
+    }
+
+    /// What a merge in progress brings in: `feature`, `origin/main`.
+    pub fn merge_source(&self) -> Option<String> {
+        crate::git::merge::merge_source(self.prepared_message.as_deref()?)
     }
 }
 
@@ -192,6 +211,8 @@ pub fn load_repo(
     let fetch_head = std::fs::metadata(path.join(".git").join("FETCH_HEAD"))
         .and_then(|meta| meta.modified())
         .ok();
+    let operation = crate::git::merge::in_progress(path);
+    let prepared_message = operation.and_then(|_| crate::git::merge::prepared_message(path));
     Repo {
         path: path.to_path_buf(),
         name,
@@ -201,6 +222,8 @@ pub fn load_repo(
         last_commit_time,
         fetch_head,
         error,
+        operation,
+        prepared_message,
     }
 }
 

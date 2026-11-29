@@ -991,6 +991,9 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
                 .icon(Icon::Pencil),
             );
         }
+        if let Some(merge) = merge_menu(ws, &repo) {
+            entries.push(merge);
+        }
         // The checked-out branch cannot be deleted, so it is not offered.
         let others: Vec<Entry> = branches
             .iter()
@@ -1018,6 +1021,51 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
         items,
         footer,
     )
+}
+
+/// "Merge into <current> ▸": the upstream first while it has commits the
+/// branch lacks, then the other local branches. None on a detached or
+/// unborn HEAD, mid-merge, or with nothing to merge.
+fn merge_menu(ws: Ws, repo: &crate::app::Repo) -> Option<Entry> {
+    let status = &repo.status;
+    let current = status.branch.clone()?;
+    if status.head.is_none() || repo.operation.is_some() {
+        return None;
+    }
+    let merge = |name: String| {
+        let (path, source) = (repo.path.clone(), name.clone());
+        item(name.clone(), move || {
+            ws.merge_into_current(path.clone(), source.clone())
+        })
+        .id(format!("merge-item-{name}"))
+    };
+    let mut entries = Vec::new();
+    if let Some(upstream) = status.upstream.clone()
+        && !status.upstream_gone
+        && status.behind > 0
+    {
+        let behind = format!("↓{}", status.behind);
+        entries.push(merge(upstream).detail(move || {
+            text(behind.clone())
+                .flex_none()
+                .pl_3()
+                .text_size(px(12.0))
+                .text_color(c("muted-foreground"))
+                .into_element()
+        }));
+    }
+    let locals: Vec<Entry> = repo
+        .branches
+        .iter()
+        .filter(|branch| !branch.current)
+        .map(|branch| merge(branch.name.clone()))
+        .collect();
+    if !entries.is_empty() && !locals.is_empty() {
+        entries.push(Entry::Separator);
+    }
+    entries.extend(locals);
+    (!entries.is_empty())
+        .then(|| sub(format!("Merge into {current}"), entries).icon(Icon::GitMerge))
 }
 
 /// Fetch, Pull and Push for the selected repository; none without a
@@ -1056,6 +1104,27 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
             Some("Pull".into()),
             format!("{upstream} is gone from the remote"),
             false,
+            false,
+        )
+    } else if let Some(operation) = repo.operation {
+        (
+            Some("Pull".into()),
+            format!(
+                "Finish or abort the {} before pulling",
+                operation.noun().to_lowercase()
+            ),
+            false,
+            false,
+        )
+    } else if status.ahead > 0 && status.behind > 0 {
+        // A fast-forward cannot take it: pulling would only fail.
+        (
+            Some(format!("Pull {}", status.behind).into()),
+            format!(
+                "Diverged from {upstream} (↑{} ↓{}). Use Branch → Merge into {branch} to merge it.",
+                status.ahead, status.behind
+            ),
+            true,
             false,
         )
     } else {

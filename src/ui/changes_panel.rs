@@ -29,6 +29,11 @@ enum ChangeRow {
         staged: bool,
         count: usize,
     },
+    /// The files a merge left conflicted, above the staged ones.
+    Conflicts {
+        repo: usize,
+        count: usize,
+    },
     File {
         repo: usize,
         entry: usize,
@@ -47,6 +52,25 @@ fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
         rows.push(ChangeRow::Error { repo: repo_ix });
         return rows;
     }
+    let conflicts: Vec<usize> = repo
+        .status
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.conflicted())
+        .map(|(ix, _)| ix)
+        .collect();
+    if !conflicts.is_empty() {
+        rows.push(ChangeRow::Conflicts {
+            repo: repo_ix,
+            count: conflicts.len(),
+        });
+        rows.extend(conflicts.into_iter().map(|entry| ChangeRow::File {
+            repo: repo_ix,
+            entry,
+            staged: false,
+        }));
+    }
     for staged in [true, false] {
         let files: Vec<usize> = repo
             .status
@@ -54,7 +78,9 @@ fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                if staged {
+                if entry.conflicted() {
+                    false
+                } else if staged {
                     entry.staged.is_some()
                 } else {
                     entry.unstaged.is_some()
@@ -88,6 +114,8 @@ enum Showing {
     /// The selected repository has no changes; its name in a project of
     /// several.
     Clean(Option<String>),
+    /// No changes left, with a merge (or the like) waiting to be committed.
+    Resolved(git::merge::Operation),
     List,
 }
 
@@ -103,14 +131,35 @@ pub fn panel(ws: Ws) -> AnyElement {
         match ws.active() {
             None => Showing::NoRepos,
             Some(repo) if repo.error.is_none() && repo.status.entries.is_empty() => {
-                Showing::Clean(several.then_some(repo.name))
+                match repo.operation {
+                    Some(operation) => Showing::Resolved(operation),
+                    None => Showing::Clean(several.then_some(repo.name)),
+                }
             }
             Some(_) => Showing::List,
+        }
+    });
+    // A merge stopped on conflicts brings the message git prepared into an
+    // empty box, and turns amend off: the commit that ends it cannot amend.
+    let pending = computed(move || {
+        ws.active()
+            .and_then(|repo| Some((repo.path, repo.operation?, repo.prepared_message)))
+    });
+    effect(move || {
+        let Some((_, _, message)) = pending.get() else {
+            return;
+        };
+        ws.amend.set(false);
+        if let Some(message) = message
+            && ws.commit_message.get_untracked().trim().is_empty()
+        {
+            ws.commit_message.set(message);
         }
     });
     view()
         .flex_1()
         .min_h(px(0.0))
+        .child(dynamic(move || operation_card(ws)))
         .child(dynamic(move || match showing.get() {
             Showing::NoProject => {
                 empty_state(Icon::FolderOpen, "No project open", None).into_element()
@@ -136,10 +185,115 @@ pub fn panel(ws: Ws) -> AnyElement {
                 Some("Nothing to commit here. Changes show up as you make them.".into()),
             )
             .into_element(),
+            Showing::Resolved(operation) => empty_state(
+                Icon::CircleCheck,
+                "All conflicts resolved",
+                Some(match operation {
+                    git::merge::Operation::Rebase => {
+                        "Continue the rebase in the terminal.".to_string()
+                    }
+                    operation => {
+                        format!("Ready to commit the {}.", operation.noun().to_lowercase())
+                    }
+                }),
+            )
+            .into_element(),
             Showing::List => list(ws).into_element(),
         }))
         .child(dynamic(move || also_changed(ws)))
         .into_element()
+}
+
+/// Over the list while the active repository is in the middle of a merge
+/// (or a cherry-pick, revert or rebase begun elsewhere): what is being
+/// merged, the conflicts left, and Abort.
+fn operation_card(ws: Ws) -> Option<View> {
+    use git::merge::Operation;
+    let repo = ws.active()?;
+    let operation = repo.operation?;
+    let conflicts = repo.conflicts();
+    let branch = repo.status.branch.clone().unwrap_or_else(|| "HEAD".into());
+    let (title, hint) = match (operation, repo.merge_source()) {
+        (Operation::Merge, Some(source)) => (
+            format!("Merging {source}"),
+            format!("Merging {source} into {branch}"),
+        ),
+        (operation, _) => {
+            let title = format!("{} in progress", operation.noun());
+            (title.clone(), title)
+        }
+    };
+    let (status, color) = match (conflicts, operation) {
+        (0, Operation::Rebase) => (
+            "Continue it in the terminal".to_string(),
+            "muted-foreground",
+        ),
+        (0, _) => ("Ready to commit".to_string(), "green"),
+        (1, _) => ("1 conflict".to_string(), "danger"),
+        (n, _) => (format!("{n} conflicts"), "danger"),
+    };
+    let tint = if conflicts > 0 { "danger" } else { "primary" };
+    let path = repo.path.clone();
+    let clip = Clip::new();
+    Some(
+        view()
+            .flex_none()
+            .mx_2()
+            .mt_2()
+            .mb_1()
+            .px_2p5()
+            .py_2()
+            .gap_1()
+            .rounded(px(7.0))
+            .bg(move || tok(tint).opacity(0.08))
+            .border_1()
+            .border_color(move || tok(tint).opacity(0.3))
+            .test_id("operation-card")
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .min_w(px(0.0))
+                    .gap_1p5()
+                    .child(row_icon(Icon::GitMerge, c(tint)))
+                    .child(
+                        clip.tip(
+                            view().flex_1().min_w(px(0.0)).child(
+                                clip.line(title)
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c("foreground")),
+                            ),
+                            hint,
+                            None,
+                        ),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        line(status)
+                            .flex_1()
+                            .text_xs()
+                            .text_color(c(color))
+                            .test_id("operation-status"),
+                    )
+                    .child(tip(
+                        btn(
+                            Tone::DangerOutline,
+                            Size::Tiny,
+                            None,
+                            Some("Abort".into()),
+                            move || ws.abort_operation(path.clone()),
+                        )
+                        .test_id("abort-operation"),
+                        format!("Abort {}", operation.noun()),
+                    )),
+            ),
+    )
 }
 
 /// The other repositories that have changes, under the list: "Also
@@ -327,6 +481,23 @@ fn render_row(ws: Ws, row: ChangeRow) -> Option<AnyElement> {
             staged,
             count,
         } => section_header(ws, repo, staged, count)?,
+        ChangeRow::Conflicts { count, .. } => view()
+            .flex_row()
+            .items_center()
+            .h(px(ROW))
+            .w_full()
+            .pl_3()
+            .pr_1p5()
+            .gap_1p5()
+            .test_id("conflicts-section")
+            .child(
+                text("Conflicts")
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c("danger")),
+            )
+            .child(count_pill(count.to_string()))
+            .into_element(),
         ChangeRow::File {
             repo,
             entry,
@@ -365,7 +536,22 @@ fn section_header(ws: Ws, ix: usize, staged: bool, count: usize) -> Option<AnyEl
                 move || {
                     let repo = path.clone();
                     ws.picked.set(Vec::new());
-                    ws.run_git(move || git::commit::stage_all(&repo));
+                    // Staging a conflicted file would mark it resolved,
+                    // markers and all: those wait for their own rows.
+                    let unresolved = ws.repos.with_untracked(|repos| {
+                        let entries = &repos.iter().find(|r| r.path == repo)?.status.entries;
+                        entries.iter().any(|e| e.conflicted()).then(|| {
+                            entries
+                                .iter()
+                                .filter(|e| !e.conflicted() && e.unstaged.is_some())
+                                .map(|e| e.path.clone())
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    match unresolved {
+                        Some(paths) => ws.run_git(move || git::commit::stage(&repo, &paths)),
+                        None => ws.run_git(move || git::commit::stage_all(&repo)),
+                    }
                 },
             ),
         )
@@ -421,7 +607,7 @@ fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<Any
     let selected = move || selected.get();
     let kind = if staged { entry.staged } else { entry.unstaged };
     let (letter, color) = match kind {
-        _ if entry.conflicted => ("!", "danger"),
+        _ if entry.conflicted() => ("!", "danger"),
         Some(kind @ (ChangeKind::Added | ChangeKind::Untracked)) => (kind.letter(), "green"),
         Some(kind @ ChangeKind::Deleted) => (kind.letter(), "red"),
         Some(kind) => (kind.letter(), "yellow"),
@@ -433,7 +619,15 @@ fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<Any
     };
     let untracked_file = kind == Some(ChangeKind::Untracked);
     let deleted = kind == Some(ChangeKind::Deleted);
-    let actions = if staged {
+    let conflicted = entry.conflicted();
+    let actions = if conflicted {
+        let (repo, path) = (selection.repo.clone(), selection.path.clone());
+        view()
+            .flex_row()
+            .child(icon_button(Icon::Check, "Mark Resolved", move || {
+                ws.mark_resolved(repo.clone(), path.clone())
+            }))
+    } else if staged {
         let unstaged = selection.clone();
         view()
             .flex_row()
@@ -471,11 +665,25 @@ fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<Any
         .gap_2()
         .test_id(&format!(
             "change-{}-{}",
-            if staged { "s" } else { "u" },
+            match (conflicted, staged) {
+                (true, _) => "c",
+                (false, true) => "s",
+                (false, false) => "u",
+            },
             entry.path
         ))
         .label(entry.path.clone())
-        .on_click(move |press: &PressEvent| ws.click_change(clicked.clone(), press.modifiers))
+        .on_click(move |press: &PressEvent| {
+            // A conflicted file opens as itself, to be resolved there.
+            if conflicted {
+                let file = clicked.repo.join(&clicked.path);
+                if file.is_file() {
+                    ws.open(Shown::File(file));
+                }
+            } else {
+                ws.click_change(clicked.clone(), press.modifiers)
+            }
+        })
         .child(status_badge(letter, color))
         .child(
             clip.tip(
@@ -517,7 +725,11 @@ fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<Any
     let menu_selection = selection.clone();
     Some(
         with_menu(row, move || {
-            change_menu(ws, menu_selection.clone(), untracked_file)
+            if conflicted {
+                conflict_menu(ws, &menu_selection)
+            } else {
+                change_menu(ws, menu_selection.clone(), untracked_file)
+            }
         })
         .into_element(),
     )
@@ -566,6 +778,78 @@ fn change_menu(ws: Ws, selection: Selection, untracked_file: bool) -> Vec<Entry>
     let file = selection.repo.join(&selection.path);
     entries.extend(file_menu_items(ws, file, Some(selection.path.clone())));
     entries
+}
+
+/// The right-click menu of a conflicted file: resolve it as it is, or with
+/// one side's whole file.
+fn conflict_menu(ws: Ws, selection: &Selection) -> Vec<Entry> {
+    let (repo, path) = (selection.repo.clone(), selection.path.clone());
+    let file = repo.join(&path);
+    let mut entries = Vec::new();
+    if file.is_file() {
+        let opened = file.clone();
+        entries.push(
+            item("Open in Editor", move || {
+                ws.open(Shown::File(opened.clone()))
+            })
+            .icon(Icon::Pencil),
+        );
+    }
+    let (r, p) = (repo.clone(), path.clone());
+    entries.push(
+        item("Mark Resolved", move || {
+            ws.mark_resolved(r.clone(), p.clone())
+        })
+        .icon(Icon::Check),
+    );
+    entries.push(Entry::Separator);
+    entries.extend(resolve_items(ws, repo, path));
+    entries.push(Entry::Separator);
+    entries.extend(
+        file_menu_items(ws, file, Some(selection.path.clone()))
+            .into_iter()
+            .filter(
+                // Opening it is offered above already.
+                |entry| !matches!(entry, Entry::Item { label, .. } if label == "Open in Editor"),
+            ),
+    );
+    entries
+}
+
+/// "Use Ours (main)" and "Use Theirs (feature)" for conflicted `path`, or
+/// "Delete (Ours · main)" for a side that deleted it.
+pub fn resolve_items(ws: Ws, repo: PathBuf, path: String) -> Vec<Entry> {
+    use git::merge::Side;
+    let Some(conflict) = ws.conflict_of(&repo, &path) else {
+        return Vec::new();
+    };
+    let (ours, theirs) = ws
+        .repos
+        .with_untracked(|repos| {
+            let repo = repos.iter().find(|r| r.path == repo)?;
+            Some((repo.status.branch.clone(), repo.merge_source()))
+        })
+        .unwrap_or_default();
+    let ours = ours.unwrap_or_else(|| "HEAD".into());
+    let theirs = theirs.unwrap_or_else(|| "incoming".into());
+    [
+        (Side::Ours, ours, conflict.ours_deleted, "Ours"),
+        (Side::Theirs, theirs, conflict.theirs_deleted, "Theirs"),
+    ]
+    .into_iter()
+    .map(|(side, name, deleted, word)| {
+        let label = if deleted {
+            format!("Delete ({word} · {name})")
+        } else {
+            format!("Use {word} ({name})")
+        };
+        let (repo, path) = (repo.clone(), path.clone());
+        item(label, move || {
+            ws.take_side(repo.clone(), path.clone(), side)
+        })
+        .id(format!("use-{}", word.to_lowercase()))
+    })
+    .collect()
 }
 
 /// The menu items every file offers: open it, find it, copy where it is.
@@ -633,7 +917,14 @@ pub fn commit_box(ws: Ws) -> AnyElement {
             .unwrap_or_else(|| "detached HEAD".into());
         let several = ws.repos.with(|repos| repos.len() > 1);
         let name = repo.name.clone();
+        // Mid-merge the commit finishes it: it can be made once no
+        // conflicts are left, staged files or not, and cannot amend.
+        let operation = repo.operation;
+        let conflicts = repo.conflicts();
         let label = move || -> SharedString {
+            if let Some(operation) = operation {
+                return format!("Commit {}", operation.noun()).into();
+            }
             match (ws.commit_tag_on.get(), ws.amend.get(), staged) {
                 (true, true, _) => "Amend and Tag".into(),
                 (true, false, _) => "Commit and Tag".into(),
@@ -643,7 +934,20 @@ pub fn commit_box(ws: Ws) -> AnyElement {
                 (false, false, n) => format!("Commit {n} Files").into(),
             }
         };
-        let can_commit = move || staged > 0 || ws.amend.get();
+        let can_commit = move || match operation {
+            Some(git::merge::Operation::Rebase) => false,
+            Some(_) => conflicts == 0,
+            None => staged > 0 || ws.amend.get(),
+        };
+        let commit_hint = match operation {
+            Some(git::merge::Operation::Rebase) => {
+                "Finish or abort the rebase in the terminal".to_string()
+            }
+            Some(_) if conflicts == 1 => "Resolve 1 conflict to commit".to_string(),
+            Some(_) if conflicts > 1 => format!("Resolve {conflicts} conflicts to commit"),
+            None if staged == 0 => "Stage changes to commit them".to_string(),
+            _ => "Commit (⌘↵)".to_string(),
+        };
         let remote = repo.push_remote().map(|remote| remote.name.clone());
         let tag_field = element_ref();
         Some(
@@ -723,15 +1027,17 @@ pub fn commit_box(ws: Ws) -> AnyElement {
                         .items_center()
                         .gap_2()
                         .pl_1()
-                        .child(tip(
-                            view().child(checkbox_row(
-                                "Amend",
-                                move || ws.amend.get(),
-                                || false,
-                                move |_| ws.toggle_amend(),
-                            )),
-                            "Replace the last commit instead of adding one",
-                        ))
+                        .child(operation.is_none().then(|| {
+                            tip(
+                                view().child(checkbox_row(
+                                    "Amend",
+                                    move || ws.amend.get(),
+                                    || false,
+                                    move |_| ws.toggle_amend(),
+                                )),
+                                "Replace the last commit instead of adding one",
+                            )
+                        }))
                         .child(checkbox_row(
                             "Tag",
                             move || ws.commit_tag_on.get(),
@@ -765,11 +1071,7 @@ pub fn commit_box(ws: Ws) -> AnyElement {
                             )
                             .px(px(10.0))
                             .w(auto()),
-                            if staged > 0 {
-                                "Commit (⌘↵)"
-                            } else {
-                                "Stage changes to commit them"
-                            },
+                            commit_hint,
                         )),
                 ),
         )

@@ -157,6 +157,12 @@ fn step_once(shell: Shell, step: &str) {
         }
         // Steps through the open commit's files.
         "commit-next" => ws.step_file(true),
+        // `merge feature`: feature is merged into the current branch.
+        "merge" => {
+            if let Some(repo) = ws.active() {
+                ws.merge_into_current(repo.path, argument.to_string());
+            }
+        }
         "edit" => ws.edit_shown(),
         "save" => ws.save(),
         // Types a query into the Search tab.

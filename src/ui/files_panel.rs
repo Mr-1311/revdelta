@@ -1,5 +1,8 @@
 //! The Files tab: a lazily expanded tree of the project folder.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use nsh_core::prelude::*;
 
 use super::changes_panel::file_menu_items;
@@ -9,7 +12,7 @@ use super::kit::{
     row_icon, tok, with_menu,
 };
 use super::state::Ws;
-use crate::app::Shown;
+use crate::app::{Repo, Shown};
 use crate::git::status::ChangeKind;
 use crate::tree::TreeRow;
 
@@ -20,6 +23,17 @@ pub fn panel(ws: Ws) -> AnyElement {
             project
                 .as_deref()
                 .map(|project| tree.rows(project))
+                .unwrap_or_default()
+        })
+    });
+    // What changed under each folder, and how: kept up to date as the
+    // repositories' status changes, whether a folder is open or not.
+    let marks = computed(move || {
+        let project = ws.project.get();
+        ws.repos.with(|repos| {
+            project
+                .as_deref()
+                .map(|project| change_marks(project, repos))
                 .unwrap_or_default()
         })
     });
@@ -44,7 +58,7 @@ pub fn panel(ws: Ws) -> AnyElement {
                     move || rows.with(Vec::len),
                     move |at| {
                         let row = computed(move || rows.with(|rows| rows.get(at.index()).cloned()));
-                        dynamic(move || row.get().map(|row| tree_row(ws, row)))
+                        dynamic(move || row.get().map(|row| tree_row(ws, row, marks)))
                     },
                 )
                 .estimated_item_size(px(ROW))
@@ -98,7 +112,7 @@ fn pick_bar(ws: Ws) -> Option<View> {
     )
 }
 
-fn tree_row(ws: Ws, row: TreeRow) -> AnyElement {
+fn tree_row(ws: Ws, row: TreeRow, marks: Memo<HashMap<PathBuf, u8>>) -> AnyElement {
     let open_path = row.path.clone();
     let open =
         computed(move || matches!(ws.shown.get(), Some(Shown::File(path)) if path == open_path));
@@ -116,26 +130,20 @@ fn tree_row(ws: Ws, row: TreeRow) -> AnyElement {
                 .map(|rel| rel.display().to_string())
         })
         .unwrap_or_default();
-    // Changed files take their change's color, as in the Changes tab.
-    let changed: Option<&'static str> = (!row.is_dir)
-        .then(|| untracked(|| ws.change_for(&row.path)))
-        .flatten()
-        .and_then(|selection| {
-            ws.repos.with_untracked(|repos| {
-                repos
-                    .iter()
-                    .find(|repo| repo.path == selection.repo)?
-                    .status
-                    .entries
-                    .iter()
-                    .find(|entry| entry.path == selection.path)
-                    .map(|entry| match entry.unstaged.or(entry.staged) {
-                        Some(ChangeKind::Added | ChangeKind::Untracked) => "green",
-                        Some(ChangeKind::Deleted) => "red",
-                        _ => "yellow",
-                    })
-            })
-        });
+    // A changed file takes its change's color, as in the Changes tab; a
+    // folder keeps its own and shows a dot for each kind of change below it.
+    let mark_path = row.path.clone();
+    let mark = computed(move || marks.with(|marks| marks.get(&mark_path).copied().unwrap_or(0)));
+    let file_color = move || {
+        if row.is_dir {
+            None
+        } else {
+            MARK_COLORS
+                .iter()
+                .find(|(bit, _)| mark.get() & bit != 0)
+                .map(|(_, color)| *color)
+        }
+    };
     let (path, trash_path, is_dir) = (row.path.clone(), row.path.clone(), row.is_dir);
     let which = super::file_icon(&row.path, row.is_dir, row.expanded);
     let view_row = list_row(selected)
@@ -170,9 +178,9 @@ fn tree_row(ws: Ws, row: TreeRow) -> AnyElement {
                 .text_sm()
                 .font_weight(FontWeight::NORMAL)
                 .style_when(open, |s| s.font_weight(FontWeight::MEDIUM))
-                .text_color(move || changed.map(tok).unwrap_or_else(|| tok("foreground"))),
+                .text_color(move || file_color().map(tok).unwrap_or_else(|| tok("foreground"))),
         )
-        .child(changed.map(|color| view().flex_none().size(px(6.0)).rounded_full().bg(c(color))))
+        .child(dynamic(move || change_dots(mark.get())))
         .child(
             view()
                 .flex_none()
@@ -187,6 +195,75 @@ fn tree_row(ws: Ws, row: TreeRow) -> AnyElement {
         tree_menu(ws, menu_path.clone(), rel.clone())
     })
     .into_element()
+}
+
+/// A change's kind, as a bit of a tree row's mark.
+const ADDED: u8 = 1;
+const MODIFIED: u8 = 2;
+const DELETED: u8 = 4;
+
+/// Each kind's color, in the order its dots show.
+const MARK_COLORS: [(u8, &str); 3] = [(ADDED, "green"), (MODIFIED, "yellow"), (DELETED, "red")];
+
+/// The dots at a row's end: one per kind of change it has, or has below it.
+fn change_dots(mark: u8) -> Option<View> {
+    (mark != 0).then(|| {
+        view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(3.0))
+            .test_id("change-dots")
+            .children(
+                MARK_COLORS
+                    .iter()
+                    .filter(|(bit, _)| mark & bit != 0)
+                    .map(|(_, color)| {
+                        view()
+                            .flex_none()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(c(color))
+                            .test_id(&format!("change-dot-{color}"))
+                    }),
+            )
+    })
+}
+
+/// Each changed file's kind of change, and for each folder between it and
+/// `project` the kinds changed below it. Conflicted files are left to the
+/// Changes tab, as the tree's colors have always done.
+fn change_marks(project: &Path, repos: &[Repo]) -> HashMap<PathBuf, u8> {
+    let mut marks: HashMap<PathBuf, u8> = HashMap::new();
+    for repo in repos {
+        for entry in repo
+            .status
+            .entries
+            .iter()
+            .filter(|entry| !entry.conflicted())
+        {
+            let Some(kind) = entry.unstaged.or(entry.staged) else {
+                continue;
+            };
+            let bit = match kind {
+                ChangeKind::Added | ChangeKind::Untracked => ADDED,
+                ChangeKind::Deleted => DELETED,
+                _ => MODIFIED,
+            };
+            let file = repo.path.join(&entry.path);
+            let mut at = Some(file.as_path());
+            while let Some(path) = at.filter(|path| *path != project && path.starts_with(project)) {
+                let mark = marks.entry(path.to_path_buf()).or_default();
+                if *mark & bit != 0 {
+                    // Its folders above have it already.
+                    break;
+                }
+                *mark |= bit;
+                at = path.parent();
+            }
+        }
+    }
+    marks
 }
 
 /// The right-click menu of a file or folder in the tree.

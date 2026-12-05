@@ -1,7 +1,7 @@
 //! The History tab, plus the title-bar and main-pane controls that act on a
 //! repository as a whole: branches, going back to a commit, and syncing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nsh_core::prelude::*;
@@ -651,6 +651,66 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
     entries
 }
 
+/// How many files the open commit changed and the lines it added and
+/// removed in all, once its files are in. Binary files count as files but
+/// have no lines.
+fn commit_totals(ws: Ws, repo: &Path, hash: &str) -> Option<View> {
+    let (files, added, deleted) = ws.commit_files.with(|files| {
+        let files = files
+            .as_ref()
+            .filter(|files| files.repo == repo && files.hash == hash)?;
+        Some(
+            files
+                .files
+                .iter()
+                .fold((0usize, 0u64, 0u64), |(count, added, deleted), file| {
+                    (
+                        count + 1,
+                        added + u64::from(file.added.unwrap_or(0)),
+                        deleted + u64::from(file.deleted.unwrap_or(0)),
+                    )
+                }),
+        )
+    })?;
+    if files == 0 {
+        return None;
+    }
+    Some(
+        view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .test_id("commit-totals")
+            .child(
+                text("·")
+                    .flex_none()
+                    .text_xs()
+                    .text_color(c("muted-foreground")),
+            )
+            .child(
+                text(format!(
+                    "{files} {}",
+                    if files == 1 { "file" } else { "files" }
+                ))
+                .text_xs()
+                .text_color(c("muted-foreground")),
+            )
+            .child((added > 0).then(|| {
+                text(format!("+{added}"))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c("green"))
+            }))
+            .child((deleted > 0).then(|| {
+                text(format!("−{deleted}"))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c("red"))
+            })),
+    )
+}
+
 /// The shown commit's message and actions, above its diff.
 pub fn commit_bar(ws: Ws) -> Option<View> {
     let Some(Shown::Commit {
@@ -672,6 +732,7 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
     let branch_from = (repo.clone(), hash.clone());
     let tag = (repo.clone(), hash.clone());
     let soft = (repo.clone(), hash.clone());
+    let (totals_repo, totals_hash) = (repo.clone(), hash.clone());
     let hard = (repo, hash.clone());
     let copied = hash.clone();
     Some(
@@ -737,6 +798,9 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
                                     ))
                                     .child(details.map(|(author, timestamp)| {
                                         author_age(author, timestamp, now())
+                                    }))
+                                    .child(dynamic(move || {
+                                        commit_totals(ws, &totals_repo, &totals_hash)
                                     })),
                             ),
                     ),

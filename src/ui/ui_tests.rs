@@ -684,6 +684,74 @@ fn file_browser_opens_any_file() {
 }
 
 #[test]
+fn folders_show_a_dot_for_each_kind_of_change_below_them() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root,
+        "src/deep/a.txt",
+        "one
+",
+    );
+    write(
+        &root,
+        "docs/gone.md",
+        "# Gone
+",
+    );
+    write(
+        &root,
+        "lib/same.txt",
+        "same
+",
+    );
+    commit_all(&root, "init");
+    write(
+        &root,
+        "src/deep/a.txt",
+        "two
+",
+    );
+    write(
+        &root,
+        "src/new.txt",
+        "new
+",
+    );
+    std::fs::remove_file(root.join("docs/gone.md")).unwrap();
+    let mut ui = open(&root);
+    ui.press("id:tab-files");
+    ui.app.wait_for("id:tree-src").unwrap();
+    let dots = |ui: &mut Ui, row: &str| -> Vec<&'static str> {
+        ["green", "yellow", "red"]
+            .into_iter()
+            .filter(|color| {
+                ui.app
+                    .screen()
+                    .count(&format!("id:tree-{row} >> id:change-dot-{color}"))
+                    .unwrap()
+                    > 0
+            })
+            .collect()
+    };
+    // A closed folder tells what changed below it, however deep.
+    assert_eq!(dots(&mut ui, "src"), ["green", "yellow"]);
+    // A deleted file is no longer in the tree, but its folder says so.
+    assert_eq!(dots(&mut ui, "docs"), ["red"]);
+    assert!(dots(&mut ui, "lib").is_empty());
+
+    // Committing the new file leaves only the modified one's dot.
+    git::commit::stage(&root, &["src/new.txt"]).unwrap();
+    git::commit::commit(&root, "add new", false).unwrap();
+    ui.ws(|ws| ws.refresh());
+    ui.until("the new file is committed", |ws| {
+        ws.repos.with(|r| r[0].status.entries.len() == 2)
+    });
+    ui.app.idle(Duration::from_millis(50)).ok();
+    assert_eq!(dots(&mut ui, "src"), ["yellow"]);
+}
+
+#[test]
 fn editing_a_changed_file_and_saving_it() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
@@ -794,6 +862,10 @@ fn a_commit_lists_its_files_and_shows_one_at_a_time() {
             .wait_for(&format!("id:commit-files >> id:commit-file-{path}"))
             .unwrap();
     }
+    // Above the main pane, the commit's totals: its files and lines.
+    ui.app.wait_for("id:commit-totals >> text:3 files").unwrap();
+    ui.app.wait_for("id:commit-totals >> text:+3").unwrap();
+    ui.app.wait_for("id:commit-totals >> text:−1").unwrap();
     let shown_file = |ui: &mut Ui| {
         ui.ws(|ws| match ws.shown.get_untracked() {
             Some(Shown::Commit { file, .. }) => file,

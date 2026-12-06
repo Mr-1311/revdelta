@@ -370,10 +370,7 @@ fn adding_a_remote_through_its_dialog() {
 fn closing_a_dialog_while_its_work_runs() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
-    write(
-        &root, "a.txt", "one
-",
-    );
+    write(&root, "a.txt", "one\n");
     commit_all(&root, "init");
     let mut ui = open(&root);
     test_hook::HELD.lock().unwrap().insert(root.clone());
@@ -544,27 +541,11 @@ fn clicking_a_changed_file_shows_its_diff() {
 fn a_staged_rename_shows_as_a_rename() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
-    let text: String = (1..=20)
-        .map(|n| {
-            format!(
-                "line {n}
-"
-            )
-        })
-        .collect();
+    let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
     write(&root, "old.txt", &text);
     commit_all(&root, "init");
     git::run(&root, &["mv", "old.txt", "new.txt"]).unwrap();
-    write(
-        &root,
-        "new.txt",
-        &text.replace(
-            "line 7
-",
-            "line seven
-",
-        ),
-    );
+    write(&root, "new.txt", &text.replace("line 7\n", "line seven\n"));
     git::run(&root, &["add", "new.txt"]).unwrap();
     let mut ui = open(&root);
     ui.press("id:change-s-new.txt");
@@ -585,15 +566,9 @@ fn files_and_pages_open_through_the_platform_never_a_shell() {
     let root = dir.path().canonicalize().unwrap();
     // `cmd /c start` would have run `calc` for this name.
     let name = "clip&calc&.txt";
-    write(
-        &root, name, "x
-",
-    );
+    write(&root, name, "x\n");
     commit_all(&root, "init");
-    write(
-        &root, name, "y
-",
-    );
+    write(&root, name, "y\n");
     git::run(
         &root,
         &["remote", "add", "origin", "https://example.com/me/app.git"],
@@ -818,33 +793,12 @@ fn code_files_open_in_their_language() {
     let root = dir.path().canonicalize().unwrap();
     // Languages beyond the common few, found by extension and by name.
     for (name, commented) in [
-        (
-            "main.dart",
-            "// void main() {}
-",
-        ),
-        (
-            "query.sql",
-            "-- void main() {}
-",
-        ),
-        (
-            "Dockerfile",
-            "# void main() {}
-",
-        ),
-        (
-            "notes.txt",
-            "void main() {}
-",
-        ),
+        ("main.dart", "// void main() {}\n"),
+        ("query.sql", "-- void main() {}\n"),
+        ("Dockerfile", "# void main() {}\n"),
+        ("notes.txt", "void main() {}\n"),
     ] {
-        write(
-            &root,
-            name,
-            "void main() {}
-",
-        );
+        write(&root, name, "void main() {}\n");
         let mut ui = open(&root);
         open_file(&mut ui, &root.join(name));
         ui.until("the code editor opens", |ws| {
@@ -867,37 +821,12 @@ fn code_files_open_in_their_language() {
 fn folders_show_a_dot_for_each_kind_of_change_below_them() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
-    write(
-        &root,
-        "src/deep/a.txt",
-        "one
-",
-    );
-    write(
-        &root,
-        "docs/gone.md",
-        "# Gone
-",
-    );
-    write(
-        &root,
-        "lib/same.txt",
-        "same
-",
-    );
+    write(&root, "src/deep/a.txt", "one\n");
+    write(&root, "docs/gone.md", "# Gone\n");
+    write(&root, "lib/same.txt", "same\n");
     commit_all(&root, "init");
-    write(
-        &root,
-        "src/deep/a.txt",
-        "two
-",
-    );
-    write(
-        &root,
-        "src/new.txt",
-        "new
-",
-    );
+    write(&root, "src/deep/a.txt", "two\n");
+    write(&root, "src/new.txt", "new\n");
     std::fs::remove_file(root.join("docs/gone.md")).unwrap();
     let mut ui = open(&root);
     ui.press("id:tab-files");
@@ -1095,19 +1024,9 @@ fn a_commit_lists_its_files_and_shows_one_at_a_time() {
 fn going_back_to_a_commit_keeps_its_own_files() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
-    write(
-        &root,
-        "first.txt",
-        "one
-",
-    );
+    write(&root, "first.txt", "one\n");
     commit_all(&root, "first");
-    write(
-        &root,
-        "second.txt",
-        "two
-",
-    );
+    write(&root, "second.txt", "two\n");
     commit_all(&root, "second");
     let mut ui = open(&root);
     ui.press("id:tab-history");
@@ -2977,10 +2896,7 @@ fn fetch_all_fetches_every_repository_a_few_at_a_time() {
 fn a_push_says_how_far_it_has_got() {
     let (dir, remote) = with_remote();
     let root = dir.path().canonicalize().unwrap();
-    write(
-        &root, "b.txt", "b
-",
-    );
+    write(&root, "b.txt", "b\n");
     commit_all(&root, "two");
     let mut ui = open(&root);
     ui.app.wait_for("text:Push 1").unwrap();
@@ -3783,14 +3699,8 @@ fn change_rows_follow_files_coming_and_going() {
 fn the_search_fold_button_follows_the_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    write(
-        &root, "a.txt", "hello
-",
-    );
-    write(
-        &root, "b.txt", "hello
-",
-    );
+    write(&root, "a.txt", "hello\n");
+    write(&root, "b.txt", "hello\n");
     let mut ui = open(&root);
     ui.key("mod+f");
     ui.type_into("id:search-field", "hello");

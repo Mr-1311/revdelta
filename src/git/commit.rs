@@ -102,10 +102,7 @@ mod tests {
             |root: &Path| unstage_all(root),
         ] {
             stage(root, &["a.txt"]).unwrap();
-            write(
-                root, "a.txt", "edited
-",
-            );
+            write(root, "a.txt", "edited\n");
             unstaged(root).unwrap();
             let entry = &status(root).unwrap().entries[0];
             assert_eq!(
@@ -114,13 +111,9 @@ mod tests {
             );
             assert_eq!(
                 std::fs::read_to_string(root.join("a.txt")).unwrap(),
-                "edited
-"
+                "edited\n"
             );
-            write(
-                root, "a.txt", "one
-",
-            );
+            write(root, "a.txt", "one\n");
         }
     }
 
@@ -174,31 +167,13 @@ mod tests {
     fn paths_are_names_not_patterns() {
         let dir = repo();
         let root = dir.path();
-        write(
-            root, "a.txt", "one
-",
-        );
-        write(
-            root, "[ab].txt", "one
-",
-        );
+        write(root, "a.txt", "one\n");
+        write(root, "[ab].txt", "one\n");
         commit_all(root, "init");
-        write(
-            root, "a.txt", "two
-",
-        );
-        write(
-            root, "[ab].txt", "two
-",
-        );
-        write(
-            root, "a1.log", "x
-",
-        );
-        write(
-            root, "a[1].log", "x
-",
-        );
+        write(root, "a.txt", "two\n");
+        write(root, "[ab].txt", "two\n");
+        write(root, "a1.log", "x\n");
+        write(root, "a[1].log", "x\n");
 
         let kinds = |root: &Path| {
             let mut kinds: Vec<_> = status(root)

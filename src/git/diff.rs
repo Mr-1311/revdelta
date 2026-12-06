@@ -100,27 +100,11 @@ mod tests {
     fn a_staged_rename_is_a_rename() {
         let dir = repo();
         let root = dir.path();
-        let text: String = (1..=20)
-            .map(|n| {
-                format!(
-                    "line {n}
-"
-                )
-            })
-            .collect();
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         write(root, "old.txt", &text);
         commit_all(root, "init");
         run(root, &["mv", "old.txt", "new.txt"]).unwrap();
-        write(
-            root,
-            "new.txt",
-            &text.replace(
-                "line 7
-",
-                "line seven
-",
-            ),
-        );
+        write(root, "new.txt", &text.replace("line 7\n", "line seven\n"));
         run(root, &["add", "new.txt"]).unwrap();
 
         let patch = staged(root, "new.txt", Some("old.txt"), Context::Hunks).unwrap();

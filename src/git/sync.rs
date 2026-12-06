@@ -137,12 +137,7 @@ mod tests {
         run(remote.path(), &["init", "-q", "--bare", "-b", "main"]).unwrap();
         let url = remote.path().to_str().unwrap();
         let ours = repo();
-        write(
-            ours.path(),
-            "a.txt",
-            "one
-",
-        );
+        write(ours.path(), "a.txt", "one\n");
         commit_all(ours.path(), "first");
         run(ours.path(), &["remote", "add", "origin", url]).unwrap();
 

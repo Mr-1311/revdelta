@@ -464,37 +464,12 @@ mod tests {
         use crate::git::testing::{commit_all, repo, write};
         let dir = repo();
         let root = dir.path();
-        write(
-            root,
-            "config.local",
-            "a
-",
-        );
-        write(
-            root,
-            "node_modules/patched/index.js",
-            "a
-",
-        );
-        write(
-            root,
-            "target/keep.txt",
-            "a
-",
-        );
+        write(root, "config.local", "a\n");
+        write(root, "node_modules/patched/index.js", "a\n");
+        write(root, "target/keep.txt", "a\n");
         commit_all(root, "init");
-        write(
-            root,
-            ".gitignore",
-            "config.local
-*.tmp
-node_modules/
-",
-        );
-        write(
-            root, "x.tmp", "a
-",
-        );
+        write(root, ".gitignore", "config.local\n*.tmp\nnode_modules/\n");
+        write(root, "x.tmp", "a\n");
         let mut filter = filter(root, &[""]);
         for path in [
             "config.local",

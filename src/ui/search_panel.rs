@@ -356,7 +356,9 @@ fn result_row(ws: Ws, row: Row) -> Option<AnyElement> {
                 } else {
                     results.line_total.to_string()
                 };
-                let collapsed = search.collapsed.get_untracked();
+                // Folding files one by one leaves this row in place: it
+                // follows them, to offer "Expand All" once all are folded.
+                let collapsed = search.collapsed.get();
                 (
                     results.files.len(),
                     lines,

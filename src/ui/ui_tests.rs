@@ -3456,3 +3456,99 @@ fn a_merge_in_progress_aborts_after_asking() {
     assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
     assert!(ui.entries().is_empty());
 }
+
+/// How many rows of the Changes list show each of `names`, unstaged.
+fn unstaged_rows(ui: &mut Ui, names: &[&str]) -> Vec<usize> {
+    ui.app.idle(Duration::from_millis(100)).ok();
+    names
+        .iter()
+        .map(|name| {
+            ui.app
+                .screen()
+                .count(&format!("id:change-u-{name}"))
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn change_rows_follow_files_coming_and_going() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        write(&root, name, "one\n");
+    }
+    commit_all(&root, "init");
+    for name in ["b.txt", "c.txt", "d.txt"] {
+        write(&root, name, "two\n");
+    }
+    let mut ui = open(&root);
+    ui.app.wait_for("id:change-u-d.txt").unwrap();
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+
+    // A file ahead of the others changes: each row moves down one.
+    write(&root, "a.txt", "two\n");
+    ui.ws(|ws| ws.refresh());
+    ui.until("a.txt is in the status", |ws| {
+        ws.repos.with(|repos| repos[0].status.entries.len() == 4)
+    });
+    assert_eq!(unstaged_rows(&mut ui, &names), [1, 1, 1, 1]);
+
+    // One goes away: those after it move up.
+    git::run(&root, &["checkout", "--", "b.txt"]).unwrap();
+    ui.ws(|ws| ws.refresh());
+    ui.until("b.txt is gone from the status", |ws| {
+        ws.repos.with(|repos| repos[0].status.entries.len() == 3)
+    });
+    assert_eq!(unstaged_rows(&mut ui, &names), [1, 0, 1, 1]);
+
+    // A file changing how it changed, in place, shows its new badge.
+    std::fs::remove_file(root.join("c.txt")).unwrap();
+    ui.ws(|ws| ws.refresh());
+    ui.until("c.txt is deleted in the status", |ws| {
+        ws.repos.with(|repos| {
+            repos[0]
+                .status
+                .entries
+                .iter()
+                .any(|entry| entry.path == "c.txt" && entry.unstaged == Some(ChangeKind::Deleted))
+        })
+    });
+    ui.app.idle(Duration::from_millis(100)).ok();
+    assert!(
+        ui.app
+            .screen()
+            .matches("id:change-u-c.txt >> text:D")
+            .unwrap()
+    );
+}
+
+#[test]
+fn the_search_fold_button_follows_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root, "a.txt", "hello
+",
+    );
+    write(
+        &root, "b.txt", "hello
+",
+    );
+    let mut ui = open(&root);
+    ui.key("mod+f");
+    ui.type_into("id:search-field", "hello");
+    ui.until("the results come", |ws| {
+        ws.search.results.with(|r| r.files.len() == 2)
+    });
+    // The header's button turns into its opposite once pressed.
+    ui.press("label:Collapse All");
+    ui.press("label:Expand All");
+    // The files folded one at a time: the header offers to expand them all.
+    ui.press("id:search-file-0");
+    ui.press("id:search-file-1");
+    ui.until("both files fold", |ws| {
+        ws.search.collapsed.with(|c| c.len() == 2)
+    });
+    ui.app.wait_for("label:Expand All").unwrap();
+}

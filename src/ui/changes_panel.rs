@@ -15,28 +15,31 @@ use super::state::{Ws, active_index};
 use super::workspace::{open_externally, reveal, reveal_label};
 use crate::app::{Repo, Selection, Shown};
 use crate::git;
-use crate::git::status::ChangeKind;
+use crate::git::status::{ChangeKind, FileEntry};
 
-/// One line of the Changes list. `repo` indexes `Ws::repos`; `entry`
-/// indexes that repository's status entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One line of the Changes list. `repo` is the repository's path.
+///
+/// A row carries what it shows, not where to find it: the list redraws a
+/// row only when its value changes, so a row that named its file by index
+/// would go on showing the file that was there before the status changed
+/// (one file twice, another missing).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ChangeRow {
     Error {
-        repo: usize,
+        message: String,
     },
     Section {
-        repo: usize,
+        repo: PathBuf,
         staged: bool,
         count: usize,
     },
     /// The files a merge left conflicted, above the staged ones.
     Conflicts {
-        repo: usize,
         count: usize,
     },
     File {
-        repo: usize,
-        entry: usize,
+        repo: PathBuf,
+        entry: FileEntry,
         staged: bool,
     },
 }
@@ -45,39 +48,37 @@ enum ChangeRow {
 /// (the bar picks the repository).
 fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
     let mut rows = Vec::new();
-    let Some((repo_ix, repo)) = active.and_then(|ix| Some((ix, repos.get(ix)?))) else {
+    let Some(repo) = active.and_then(|ix| repos.get(ix)) else {
         return rows;
     };
-    if repo.error.is_some() {
-        rows.push(ChangeRow::Error { repo: repo_ix });
+    if let Some(message) = &repo.error {
+        rows.push(ChangeRow::Error {
+            message: message.clone(),
+        });
         return rows;
     }
-    let conflicts: Vec<usize> = repo
+    let conflicts: Vec<&FileEntry> = repo
         .status
         .entries
         .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.conflicted())
-        .map(|(ix, _)| ix)
+        .filter(|entry| entry.conflicted())
         .collect();
     if !conflicts.is_empty() {
         rows.push(ChangeRow::Conflicts {
-            repo: repo_ix,
             count: conflicts.len(),
         });
         rows.extend(conflicts.into_iter().map(|entry| ChangeRow::File {
-            repo: repo_ix,
-            entry,
+            repo: repo.path.clone(),
+            entry: entry.clone(),
             staged: false,
         }));
     }
     for staged in [true, false] {
-        let files: Vec<usize> = repo
+        let files: Vec<&FileEntry> = repo
             .status
             .entries
             .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
+            .filter(|entry| {
                 if entry.conflicted() {
                     false
                 } else if staged {
@@ -86,19 +87,18 @@ fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
                     entry.unstaged.is_some()
                 }
             })
-            .map(|(ix, _)| ix)
             .collect();
         if files.is_empty() {
             continue;
         }
         rows.push(ChangeRow::Section {
-            repo: repo_ix,
+            repo: repo.path.clone(),
             staged,
             count: files.len(),
         });
         rows.extend(files.into_iter().map(|entry| ChangeRow::File {
-            repo: repo_ix,
-            entry,
+            repo: repo.path.clone(),
+            entry: entry.clone(),
             staged,
         }));
     }
@@ -387,7 +387,7 @@ fn list(ws: Ws) -> View {
             virtual_list(
                 move || rows.with(Vec::len),
                 move |at| {
-                    let row = computed(move || rows.with(|rows| rows.get(at.index()).copied()));
+                    let row = computed(move || rows.with(|rows| rows.get(at.index()).cloned()));
                     dynamic(move || row.get().and_then(|row| render_row(ws, row)))
                 },
             )
@@ -470,18 +470,13 @@ fn render_row(ws: Ws, row: ChangeRow) -> Option<AnyElement> {
             .into_element()
     };
     Some(match row {
-        ChangeRow::Error { repo } => note(
-            Icon::CircleAlert,
-            ws.repos
-                .with_untracked(|repos| repos.get(repo)?.error.clone())?,
-            "danger",
-        ),
+        ChangeRow::Error { message } => note(Icon::CircleAlert, message, "danger"),
         ChangeRow::Section {
             repo,
             staged,
             count,
         } => section_header(ws, repo, staged, count)?,
-        ChangeRow::Conflicts { count, .. } => view()
+        ChangeRow::Conflicts { count } => view()
             .flex_row()
             .items_center()
             .h(px(ROW))
@@ -506,10 +501,7 @@ fn render_row(ws: Ws, row: ChangeRow) -> Option<AnyElement> {
     })
 }
 
-fn section_header(ws: Ws, ix: usize, staged: bool, count: usize) -> Option<AnyElement> {
-    let path = ws
-        .repos
-        .with_untracked(|repos| repos.get(ix).map(|repo| repo.path.clone()))?;
+fn section_header(ws: Ws, path: PathBuf, staged: bool, count: usize) -> Option<AnyElement> {
     let (title, button) = if staged {
         (
             "Staged",
@@ -578,16 +570,9 @@ fn section_header(ws: Ws, ix: usize, staged: bool, count: usize) -> Option<AnyEl
     )
 }
 
-fn file_row(ws: Ws, repo_ix: usize, entry_ix: usize, staged: bool) -> Option<AnyElement> {
-    let (repo_path, entry) = ws.repos.with_untracked(|repos| {
-        let repo = repos.get(repo_ix)?;
-        Some((
-            repo.path.clone(),
-            repo.status.entries.get(entry_ix)?.clone(),
-        ))
-    })?;
+fn file_row(ws: Ws, repo: PathBuf, entry: FileEntry, staged: bool) -> Option<AnyElement> {
     let selection = Selection {
-        repo: repo_path,
+        repo,
         path: entry.path.clone(),
         staged,
     };

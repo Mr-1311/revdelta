@@ -17,6 +17,22 @@ pub struct Page {
     pub png: Vec<u8>,
 }
 
+/// The most pixels a page is rendered to, on its longest side and in all:
+/// a very long or wide page is drawn smaller instead of taking gigabytes
+/// (and past 65535 pixels a side, being cut off).
+const MAX_SIDE: f32 = 8192.0;
+const MAX_PIXELS: f32 = 32.0 * 1024.0 * 1024.0;
+
+/// `scale`, lowered as far as a `width` by `height` point page needs to
+/// stay within `MAX_SIDE` and `MAX_PIXELS`.
+fn capped_scale(width: f32, height: f32, scale: f32) -> f32 {
+    let (width, height) = (width.max(1.0), height.max(1.0));
+    scale
+        .min(MAX_SIDE / width)
+        .min(MAX_SIDE / height)
+        .min((MAX_PIXELS / (width * height)).sqrt())
+}
+
 /// An open PDF. Pages are rendered on request and arrive on `rendered`.
 pub struct Document {
     /// Each page's size in points.
@@ -56,6 +72,8 @@ impl Document {
                     let Some(page) = pdf.pages().get(index) else {
                         continue;
                     };
+                    let (width, height) = page.render_dimensions();
+                    let scale = capped_scale(width, height, scale);
                     let pixmap = hayro::render(
                         page,
                         &cache,
@@ -148,6 +166,20 @@ pub(crate) mod tests {
             objects.len() + 1
         ));
         pdf.into_bytes()
+    }
+
+    #[test]
+    fn huge_pages_are_rendered_smaller() {
+        // A letter page keeps its scale.
+        assert_eq!(capped_scale(612.0, 792.0, 4.0), 4.0);
+        // A long receipt, a wide banner and a huge poster do not.
+        for (width, height) in [(600.0, 100_000.0), (100_000.0, 600.0), (14_400.0, 14_400.0)] {
+            let scale = capped_scale(width, height, 4.0);
+            let (w, h) = (width * scale, height * scale);
+            assert!(w <= MAX_SIDE && h <= MAX_SIDE, "{w}x{h}");
+            assert!(w * h <= MAX_PIXELS * 1.001, "{w}x{h}");
+        }
+        assert!(capped_scale(0.0, 0.0, 2.0).is_finite());
     }
 
     #[test]

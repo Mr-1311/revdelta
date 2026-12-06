@@ -549,7 +549,16 @@ fn clicking_a_changed_file_shows_its_diff() {
                 && matches!(ws.shown.get(), Some(Shown::Change(s)) if s.path == path_)
         });
         assert_eq!(ui.ws(|ws| ws.diff_error.get_untracked()), None);
-        let files = ui.diff_files();
+        // The last file's diff stays until this one's is read.
+        let deadline = Instant::now() + PATIENCE;
+        let files = loop {
+            let files = ui.diff_files();
+            if files.first().is_some_and(|file| file.0 == path) {
+                break files;
+            }
+            assert!(Instant::now() < deadline, "{path}'s diff never showed");
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, path);
         assert_eq!((files[0].1, files[0].2), (additions, deletions));

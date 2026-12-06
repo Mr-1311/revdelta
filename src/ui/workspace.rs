@@ -1505,13 +1505,24 @@ fn operation_pill(ws: Ws) -> Option<View> {
 
 #[cfg(test)]
 pub(crate) mod test_hook {
-    use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
 
     use super::Shell;
 
     pub type Job = Box<dyn FnOnce(Shell) + Send>;
+
+    /// Repositories whose dialogs' git work waits until a test lets it go,
+    /// for what happens meanwhile.
+    pub static HELD: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+    /// Waits while a test holds `repo`.
+    pub fn wait_while_held(repo: &Path) {
+        while HELD.lock().unwrap().contains(repo) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     pub static JOBS: LazyLock<Mutex<HashMap<PathBuf, async_channel::Sender<Job>>>> =
         LazyLock::new(Default::default);

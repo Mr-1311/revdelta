@@ -162,20 +162,32 @@ fn remote_form(
         error.set(None);
         let (repo, kind) = (repo.clone(), kind.clone());
         ws.task(async move {
-            let result = blocking(move || match kind {
-                RemoteFormKind::Add => git::remote::add(&repo, &name, &url),
-                RemoteFormKind::ChangeUrl { name: old } => git::remote::set_url(&repo, &old, &url),
-                RemoteFormKind::Rename { name: old } => git::remote::rename(&repo, &old, &name),
+            let result = blocking(move || {
+                #[cfg(test)]
+                super::workspace::test_hook::wait_while_held(&repo);
+                match kind {
+                    RemoteFormKind::Add => git::remote::add(&repo, &name, &url),
+                    RemoteFormKind::ChangeUrl { name: old } => {
+                        git::remote::set_url(&repo, &old, &url)
+                    }
+                    RemoteFormKind::Rename { name: old } => git::remote::rename(&repo, &old, &name),
+                }
             })
             .await
             .expect("git ran");
-            busy.set(false);
+            // The dialog may have been closed meanwhile, and its fields with
+            // it: what git did shows all the same.
+            let open = busy.try_set(false);
             match result {
                 Ok(()) => {
-                    ws.dialog.set(None);
+                    if open {
+                        ws.dialog.set(None);
+                    }
                     ws.refresh();
                 }
-                Err(err) => error.set(Some(err.message.into())),
+                Err(err) => {
+                    error.try_set(Some(err.message.into()));
+                }
             }
         });
     });
@@ -320,6 +332,10 @@ fn github_form(ws: Ws, repo: PathBuf, taken: Vec<String>) -> View {
             })
             .await
             .expect("gh ran");
+            // Closed while gh was asked: nothing is left to fill in.
+            if account.try_get().is_none() {
+                return;
+            }
             match loaded {
                 Ok((found_owners, found_templates, found_licenses)) => batch(|| {
                     account.set(Account::Ready);
@@ -388,14 +404,18 @@ fn github_form(ws: Ws, repo: PathBuf, taken: Vec<String>) -> View {
             let result = blocking(move || github::create(&repo, &new))
                 .await
                 .expect("gh ran");
-            busy.set(false);
+            // The dialog may have been closed meanwhile, and its fields with
+            // it: what gh did shows all the same.
+            let open = busy.try_set(false);
             match result {
                 Ok(_) => {
-                    ws.dialog.set(None);
+                    if open {
+                        ws.dialog.set(None);
+                    }
                     ws.refresh();
                 }
                 Err(err) => {
-                    error.set(Some(err.message.into()));
+                    error.try_set(Some(err.message.into()));
                     // Starter files may have been committed before gh failed.
                     ws.refresh();
                 }

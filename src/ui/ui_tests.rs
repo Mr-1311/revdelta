@@ -362,6 +362,30 @@ fn adding_a_remote_through_its_dialog() {
 }
 
 #[test]
+fn closing_a_dialog_while_its_work_runs() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root, "a.txt", "one
+",
+    );
+    commit_all(&root, "init");
+    let mut ui = open(&root);
+    test_hook::HELD.lock().unwrap().insert(root.clone());
+    ui.ws(|ws| ws.dialog.set(Some(Dialog::Remote(RemoteFormKind::Add))));
+    ui.type_into("id:remote-url", "https://example.com/me/app.git");
+    ui.press("role:button[Add Remote]");
+    // Closed while git works: its fields go with it.
+    ui.ws(|ws| ws.dialog.set(None));
+    test_hook::HELD.lock().unwrap().remove(&root);
+    // Git still added the remote, and the window shows it.
+    ui.until("the remote shows", |ws| {
+        ws.repos.with(|r| r[0].remotes.len() == 1)
+    });
+    assert!(ui.ws(|ws| ws.dialog.get_untracked().is_none()));
+}
+
+#[test]
 fn changed_images_show_before_and_after() {
     use image::ImageEncoder as _;
     let png = |size: u32| {

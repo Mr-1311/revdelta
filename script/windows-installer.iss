@@ -17,6 +17,8 @@
 #if AppVersion == ""
   #error "No version in the exe: build it first (build.rs puts the version in it)"
 #endif
+; The file's version must be numbers only: 1.2.3.0 for 1.2.3-rc.1 too.
+#define NumericVersion GetVersionNumbersString(AddBackslash(SourcePath) + "..\" + Exe)
 #ifndef OutputName
   #define OutputName "RevDelta-" + AppVersion + "-windows-x86_64-setup"
 #endif
@@ -31,7 +33,8 @@ AppPublisher=Metin Ur
 AppPublisherURL=https://github.com/Mr-1311/revdelta
 AppSupportURL=https://github.com/Mr-1311/revdelta/issues
 AppUpdatesURL=https://github.com/Mr-1311/revdelta/releases
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
 SourceDir=..
 OutputDir=dist
 OutputBaseFilename={#OutputName}

@@ -9,6 +9,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# The bundle's versions are numbers only: 1.2.3 for 1.2.3-rc.1 too.
+bundle_version=${version%%-*}
 app="dist/RevDelta.app"
 
 cargo build --release --locked
@@ -41,9 +43,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${version}</string>
+    <string>${bundle_version}</string>
     <key>CFBundleVersion</key>
-    <string>${version}</string>
+    <string>${bundle_version}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSApplicationCategoryType</key>

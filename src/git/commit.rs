@@ -28,11 +28,13 @@ pub fn stage_all(repo: &Path) -> Result<()> {
 }
 
 pub fn unstage<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
-    // `git restore --staged` needs a HEAD to restore from.
+    // `git restore --staged` needs a HEAD to restore from. `-f`: a file
+    // edited since it was staged is still only dropped from the index,
+    // which git refuses without it; the file itself is left alone.
     if has_head(repo) {
         run_on_paths(repo, &["restore", "--staged"], paths)
     } else {
-        run_on_paths(repo, &["rm", "-q", "--cached"], paths)
+        run_on_paths(repo, &["rm", "-q", "-f", "--cached"], paths)
     }
 }
 
@@ -40,7 +42,7 @@ pub fn unstage_all(repo: &Path) -> Result<()> {
     if has_head(repo) {
         run(repo, &["reset", "-q"]).map(drop)
     } else {
-        run(repo, &["rm", "-r", "-q", "--cached", "--", "."]).map(drop)
+        run(repo, &["rm", "-r", "-q", "-f", "--cached", "--", "."]).map(drop)
     }
 }
 
@@ -93,6 +95,33 @@ mod tests {
         stage_all(root).unwrap();
         unstage_all(root).unwrap();
         assert_eq!(status(root).unwrap().entries[0].staged, None);
+
+        // Edited after it was staged: the edit stays, only the index forgets.
+        for unstaged in [
+            |root: &Path| unstage(root, &["a.txt"]),
+            |root: &Path| unstage_all(root),
+        ] {
+            stage(root, &["a.txt"]).unwrap();
+            write(
+                root, "a.txt", "edited
+",
+            );
+            unstaged(root).unwrap();
+            let entry = &status(root).unwrap().entries[0];
+            assert_eq!(
+                (entry.staged, entry.unstaged),
+                (None, Some(ChangeKind::Untracked))
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "edited
+"
+            );
+            write(
+                root, "a.txt", "one
+",
+            );
+        }
     }
 
     #[test]

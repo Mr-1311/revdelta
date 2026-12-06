@@ -611,7 +611,7 @@ pub fn remote_menu(ws: Ws) -> Option<AnyElement> {
         }
         for remote in &remotes {
             let name = remote.name.clone();
-            let mut items = vec![Entry::Label(remote.url.clone().into())];
+            let mut items = vec![Entry::Label(remote.shown_url().into())];
             if let Some(web) = remote.web_url() {
                 items.push(
                     item("Open in Browser", move || {

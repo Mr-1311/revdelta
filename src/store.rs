@@ -66,19 +66,41 @@ impl Store {
     }
 
     /// A missing or unreadable file is an empty store, never an error: the
-    /// app must always start.
+    /// app must always start. A file there but unreadable is kept beside it
+    /// ([`Store::backup_path`]) before the empty store is saved over it.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let Ok(text) = std::fs::read(path) else {
+            return Self::default();
+        };
+        match serde_json::from_slice(&text) {
+            Ok(store) => store,
+            Err(_) => {
+                let _ = std::fs::write(Self::backup_path(path), &text);
+                Self::default()
+            }
+        }
     }
 
+    /// Where a store file that could not be read is kept.
+    pub fn backup_path(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".bad");
+        path.with_file_name(name)
+    }
+
+    /// Writes the store beside `path`, then moves it over the old file: an
+    /// app ended mid-write leaves the old file whole, never half a new one.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".tmp");
+        let written = path.with_file_name(name);
+        std::fs::write(&written, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&written, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&written);
+        })
     }
 
     /// Adds `project` if new and marks it as the one to reopen.
@@ -113,6 +135,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_file_is_kept_aside_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let mut store = Store::default();
+        store.remember(Path::new("/a"));
+        store.save(&path).unwrap();
+        // Saving again replaces the file whole, and leaves nothing beside it.
+        store.remember(Path::new("/b"));
+        store.save(&path).unwrap();
+        assert_eq!(Store::load(&path), store);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["projects.json"]);
+
+        // Cut short, as an app ended mid-write would have left it.
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let cut = &whole[..whole.len() / 2];
+        std::fs::write(&path, cut).unwrap();
+        assert_eq!(Store::load(&path), Store::default());
+        Store::default().save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Store::backup_path(&path)).unwrap(),
+            cut
+        );
+    }
 
     #[test]
     fn round_trips_and_tolerates_missing_file() {

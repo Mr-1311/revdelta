@@ -20,6 +20,7 @@ use super::kit::{
     toolbar, toolbar_end, toolbar_start,
 };
 use super::shell::Shell;
+use super::shortcuts::Command;
 use super::state::{Look, Tab, Ws};
 use super::tab_strip::{self, TITLE_BAR};
 use super::{
@@ -369,12 +370,22 @@ pub fn open_externally(path: &Path) {
 const RAIL: f32 = 46.0;
 const RAIL_BUTTON: f32 = 34.0;
 
-const TABS: [(Tab, &str, &str, Icon); 5] = [
-    (Tab::Changes, "Changes", "⌘1", Icon::GitCompare),
-    (Tab::Files, "Files", "⌘2", Icon::Files),
-    (Tab::History, "History", "⌘3", Icon::GitCommitVertical),
-    (Tab::Search, "Search", "⌘4", Icon::Search),
-    (Tab::Stats, "Stats", "⌘5", Icon::ChartColumn),
+const TABS: [(Tab, &str, Command, Icon); 5] = [
+    (
+        Tab::Changes,
+        "Changes",
+        Command::ShowChanges,
+        Icon::GitCompare,
+    ),
+    (Tab::Files, "Files", Command::ShowFiles, Icon::Files),
+    (
+        Tab::History,
+        "History",
+        Command::ShowHistory,
+        Icon::GitCommitVertical,
+    ),
+    (Tab::Search, "Search", Command::ShowSearch, Icon::Search),
+    (Tab::Stats, "Stats", Command::ShowStats, Icon::ChartColumn),
 ];
 
 /// The sidebar's tabs, as a column of icons at the window's left edge, out
@@ -393,7 +404,7 @@ fn rail(ws: Ws) -> View {
                 .any(|repo| Some(&repo.path) != chosen.as_ref() && !repo.status.entries.is_empty())
         })
     });
-    let item = move |(which_tab, label, keys, which): (Tab, &'static str, &'static str, Icon)| {
+    let item = move |(which_tab, label, command, which): (Tab, &'static str, Command, Icon)| {
         let active = move || ws.tab.get() == which_tab;
         let button = tab()
             .selected(active)
@@ -423,6 +434,7 @@ fn rail(ws: Ws) -> View {
                 elsewhere_dot,
             ));
         // The tab takes no tooltip of its own: a view around it does.
+        let keys = command.key_label().unwrap_or_default();
         let hint = format!("{label}  {keys}");
         tip_live(
             view().child(button),
@@ -1380,7 +1392,8 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
 
 /// What the main pane shows before anything is picked.
 fn placeholder(ws: Ws) -> View {
-    let shortcut = |keys: &'static str, what: &'static str| {
+    let keys = |command: Command| command.key_label().unwrap_or_default();
+    let shortcut = |keys: String, what: &'static str| {
         view()
             .flex_row()
             .items_center()
@@ -1438,14 +1451,27 @@ fn placeholder(ws: Ws) -> View {
         .child(
             view()
                 .gap_2()
-                .child(shortcut("⌘1 – ⌘5", "Sidebar tabs"))
-                .child(shortcut("⇧⌘F", "Search in project"))
-                .child(shortcut("⌘F", "Find in file"))
-                .child(shortcut("⌥⌘↓", "Next changed file"))
-                .child(shortcut("F7", "Next change in the file"))
-                .child(shortcut("⌘E", "Edit file / back to diff"))
-                .child(shortcut("⌘↵", "Commit"))
-                .child(shortcut("⌃`", "Terminal")),
+                .child(shortcut(
+                    format!(
+                        "{} – {}",
+                        keys(Command::ShowChanges),
+                        keys(Command::ShowStats)
+                    ),
+                    "Sidebar tabs",
+                ))
+                .child(shortcut(keys(Command::FindInProject), "Search in project"))
+                .child(shortcut(keys(Command::Find), "Find in file"))
+                .child(shortcut(keys(Command::NextFile), "Next changed file"))
+                .child(shortcut(
+                    keys(Command::NextChange),
+                    "Next change in the file",
+                ))
+                .child(shortcut(
+                    keys(Command::EditFile),
+                    "Edit file / back to diff",
+                ))
+                .child(shortcut(keys(Command::Commit), "Commit"))
+                .child(shortcut(keys(Command::ToggleTerminal), "Terminal")),
         )
         .child(view().h(px(64.0)))
 }

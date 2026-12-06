@@ -101,7 +101,7 @@ pub fn page(shell: Shell, id: u64) -> View {
                                 Some("Browse…".into()),
                                 move || shell.add_project(),
                             ),
-                            "Open any folder (⌘O)",
+                            super::shortcuts::Command::AddProject.hint("Open any folder"),
                         )),
                 )
                 .child(

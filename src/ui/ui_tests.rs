@@ -44,6 +44,11 @@ fn open(project: &Path) -> Ui {
 /// Opens a window on the store in `config`, looking for repositories in
 /// `home`.
 fn start(project: Option<&Path>, config: tempfile::TempDir, home: Option<&Path>) -> Ui {
+    start_on(Os::MacOs, project, config, home)
+}
+
+/// As [`start`], on the desktop `os`.
+fn start_on(os: Os, project: Option<&Path>, config: tempfile::TempDir, home: Option<&Path>) -> Ui {
     let store = config.path().join("projects.json");
     let project_arg = project.map(|project| project.display().to_string());
     let home_arg = home.unwrap_or(config.path()).display().to_string();
@@ -59,8 +64,8 @@ fn start(project: Option<&Path>, config: tempfile::TempDir, home: Option<&Path>)
     let mut engine = EngineConfig::new(root);
     engine.viewport = size(px(1280.0), px(800.0));
     engine.ui_sets = vec![nsh_base::registry(), crate::registry()];
-    engine.environment.os = Os::MacOs;
-    engine.environment.apple_keyboard = true;
+    engine.environment.os = os;
+    engine.environment.apple_keyboard = os == Os::MacOs;
     let mut app = Headless::start(engine).unwrap();
     app.first_render().unwrap();
     Ui {
@@ -1518,6 +1523,27 @@ fn shortcuts_switch_tabs_and_step_through_files() {
     assert_eq!(ui.picked().len(), 2);
     ui.key("escape");
     assert!(ui.picked().len() <= 1);
+}
+
+#[test]
+fn off_a_mac_control_digits_pick_tabs_and_alt_digits_the_sidebar() {
+    let (_a_dir, a) = project();
+    let (_b_dir, b) = project();
+    let config = tempfile::tempdir().unwrap();
+    let mut ui = start_on(Os::Windows, Some(&a), config, None);
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    ui.open_tab(&b);
+    assert_eq!(ui.showing(), Some(b.clone()));
+    // Ctrl+1 is the first tab, as in a browser, not the Changes tab.
+    ui.key("ctrl+1");
+    assert_eq!(ui.showing(), Some(a.clone()));
+    ui.key("alt+3");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::History);
+    ui.key("alt+1");
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Changes);
+    // The hints say so.
+    let label = ui.ws(|_| super::shortcuts::Command::ShowHistory.key_label());
+    assert_eq!(label.as_deref(), Some("Alt+3"));
 }
 
 #[test]

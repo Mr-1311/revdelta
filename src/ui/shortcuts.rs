@@ -134,11 +134,19 @@ impl Command {
             Command::GoToTab(_) => "ctrl+9",
             Command::AddProject => "mod+o",
             Command::Refresh => "mod+r",
-            Command::ShowChanges => "mod+1",
-            Command::ShowFiles => "mod+2",
-            Command::ShowHistory => "mod+3",
-            Command::ShowSearch => "mod+4",
-            Command::ShowStats => "mod+5",
+            // Control and the digits pick tabs, as in browsers. On a Mac
+            // ⌘ and the digits are left for the sidebar; elsewhere `mod` is
+            // Control, and the sidebar takes Alt.
+            Command::ShowChanges if on_mac() => "mod+1",
+            Command::ShowFiles if on_mac() => "mod+2",
+            Command::ShowHistory if on_mac() => "mod+3",
+            Command::ShowSearch if on_mac() => "mod+4",
+            Command::ShowStats if on_mac() => "mod+5",
+            Command::ShowChanges => "alt+1",
+            Command::ShowFiles => "alt+2",
+            Command::ShowHistory => "alt+3",
+            Command::ShowSearch => "alt+4",
+            Command::ShowStats => "alt+5",
             Command::Find => "mod+f",
             Command::FindAndReplace => "alt+mod+f",
             Command::FindNext => "mod+g",
@@ -342,6 +350,14 @@ impl Command {
             _ => {}
         }
     }
+}
+
+/// Whether the window is on macOS, where `mod` is ⌘ and leaves Control
+/// free; off the engine's thread, whether the app was built for it.
+fn on_mac() -> bool {
+    try_os().map_or(cfg!(target_os = "macos"), |os| {
+        os == nsh_core::platform::Os::MacOs
+    })
 }
 
 /// Binds every command's keystroke for as long as the calling scope lives.

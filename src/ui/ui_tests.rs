@@ -684,6 +684,57 @@ fn file_browser_opens_any_file() {
 }
 
 #[test]
+fn code_files_open_in_their_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // Languages beyond the common few, found by extension and by name.
+    for (name, commented) in [
+        (
+            "main.dart",
+            "// void main() {}
+",
+        ),
+        (
+            "query.sql",
+            "-- void main() {}
+",
+        ),
+        (
+            "Dockerfile",
+            "# void main() {}
+",
+        ),
+        (
+            "notes.txt",
+            "void main() {}
+",
+        ),
+    ] {
+        write(
+            &root,
+            name,
+            "void main() {}
+",
+        );
+        let mut ui = open(&root);
+        open_file(&mut ui, &root.join(name));
+        ui.until("the code editor opens", |ws| {
+            ws.editor.api::<EditorApi>().is_some()
+        });
+        // Commenting the line out takes the language's comment marker;
+        // plain text has none.
+        ui.ws(|ws| {
+            ws.editor
+                .api::<EditorApi>()
+                .unwrap()
+                .run(nsh_base::EditorCommand::ToggleComment)
+        });
+        ui.app.idle(Duration::from_millis(50)).ok();
+        assert_eq!(ui.ws(|ws| ws.editor_value()), commented, "{name}");
+    }
+}
+
+#[test]
 fn folders_show_a_dot_for_each_kind_of_change_below_them() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

@@ -26,7 +26,7 @@ use super::{
     changes_panel, dialogs, diff_ruler, files_panel, find_bar, history_panel, markdown_view,
     new_tab, search_panel, stats_panel,
 };
-use crate::app::{Shown, display_name, is_markdown, language_for};
+use crate::app::{Shown, display_name, is_markdown};
 use crate::store::{Appearance, Store};
 
 /// The bar under the tabs.
@@ -681,7 +681,10 @@ fn file_text(ws: Ws) -> AnyElement {
             }
             Look::Text => {}
         }
-        let language = language_for(&path);
+        // The editor knows its languages by file name and extension: Dart,
+        // Scala, SQL, Dockerfiles and the rest. A whole path is never taken
+        // for a language's own name, as a bare file name could be.
+        let language = path.to_string_lossy().into_owned();
         Some(
             editor()
                 .component_ref(&ws.editor)

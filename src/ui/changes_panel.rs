@@ -808,15 +808,31 @@ pub fn resolve_items(ws: Ws, repo: PathBuf, path: String) -> Vec<Entry> {
     let Some(conflict) = ws.conflict_of(&repo, &path) else {
         return Vec::new();
     };
-    let (ours, theirs) = ws
+    let (ours, theirs, rebasing) = ws
         .repos
         .with_untracked(|repos| {
             let repo = repos.iter().find(|r| r.path == repo)?;
-            Some((repo.status.branch.clone(), repo.merge_source()))
+            Some((
+                repo.status.branch.clone(),
+                repo.merge_source(),
+                repo.operation == Some(git::merge::Operation::Rebase),
+            ))
         })
         .unwrap_or_default();
-    let ours = ours.unwrap_or_else(|| "HEAD".into());
-    let theirs = theirs.unwrap_or_else(|| "incoming".into());
+    // A rebase turns the sides around: "ours" is the branch it goes onto,
+    // "theirs" the commit of the branch being rebased.
+    let (ours, theirs) = if rebasing {
+        let branch = git::merge::rebase_branch(&repo);
+        (
+            "the new base".to_string(),
+            branch.map_or_else(|| "the commit replayed".into(), |b| format!("{b}'s commit")),
+        )
+    } else {
+        (
+            ours.unwrap_or_else(|| "HEAD".into()),
+            theirs.unwrap_or_else(|| "incoming".into()),
+        )
+    };
     [
         (Side::Ours, ours, conflict.ours_deleted, "Ours"),
         (Side::Theirs, theirs, conflict.theirs_deleted, "Theirs"),

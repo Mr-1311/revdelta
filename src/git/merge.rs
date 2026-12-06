@@ -111,6 +111,18 @@ pub fn merge_source(message: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// The branch a rebase in progress is replaying (`feature`), whose commits
+/// are "theirs" while it runs, the branch it goes onto being "ours".
+pub fn rebase_branch(repo: &Path) -> Option<String> {
+    let dir = git_dir(repo);
+    let text = ["rebase-merge", "rebase-apply"]
+        .iter()
+        .find_map(|folder| std::fs::read_to_string(dir.join(folder).join("head-name")).ok())?;
+    let name = text.trim();
+    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+    (!name.is_empty() && name != "detached HEAD").then(|| name.to_string())
+}
+
 /// The commits `other` has that HEAD does not: what merging it brings in.
 pub fn incoming(repo: &Path, other: &str) -> Result<u32> {
     let out = run(repo, &["rev-list", "--count", &format!("HEAD..{other}")])?;
@@ -260,6 +272,23 @@ mod tests {
         commit_all(root, "feature's");
         run(root, &["switch", "-q", "main"]).unwrap();
         assert_eq!(merge(root, "feature").unwrap(), Outcome::FastForward);
+    }
+
+    #[test]
+    fn a_rebase_names_the_branch_it_replays() {
+        let dir = repo();
+        let root = dir.path();
+        diverged(root, true);
+        assert_eq!(rebase_branch(root), None);
+        run(root, &["switch", "-q", "feature"]).unwrap();
+        assert!(run(root, &["rebase", "main"]).is_err());
+        assert_eq!(in_progress(root), Some(Operation::Rebase));
+        assert_eq!(rebase_branch(root).as_deref(), Some("feature"));
+        // Theirs is the commit replayed: feature's.
+        take(root, "a.txt", Side::Theirs, false).unwrap();
+        assert_eq!(read(root), "ONE\ntwo\n");
+        abort(root, Operation::Rebase).unwrap();
+        assert_eq!(rebase_branch(root), None);
     }
 
     #[test]

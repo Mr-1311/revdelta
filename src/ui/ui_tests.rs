@@ -3624,6 +3624,34 @@ fn conflicting_branches(root: &Path) {
     commit_all(root, "main's");
 }
 
+#[test]
+fn a_rebase_names_its_sides_the_way_round_they_are() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    conflicting_branches(&root);
+    git::run(&root, &["switch", "-q", "feature"]).unwrap();
+    assert!(git::run(&root, &["rebase", "main"]).is_err());
+    let mut ui = open(&root);
+    ui.until("the rebase shows", |ws| {
+        ws.repos
+            .with(|r| r[0].operation == Some(git::merge::Operation::Rebase))
+    });
+    let repo = root.clone();
+    let labels = ui.ws(move |ws| {
+        super::changes_panel::resolve_items(ws, repo, "a.txt".into())
+            .into_iter()
+            .filter_map(|entry| match entry {
+                super::kit::Entry::Item { label, .. } => Some(label.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        labels,
+        ["Use Ours (the new base)", "Use Theirs (feature's commit)"]
+    );
+}
+
 fn operation(ui: &mut Ui) -> Option<git::merge::Operation> {
     ui.ws(|ws| ws.repos.with_untracked(|r| r[0].operation))
 }

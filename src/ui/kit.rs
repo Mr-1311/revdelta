@@ -685,6 +685,24 @@ pub enum Entry {
 }
 
 /// An item that runs `run`.
+/// Where the keyboard starts in a filtered menu: on the checked item,
+/// counted as the keys count, among the items that can be picked.
+fn start_row(entries: &[Entry]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                Entry::Item {
+                    disabled: false,
+                    ..
+                }
+            )
+        })
+        .position(|entry| matches!(entry, Entry::Item { checked: true, .. }))
+        .unwrap_or(0)
+}
+
 pub fn item(label: impl Into<SharedString>, run: impl Fn() + 'static) -> Entry {
     Entry::Item {
         label: label.into(),
@@ -1003,13 +1021,7 @@ fn filter_body(
         .into_element();
     }
     let query = signal(String::new());
-    // The keyboard starts on the checked item.
-    let start = first
-        .iter()
-        .filter(|entry| matches!(entry, Entry::Item { .. }))
-        .position(|entry| matches!(entry, Entry::Item { checked: true, .. }))
-        .unwrap_or(0);
-    let lit = signal(start);
+    let lit = signal(start_row(&first));
     let matching = {
         let items = items.clone();
         move || -> Vec<Entry> {
@@ -1348,4 +1360,23 @@ pub fn modal(
                 )
                 .child(view().px_5().pb_5().pt_1().child(body)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, item, start_row};
+
+    #[test]
+    fn the_keyboard_starts_on_the_checked_item() {
+        let entries = vec![
+            Entry::Label("Branches".into()),
+            item("a", || {}),
+            item("b", || {}).disabled(true),
+            item("c", || {}).checked(true),
+            item("d", || {}),
+        ];
+        // "c" is the second item the keys reach: "b" is skipped.
+        assert_eq!(start_row(&entries), 1);
+        assert_eq!(start_row(&[item("a", || {})]), 0);
+    }
 }

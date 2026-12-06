@@ -444,6 +444,8 @@ pub struct Ws {
     /// another is selected.
     drafts: Stored<HashMap<PathBuf, String>>,
     pub amend: Signal<bool>,
+    /// The last commit's message, put in the empty box by turning amend on.
+    amend_prefill: Stored<Option<String>>,
     /// History of the active repository, newest first.
     pub history: Signal<Vec<Commit>>,
     /// Whether older commits remain to be loaded.
@@ -549,6 +551,7 @@ impl Ws {
             commit_message: signal(String::new()),
             drafts: stored(HashMap::new()),
             amend: signal(false),
+            amend_prefill: stored(None),
             history: signal(Vec::new()),
             history_more: signal(false),
             history_file: signal(None),
@@ -1996,7 +1999,11 @@ impl Ws {
             let still = self.amend.get_untracked()
                 && self.active_repo.get_untracked().as_ref() == Some(&repo);
             match message {
-                Ok(message) if still => self.commit_message.set(message),
+                Ok(message) if still => {
+                    self.amend_prefill
+                        .with(|prefill| *prefill = Some(message.clone()));
+                    self.commit_message.set(message);
+                }
                 Ok(_) => {}
                 Err(err) => {
                     self.amend.set(false);
@@ -2084,9 +2091,14 @@ impl Ws {
     /// Resets what belonged to the repository `previous` once `repo` is
     /// selected instead. True when what showed was of `previous` and went.
     fn switched_repo(self, previous: PathBuf, repo: &Path) -> bool {
-        // An amend's message is the old commit's, not a draft.
+        // The old commit's message that amend put in is not a draft; what
+        // was written is, amend or not.
         let message = self.commit_message.get_untracked();
-        let keep = !self.amend.get_untracked() && !message.trim().is_empty();
+        let prefilled = self
+            .amend_prefill
+            .with(|prefill| prefill.take())
+            .is_some_and(|prefill| self.amend.get_untracked() && prefill == message);
+        let keep = !prefilled && !message.trim().is_empty();
         let draft = self.drafts.with(|drafts| {
             if keep {
                 drafts.insert(previous, message);

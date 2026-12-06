@@ -2591,6 +2591,16 @@ fn amend_turns_off_when_another_repository_is_selected() {
     ui.ws(move |ws| ws.set_active_repo(a));
     assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "");
     assert_eq!(last_subject(&alpha), "alpha message");
+
+    // A message written before amend was turned on is a draft all the same.
+    ui.ws(|ws| ws.commit_message.set("written".into()));
+    ui.ws(|ws| ws.toggle_amend());
+    assert!(ui.ws(|ws| ws.amend.get_untracked()));
+    let b = beta.clone();
+    ui.ws(move |ws| ws.set_active_repo(b));
+    let a = alpha.clone();
+    ui.ws(move |ws| ws.set_active_repo(a));
+    assert_eq!(ui.ws(|ws| ws.commit_message.get_untracked()), "written");
 }
 
 #[test]

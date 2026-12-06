@@ -232,20 +232,14 @@ fn header(ws: Ws) -> View {
         })
     });
     // While Fetch All runs: how many of the repositories it fetches are done.
+    // Its own count: a repository busy already is not in it, nor is a
+    // fetch started on its own meanwhile.
     let progress = computed(move || {
         if !ws.fetching_all.get() {
             return None;
         }
-        let total = ws
-            .repos
-            .with(|repos| repos.iter().filter(|repo| !repo.remotes.is_empty()).count());
-        let left = ws.syncing.with(|syncing| {
-            syncing
-                .values()
-                .filter(|kind| **kind == SyncKind::Fetch)
-                .count()
-        });
-        Some((total.saturating_sub(left), total.max(1)))
+        let (done, total) = ws.fetch_all_count.get();
+        Some((done, total.max(1)))
     });
     view()
         .flex_row()

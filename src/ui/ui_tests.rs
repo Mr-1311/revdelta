@@ -2996,6 +2996,23 @@ fn fetch_all_fetches_every_repository_a_few_at_a_time() {
         error.starts_with("Could not fetch 1 repository:\nr3: "),
         "{error}"
     );
+
+    // One busy pushing is left out of the count, as it is of the fetching.
+    let busy = repos[0].clone();
+    ui.ws(move |ws| {
+        ws.syncing
+            .update(|s| _ = s.insert(busy, super::state::SyncKind::Push))
+    });
+    test_hook::HELD.lock().unwrap().insert(repos[1].clone());
+    ui.ws(|ws| ws.fetch_all());
+    ui.until("the others are fetched", |ws| {
+        ws.fetch_all_count.get_untracked() == (3, 4)
+    });
+    ui.ws(|ws| ws.show_overview(true));
+    ui.app.wait_for("text:Fetching 3 of 4").unwrap();
+    test_hook::HELD.lock().unwrap().remove(&repos[1]);
+    ui.until("every fetch is done", |ws| !ws.fetching_all.get_untracked());
+    assert!(has_toast(&mut ui, "Fetched 3 repositories of 4"));
 }
 
 #[test]

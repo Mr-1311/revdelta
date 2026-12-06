@@ -485,6 +485,9 @@ pub struct Ws {
     pub sync_progress: Signal<HashMap<PathBuf, git::Progress>>,
     /// Fetch All is running.
     pub fetching_all: Signal<bool>,
+    /// How many of the repositories Fetch All set out to fetch are done,
+    /// and of how many.
+    pub fetch_all_count: Signal<(usize, usize)>,
     /// When each repository last fetched, pulled or pushed: from here, or
     /// from git's `FETCH_HEAD`.
     pub last_fetch: Signal<HashMap<PathBuf, SystemTime>>,
@@ -573,6 +576,7 @@ impl Ws {
             syncing: signal(HashMap::new()),
             sync_progress: signal(HashMap::new()),
             fetching_all: signal(false),
+            fetch_all_count: signal((0, 0)),
             last_fetch: signal(HashMap::new()),
             terminal_cwd: signal(None),
             search: SearchState {
@@ -3199,6 +3203,7 @@ impl Ws {
         let total = targets.len();
         batch(|| {
             self.fetching_all.set(true);
+            self.fetch_all_count.set((0, total));
             self.syncing.update(|syncing| {
                 for (path, _) in &targets {
                     syncing.insert(path.clone(), SyncKind::Fetch);
@@ -3218,7 +3223,13 @@ impl Ws {
                         break;
                     };
                     let fetched = path.clone();
-                    let result = Self::off(move || git::sync::fetch(&fetched, |_| {})).await;
+                    let result = Self::off(move || {
+                        #[cfg(test)]
+                        super::workspace::test_hook::wait_while_held(&fetched);
+                        git::sync::fetch(&fetched, |_| {})
+                    })
+                    .await;
+                    self.fetch_all_count.update(|(done, _)| *done += 1);
                     self.set_syncing(&path, None);
                     match result {
                         Ok(()) => self.fetched_now(&path),

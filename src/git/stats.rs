@@ -539,6 +539,8 @@ pub struct Previous {
 /// Everything the Stats tab shows, for one [`Filter`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Summary {
+    /// The filter these are the numbers of.
+    pub filter: Filter,
     /// The period before the span, for a span of a set length (not the
     /// whole history).
     pub previous: Option<Previous>,
@@ -578,6 +580,13 @@ const WEEKLY_DAYS: i64 = 2 * 366;
 /// The numbers of the commits `filter` lets through, `today` being the
 /// local date now.
 pub fn summarize(history: &History, filter: &Filter, today: NaiveDate) -> Summary {
+    Summary {
+        filter: filter.clone(),
+        ..count(history, filter, today)
+    }
+}
+
+fn count(history: &History, filter: &Filter, today: NaiveDate) -> Summary {
     let (since, end_n) = filter.span.window(today);
     let end = NaiveDate::from_num_days_from_ce_opt(end_n).unwrap_or(today);
     // The calendar shows the span, and a year for the whole history.
@@ -1155,6 +1164,9 @@ mod tests {
             today,
         );
         assert_eq!(month.calendar.weeks, 5);
+        // Each summary says which filter it counted.
+        assert_eq!(month.filter.span, Span::Month);
+        assert_eq!(year.filter, Filter::default());
     }
 
     #[test]

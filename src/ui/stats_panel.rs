@@ -1018,10 +1018,13 @@ fn centered(block: View) -> AnyElement {
 fn charts(ws: Ws, s: Arc<Summary>) -> AnyElement {
     let stats = ws.stats;
     let repo_name = ws.active().map(|repo| repo.name).unwrap_or_default();
-    let span = stats.span.get_untracked();
-    let who = stats
+    // What the numbers are of, which the picked filters are not yet
+    // while the next summary is counted.
+    let span = s.filter.span;
+    let who = s
+        .filter
         .author
-        .get_untracked()
+        .as_ref()
         .map(|name| format!(" · {name}"))
         .unwrap_or_default();
     let subtitle = format!(

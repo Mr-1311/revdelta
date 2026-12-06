@@ -1436,6 +1436,15 @@ fn the_stats_tab_sums_up_the_history() {
             .with(|s| s.as_ref().is_some_and(|s| s.commits == 1 && s.added == 5))
     });
     ui.app.wait_for("text:+5").unwrap();
+    let screen = ui.app.screen();
+    let subtitle = screen
+        .texts()
+        .into_iter()
+        .find(|text| text.contains(" · ") && text.contains(" commit"));
+    assert!(
+        subtitle.is_some_and(|text| text.contains(" · Ada · 1 commit")),
+        "{subtitle:?}"
+    );
 
     // Another span, from its button; today's commits are in it.
     ui.press("id:stats-span-30d");

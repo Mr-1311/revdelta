@@ -319,26 +319,7 @@ fn local_time<Tz: TimeZone>(tz: &Tz, t: i64) -> NaiveDateTime {
 /// part that changed in braces, `src/{a => b}/x.rs`. Quotes around a path
 /// with unusual characters come off.
 fn new_path(path: &str) -> String {
-    let path = path
-        .strip_prefix('"')
-        .and_then(|p| p.strip_suffix('"'))
-        .unwrap_or(path);
-    let Some(arrow) = path.find(" => ") else {
-        return path.to_string();
-    };
-    if let (Some(open), Some(close)) = (path[..arrow].rfind('{'), path[arrow..].find('}')) {
-        let close = arrow + close;
-        let joined = format!(
-            "{}{}{}",
-            &path[..open],
-            &path[arrow + 4..close],
-            &path[close + 1..]
-        );
-        // `{old => }` leaves a doubled or leading slash.
-        let joined = joined.replace("//", "/");
-        return joined.trim_start_matches('/').to_string();
-    }
-    path[arrow + 4..].to_string()
+    super::log::renamed(path).1
 }
 
 /// What kind of file `path` is, as the File types chart groups them: its
@@ -928,7 +909,13 @@ mod tests {
         assert_eq!(new_path("src/{ => sub}/x.rs"), "src/sub/x.rs");
         assert_eq!(new_path("src/{sub => }/x.rs"), "src/x.rs");
         assert_eq!(new_path("{a => b}/x.rs"), "b/x.rs");
-        assert_eq!(new_path("\"odd\\tname\""), "odd\\tname");
+        assert_eq!(new_path("\"odd\\tname\""), "odd\tname");
+        // Each side of a rename is quoted on its own.
+        assert_eq!(
+            new_path("\"say \\\"hi\\\".txt\" => \"dir/say \\\"hi\\\".txt\""),
+            "dir/say \"hi\".txt"
+        );
+        assert_eq!(new_path("\"a\\\\b\\303\\274.txt\""), "a\\bü.txt");
     }
 
     #[test]

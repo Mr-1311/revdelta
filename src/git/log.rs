@@ -130,10 +130,11 @@ fn parse_file_log(out: &str, path: &str) -> Vec<FileCommit> {
 }
 
 /// A `--numstat` path, as its old and new names: `old => new`, or the
-/// part that changed in braces, `src/{a => b}/x.rs`.
-fn renamed(path: &str) -> (Option<String>, String) {
+/// part that changed in braces, `src/{a => b}/x.rs`. A name git quoted
+/// (`"say \"hi\".txt"`, each side of a rename on its own) comes unquoted.
+pub(crate) fn renamed(path: &str) -> (Option<String>, String) {
     let Some(arrow) = path.find(" => ") else {
-        return (None, path.to_string());
+        return (None, super::unquote(path));
     };
     let tidy = |joined: String| {
         joined
@@ -149,8 +150,8 @@ fn renamed(path: &str) -> (Option<String>, String) {
         return (Some(old), new);
     }
     (
-        Some(path[..arrow].to_string()),
-        path[arrow + 4..].to_string(),
+        Some(super::unquote(&path[..arrow])),
+        super::unquote(&path[arrow + 4..]),
     )
 }
 
@@ -210,10 +211,10 @@ fn parse_line_log(out: &str, path: &str) -> Vec<FileCommit> {
                     Some(b'-') => deleted += 1,
                     _ => {}
                 }
-            } else if let Some(name) = line.strip_prefix("--- a/") {
-                old = Some(name.to_string());
-            } else if let Some(name) = line.strip_prefix("+++ b/") {
-                new = Some(name.to_string());
+            } else if let Some(name) = line.strip_prefix("--- ") {
+                old = super::unquote(name).strip_prefix("a/").map(String::from);
+            } else if let Some(name) = line.strip_prefix("+++ ") {
+                new = super::unquote(name).strip_prefix("b/").map(String::from);
             }
         }
         let shown = new
@@ -568,6 +569,10 @@ mod tests {
     fn rename_paths_split_in_two() {
         assert_eq!(renamed("a.txt"), (None, "a.txt".into()));
         assert_eq!(renamed("a => b"), (Some("a".into()), "b".into()));
+        assert_eq!(
+            renamed("\"say \\\"hi\\\".txt\" => \"d/say \\\"hi\\\".txt\""),
+            (Some("say \"hi\".txt".into()), "d/say \"hi\".txt".into())
+        );
         assert_eq!(
             renamed("src/{a => b}/x.rs"),
             (Some("src/a/x.rs".into()), "src/b/x.rs".into())

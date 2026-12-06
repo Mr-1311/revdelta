@@ -722,12 +722,24 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
     else {
         return None;
     };
-    let details = ws.history.with_untracked(|history| {
+    let listed = ws.history.with_untracked(|history| {
         history
             .iter()
             .find(|commit| commit.hash == hash)
             .map(|commit| (commit.author.clone(), commit.timestamp))
     });
+    // A commit the history has not listed (opened from the blame bar, or
+    // further back than it has read) is asked of git.
+    let details = signal(listed.clone());
+    if listed.is_none() {
+        let (repo, hash) = (repo.clone(), hash.clone());
+        ws.task(async move {
+            let found = blocking(move || git::log::commit(&repo, &hash)).await;
+            if let Ok(Ok(Some(commit))) = found {
+                details.try_set(Some((commit.author, commit.timestamp)));
+            }
+        });
+    }
     let checkout = (repo.clone(), hash.clone());
     let branch_from = (repo.clone(), hash.clone());
     let tag = (repo.clone(), hash.clone());
@@ -796,8 +808,10 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
                                         ),
                                         "Copy Full Hash",
                                     ))
-                                    .child(details.map(|(author, timestamp)| {
-                                        author_age(author, timestamp, now())
+                                    .child(dynamic(move || {
+                                        details.get().map(|(author, timestamp)| {
+                                            author_age(author, timestamp, now())
+                                        })
                                     }))
                                     .child(dynamic(move || {
                                         commit_totals(ws, &totals_repo, &totals_hash)

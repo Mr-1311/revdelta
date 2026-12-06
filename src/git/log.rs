@@ -49,6 +49,12 @@ pub fn log(repo: &Path, skip: usize, limit: usize) -> Result<Vec<Commit>> {
     Ok(out.split('\0').filter_map(parse_commit).collect())
 }
 
+/// The commit `hash` names, on its own.
+pub fn commit(repo: &Path, hash: &str) -> Result<Option<Commit>> {
+    let out = run(repo, &["show", "-s", "-z", FORMAT, hash, "--"])?;
+    Ok(out.split('\0').find_map(parse_commit))
+}
+
 /// A commit of one file's history, and what it did to the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileCommit {

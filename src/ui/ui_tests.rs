@@ -3457,6 +3457,34 @@ fn the_stats_page_counts_what_is_not_committed_and_takes_any_range() {
 }
 
 #[test]
+fn a_commit_the_history_has_not_listed_names_its_author() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_as(&root, "Grace", "first");
+    let hash = git::run(&root, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let mut ui = open(&root);
+    let listed = hash.clone();
+    assert!(!ui.ws(move |ws| {
+        ws.history
+            .with_untracked(|h| h.iter().any(|c| c.hash == listed))
+    }));
+    let repo = root.clone();
+    ui.ws(move |ws| {
+        ws.open(Shown::Commit {
+            repo,
+            hash,
+            subject: "first".into(),
+            file: None,
+        })
+    });
+    ui.app.wait_for("text:Grace").unwrap();
+}
+
+#[test]
 fn a_late_line_history_gives_way_to_the_file_asked_for_since() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

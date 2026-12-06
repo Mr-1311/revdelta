@@ -474,6 +474,9 @@ pub struct Ws {
     pub commit_tag: Signal<String>,
     /// The remote operation in flight in each repository.
     pub syncing: Signal<HashMap<PathBuf, SyncKind>>,
+    /// How far each repository's fetch, pull or push has got, as git last
+    /// said; none until git says anything (while it connects).
+    pub sync_progress: Signal<HashMap<PathBuf, git::Progress>>,
     /// Fetch All is running.
     pub fetching_all: Signal<bool>,
     /// When each repository last fetched, pulled or pushed: from here, or
@@ -561,6 +564,7 @@ impl Ws {
             commit_tag_on: signal(false),
             commit_tag: signal(String::new()),
             syncing: signal(HashMap::new()),
+            sync_progress: signal(HashMap::new()),
             fetching_all: signal(false),
             last_fetch: signal(HashMap::new()),
             terminal_cwd: signal(None),
@@ -2154,12 +2158,26 @@ impl Ws {
         self.syncing.with(|syncing| syncing.get(repo).copied())
     }
 
+    /// What git last said of `repo`'s fetch, pull or push (tracked).
+    pub fn sync_step(self, repo: &Path) -> Option<git::Progress> {
+        self.sync_progress.with(|all| all.get(repo).cloned())
+    }
+
     /// When `repo` last fetched, pulled or pushed (tracked).
     pub fn last_fetched(self, repo: &Path) -> Option<SystemTime> {
         self.last_fetch.with(|last| last.get(repo).copied())
     }
 
     fn set_syncing(self, repo: &Path, kind: Option<SyncKind>) {
+        // A new sync starts with nothing said; a finished one has no more.
+        if self
+            .sync_progress
+            .with_untracked(|all| all.contains_key(repo))
+        {
+            self.sync_progress.update(|all| {
+                all.remove(repo);
+            });
+        }
         self.syncing.update(|syncing| match kind {
             Some(kind) => {
                 syncing.insert(repo.to_path_buf(), kind);
@@ -3022,24 +3040,36 @@ impl Ws {
         self.set_syncing(&path, Some(kind));
         let synced = path.clone();
         self.task(async move {
-            let result = Self::off(move || match kind {
-                SyncKind::Fetch => git::sync::fetch(&synced),
-                SyncKind::Pull => git::sync::pull(&synced),
-                SyncKind::Push => match branch {
-                    Some(branch) => {
-                        let upstream = if has_upstream {
-                            git::sync::Upstream::Tracking
-                        } else {
-                            git::sync::Upstream::Publish { remote: &remote }
-                        };
-                        git::sync::push(&synced, &branch, upstream)
-                    }
-                    None => Err(git::GitError {
-                        message: "Check out a branch before pushing.".into(),
-                    }),
-                },
-            })
-            .await;
+            let (sender, steps) = async_channel::unbounded::<git::Progress>();
+            let work = blocking(move || {
+                let progress = move |step| {
+                    sender.send_blocking(step).ok();
+                };
+                match kind {
+                    SyncKind::Fetch => git::sync::fetch(&synced, progress),
+                    SyncKind::Pull => git::sync::pull(&synced, progress),
+                    SyncKind::Push => match branch {
+                        Some(branch) => {
+                            let upstream = if has_upstream {
+                                git::sync::Upstream::Tracking
+                            } else {
+                                git::sync::Upstream::Publish { remote: &remote }
+                            };
+                            git::sync::push(&synced, &branch, upstream, progress)
+                        }
+                        None => Err(git::GitError {
+                            message: "Check out a branch before pushing.".into(),
+                        }),
+                    },
+                }
+            });
+            // The steps end when git does.
+            while let Ok(step) = steps.recv().await {
+                self.sync_progress.update(|all| {
+                    all.insert(path.clone(), step);
+                });
+            }
+            let result = work.await.expect("background work panicked");
             self.set_syncing(&path, None);
             match result {
                 Ok(()) => {
@@ -3097,7 +3127,7 @@ impl Ws {
                         break;
                     };
                     let fetched = path.clone();
-                    let result = Self::off(move || git::sync::fetch(&fetched)).await;
+                    let result = Self::off(move || git::sync::fetch(&fetched, |_| {})).await;
                     self.set_syncing(&path, None);
                     match result {
                         Ok(()) => self.fetched_now(&path),

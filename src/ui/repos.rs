@@ -564,19 +564,25 @@ fn standing_cell(ws: Ws, repo: &Repo, standing: &Standing, busy: Option<SyncKind
             .into_element()
     };
     if let Some(kind) = busy {
+        let verb = match kind {
+            SyncKind::Fetch => "Fetching…",
+            SyncKind::Pull => "Pulling…",
+            SyncKind::Push => "Pushing…",
+        };
+        let path = repo.path.clone();
         return view()
             .flex_row()
             .items_center()
             .gap_1()
-            .child(icon(Icon::LoaderCircle, 12.0, c("muted-foreground")))
-            .child(quiet(
-                match kind {
-                    SyncKind::Fetch => "Fetching…",
-                    SyncKind::Pull => "Pulling…",
-                    SyncKind::Push => "Pushing…",
-                }
-                .into(),
-            ))
+            .child(icon(Icon::LoaderCircle, 12.0, c("muted-foreground")).animate_spin())
+            .child(dynamic(move || {
+                // How far, once git says.
+                let percent = ws.sync_step(&path).and_then(|step| step.percent);
+                quiet(match percent {
+                    Some(percent) => format!("{verb} {percent}%"),
+                    None => verb.to_string(),
+                })
+            }))
             .into_element();
     }
     match standing {

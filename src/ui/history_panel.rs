@@ -1288,17 +1288,119 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
             format!("{upstream} is gone from the remote"),
         )
     });
+    let status_path = repo.path.clone();
     Some(
         view()
             .flex_row()
             .items_center()
-            .gap_0p5()
-            .p(px(2.0))
-            .rounded(px(7.0))
-            .bg(move || tok("secondary").opacity(0.6))
-            .child(warning)
-            .child(button(SyncKind::Fetch, Icon::RefreshCw, fetch))
-            .child(button(SyncKind::Pull, Icon::ArrowDownToLine, pull))
-            .child(button(SyncKind::Push, Icon::ArrowUpFromLine, push)),
+            .gap_2()
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .child(dynamic(move || sync_status(ws, &status_path)))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(move || tok("secondary").opacity(0.6))
+                    .child(warning)
+                    .child(button(SyncKind::Fetch, Icon::RefreshCw, fetch))
+                    .child(button(SyncKind::Pull, Icon::ArrowDownToLine, pull))
+                    .child(button(SyncKind::Push, Icon::ArrowUpFromLine, push)),
+            ),
     )
+}
+
+/// What a fetch, pull or push is up to, while it runs: "Pushing…" and,
+/// once git says, the step it is on, how far it has got, how much it has
+/// sent and how fast, over a bar of that step. Before git says anything it
+/// is reaching the remote (signing in, connecting).
+pub fn sync_status(ws: Ws, repo: &std::path::Path) -> Option<View> {
+    let kind = ws.sync_state(repo)?;
+    let step = ws.sync_step(repo);
+    let verb = match kind {
+        SyncKind::Fetch => "Fetching…",
+        SyncKind::Pull => "Pulling…",
+        SyncKind::Push => "Pushing…",
+    };
+    let (doing, detail, share) = match &step {
+        None => ("Connecting".to_string(), None, None),
+        Some(step) => (
+            match step.percent {
+                Some(percent) => format!("{} {percent}%", step.phase),
+                None => step.phase.clone(),
+            },
+            step.detail.clone(),
+            step.percent,
+        ),
+    };
+    let hint = match &detail {
+        Some(detail) => format!(
+            "{verb} {doing}
+{detail}"
+        ),
+        None => format!("{verb} {doing}"),
+    };
+    let bar = view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .h(px(2.0))
+        .bg(move || tok("muted-foreground").opacity(0.18))
+        .child(match share {
+            Some(share) => view()
+                .h_full()
+                .w(relative(f32::from(share) / 100.0))
+                .bg(c("row-active-border")),
+            // How far is unknown: the whole bar breathes.
+            None => view()
+                .h_full()
+                .w_full()
+                .bg(c("row-active-border"))
+                .opacity(0.5)
+                .animate_pulse(),
+        });
+    Some(tip(
+        view()
+            .relative()
+            .flex_row()
+            .items_center()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .gap_1p5()
+            .h(px(26.0))
+            .px_2()
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .bg(move || tok("secondary").opacity(0.6))
+            .test_id("sync-status")
+            .label(hint.clone())
+            .child(icon(Icon::LoaderCircle, 13.0, c("row-active-border")).animate_spin())
+            .child(
+                text(verb)
+                    .flex_none()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .child(
+                line(doing)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(c("muted-foreground")),
+            )
+            .child(detail.map(|detail| {
+                line(detail)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(c("muted-foreground"))
+            }))
+            .child(bar),
+        hint,
+    ))
 }

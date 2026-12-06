@@ -87,6 +87,133 @@ pub fn run_allowing(repo: &Path, args: &[&str], ok_codes: &[i32]) -> Result<Stri
     finish(out, ok_codes)
 }
 
+/// A step of the progress git reports on stderr under `--progress`, as
+/// `Writing objects:  45% (9/20), 1.20 MiB | 600.00 KiB/s`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// What git is doing: "Writing objects", "Receiving objects".
+    pub phase: String,
+    /// How far along it is, when git counts it.
+    pub percent: Option<u8>,
+    /// What git adds after the count: how much it moved and how fast.
+    pub detail: Option<String>,
+}
+
+/// Reads one line of git's progress, `None` for anything else (an error,
+/// a hint, a remote's message). A remote's own progress (`remote: …`)
+/// counts as progress too.
+pub(crate) fn parse_progress(line: &str) -> Option<Progress> {
+    let line = line.trim();
+    let line = line.strip_prefix("remote:").map(str::trim).unwrap_or(line);
+    let (phase, rest) = line.split_once(": ")?;
+    // A phase is a few words, capitalized: "fatal: …" and "error: …" are not.
+    let words_only = phase
+        .chars()
+        .all(|ch| ch.is_ascii_alphabetic() || ch == ' ');
+    if !words_only || !phase.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let after = &rest[digits..];
+    if let Some(after) = after.strip_prefix('%') {
+        // `45% (9/20)`, then perhaps `, 1.20 MiB | 600.00 KiB/s`, `, done.`
+        let percent = rest[..digits].parse::<u8>().ok()?.min(100);
+        let tail = after.split_once(')').map(|(_, tail)| tail).unwrap_or("");
+        let detail = tail
+            .trim()
+            .trim_start_matches(',')
+            .trim()
+            .trim_end_matches("done.")
+            .trim()
+            .trim_end_matches(',')
+            .trim();
+        return Some(Progress {
+            phase: phase.to_string(),
+            percent: Some(percent),
+            detail: (!detail.is_empty()).then(|| detail.to_string()),
+        });
+    }
+    // `Enumerating objects: 6, done.`: a count, but no share of a whole.
+    (after.starts_with(',') || after.is_empty()).then(|| Progress {
+        phase: phase.to_string(),
+        percent: None,
+        detail: None,
+    })
+}
+
+/// Runs git in `repo` with `--progress` among `args`, handing `progress`
+/// each new step as git reports it. git rewrites its progress lines in
+/// place (`\r`), so stderr is read as it comes, not line by line; what is
+/// not progress is kept for the error.
+pub(crate) fn run_progress(
+    repo: &Path,
+    args: &[&str],
+    mut progress: impl FnMut(Progress),
+) -> Result<()> {
+    use std::io::Read;
+
+    let mut child = command(repo, args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    let mut stderr = child.stderr.take().expect("piped");
+    let mut said: Vec<String> = Vec::new();
+    let mut last: Option<Progress> = None;
+    let mut line: Vec<u8> = Vec::new();
+    let mut take = |line: &mut Vec<u8>| {
+        let text = String::from_utf8_lossy(line).replace("\x1b[K", "");
+        line.clear();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        match parse_progress(text) {
+            Some(step) => {
+                if last.as_ref() != Some(&step) {
+                    progress(step.clone());
+                    last = Some(step);
+                }
+            }
+            // How git packed what it sent says nothing of what went wrong.
+            None if text.starts_with("Delta compression") || text.starts_with("Total ") => {}
+            None => said.push(text.to_string()),
+        }
+    };
+    let mut buf = [0u8; 4096];
+    loop {
+        let read = match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(spawn_error(err)),
+        };
+        for &byte in &buf[..read] {
+            if byte == b'\r' || byte == b'\n' {
+                take(&mut line);
+            } else {
+                line.push(byte);
+            }
+        }
+    }
+    take(&mut line);
+    let status = child.wait().map_err(spawn_error)?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(GitError {
+        message: if said.is_empty() {
+            format!("git {} failed ({status})", args.first().unwrap_or(&""))
+        } else {
+            said.join("\n")
+        },
+    })
+}
+
 /// Runs git in `repo` and hands each line of stdout (without its newline)
 /// to `line` as it comes, for output too long to hold whole (the history
 /// of a big repository). `line` returning false stops git there.

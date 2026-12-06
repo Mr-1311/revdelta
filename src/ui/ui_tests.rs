@@ -2718,6 +2718,70 @@ fn fetch_all_fetches_every_repository_a_few_at_a_time() {
 }
 
 #[test]
+fn a_push_says_how_far_it_has_got() {
+    let (dir, remote) = with_remote();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root, "b.txt", "b
+",
+    );
+    commit_all(&root, "two");
+    let mut ui = open(&root);
+    ui.app.wait_for("text:Push 1").unwrap();
+    assert!(!ui.app.screen().shows("id:sync-status"));
+
+    // While git reaches the remote it has nothing to say yet.
+    let repo = root.clone();
+    ui.ws(move |ws| {
+        ws.syncing.update(|all| {
+            all.insert(repo, super::state::SyncKind::Push);
+        })
+    });
+    ui.app.wait_for("id:sync-status >> text:Pushing…").unwrap();
+    ui.app
+        .wait_for("id:sync-status >> text:Connecting")
+        .unwrap();
+
+    // Then the step it is on, how far, and how much it has sent how fast.
+    let repo = root.clone();
+    ui.ws(move |ws| {
+        ws.sync_progress.update(|all| {
+            all.insert(
+                repo,
+                git::Progress {
+                    phase: "Writing objects".into(),
+                    percent: Some(45),
+                    detail: Some("1.20 MiB | 600.00 KiB/s".into()),
+                },
+            );
+        })
+    });
+    ui.app
+        .wait_for("id:sync-status >> text:Writing objects 45%")
+        .unwrap();
+    ui.app
+        .wait_for("id:sync-status >> text:1.20 MiB | 600.00 KiB/s")
+        .unwrap();
+    ui.ws(|ws| {
+        batch(|| {
+            ws.syncing.set(Default::default());
+            ws.sync_progress.set(Default::default());
+        })
+    });
+    ui.app.wait_for_gone("id:sync-status", PATIENCE).unwrap();
+
+    // A real push leaves nothing behind once it is done.
+    ui.ws(|ws| ws.sync(super::state::SyncKind::Push));
+    ui.until("the push is done", |ws| {
+        ws.syncing.with(|all| all.is_empty()) && ws.repos.with(|r| r[0].status.ahead == 0)
+    });
+    assert!(has_toast(&mut ui, "Pushed main to origin"));
+    assert!(ui.ws(|ws| ws.sync_progress.with_untracked(|all| all.is_empty())));
+    assert!(has_ref(remote.path(), "refs/heads/main"));
+    ui.app.wait_for_gone("id:sync-status", PATIENCE).unwrap();
+}
+
+#[test]
 fn a_branch_without_upstream_offers_to_publish() {
     let (dir, remote) = with_remote();
     let root = dir.path().canonicalize().unwrap();

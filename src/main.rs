@@ -19,7 +19,8 @@ fn main() -> impl std::process::Termination {
     env_logger::init();
     let open = std::env::args_os()
         .nth(1)
-        .and_then(|path| std::fs::canonicalize(path).ok());
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .map(revdelta::app::plain_path);
     // A store of its own (screenshots, trying things out) instead of the
     // user's.
     let store_path = std::env::var_os("REVDELTA_STORE")

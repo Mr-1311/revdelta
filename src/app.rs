@@ -227,6 +227,22 @@ pub fn load_repo(
     }
 }
 
+/// `path` without the `\\?\` that Windows' `canonicalize` puts in front:
+/// `C:\work\app`, as the folder picker and Explorer give it, so the same
+/// folder is one project however it was opened.
+pub fn plain_path(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// A program from `PATH`, or from where package managers put it: apps
 /// opened from the Finder do not get the shell's `PATH`.
 pub fn find_program(name: &str) -> Option<PathBuf> {
@@ -316,7 +332,26 @@ where
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{full_date_in, is_markdown, matches_filter, relative_time, tab_titles, tilde_path};
+    use super::{
+        full_date_in, is_markdown, matches_filter, plain_path, relative_time, tab_titles,
+        tilde_path,
+    };
+
+    #[test]
+    fn verbatim_prefixes_come_off() {
+        let plain = |path: &str| plain_path(PathBuf::from(path));
+        assert_eq!(plain(r"\\?\C:\work\app"), PathBuf::from(r"C:\work\app"));
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\app"),
+            PathBuf::from(r"\\server\share\app")
+        );
+        // Only a drive or a share: other verbatim paths need the prefix.
+        assert_eq!(
+            plain(r"\\?\Volume{1234}\app"),
+            PathBuf::from(r"\\?\Volume{1234}\app")
+        );
+        assert_eq!(plain("/home/me/app"), PathBuf::from("/home/me/app"));
+    }
 
     #[test]
     fn tabs_of_the_same_name_show_their_parents() {

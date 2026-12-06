@@ -142,6 +142,68 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_names_not_patterns() {
+        let dir = repo();
+        let root = dir.path();
+        write(
+            root, "a.txt", "one
+",
+        );
+        write(
+            root, "[ab].txt", "one
+",
+        );
+        commit_all(root, "init");
+        write(
+            root, "a.txt", "two
+",
+        );
+        write(
+            root, "[ab].txt", "two
+",
+        );
+        write(
+            root, "a1.log", "x
+",
+        );
+        write(
+            root, "a[1].log", "x
+",
+        );
+
+        let kinds = |root: &Path| {
+            let mut kinds: Vec<_> = status(root)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| (e.path, e.staged, e.unstaged))
+                .collect();
+            kinds.sort_by(|a, b| a.0.cmp(&b.0));
+            kinds
+        };
+        stage(root, &["[ab].txt"]).unwrap();
+        let modified = Some(ChangeKind::Modified);
+        let untracked = Some(ChangeKind::Untracked);
+        assert_eq!(
+            kinds(root),
+            [
+                ("[ab].txt".to_string(), modified, None),
+                ("a.txt".to_string(), None, modified),
+                ("a1.log".to_string(), None, untracked),
+                ("a[1].log".to_string(), None, untracked),
+            ]
+        );
+        unstage(root, &["[ab].txt"]).unwrap();
+        stage(root, &["a.txt"]).unwrap();
+        unstage(root, &["[ab].txt"]).unwrap();
+        assert_eq!(kinds(root)[1], ("a.txt".to_string(), modified, None));
+
+        discard_untracked(root, &["a[1].log"]).unwrap();
+        assert!(root.join("a1.log").exists());
+        assert!(!root.join("a[1].log").exists());
+    }
+
+    #[test]
     fn several_paths_in_one_call() {
         let dir = repo();
         let root = dir.path();

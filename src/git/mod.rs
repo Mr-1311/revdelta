@@ -42,6 +42,9 @@ fn command(repo: &Path, args: &[&str]) -> Command {
         // Paths come back verbatim instead of octal-escaped.
         .args(["-c", "core.quotePath=false"])
         .args(args)
+        // A path is a file's name, never a pattern: discarding `a[1].log`
+        // must not delete `a1.log` too.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         // Never block on a credential or editor prompt we cannot show.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")

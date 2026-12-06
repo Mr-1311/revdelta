@@ -3410,6 +3410,34 @@ fn the_stats_page_counts_what_is_not_committed_and_takes_any_range() {
 }
 
 #[test]
+fn a_late_line_history_gives_way_to_the_file_asked_for_since() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\ntwo\n");
+    write(&root, "b.txt", "one\n");
+    commit_all(&root, "init");
+    let mut ui = open(&root);
+    let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+    test_hook::HELD.lock().unwrap().insert(root.clone());
+    ui.ws(move |ws| ws.show_line_history(a, (1, 2)));
+    // While git still reads a.txt's lines, b.txt's whole history is asked for.
+    ui.ws(move |ws| ws.show_file_history(b));
+    test_hook::HELD.lock().unwrap().remove(&root);
+    ui.until("b.txt's history lists", |ws| {
+        ws.history.with(|h| !h.is_empty())
+    });
+    // Give the late answer its chance to land.
+    ui.app.idle(Duration::from_millis(300)).ok();
+    let scope = ui.ws(|ws| {
+        (
+            ws.history_file.get_untracked(),
+            ws.history_lines.with_untracked(Option::is_some),
+        )
+    });
+    assert_eq!(scope, (Some((root.clone(), "b.txt".to_string())), false));
+}
+
+#[test]
 fn the_file_change_link_comes_back_to_where_the_caret_is_now() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

@@ -363,6 +363,8 @@ struct Generations {
     history: u64,
     load: u64,
     commit_files: u64,
+    /// Which file (and lines) the history is of.
+    scope: u64,
 }
 
 /// The files a commit changed, as the history lists them under it.
@@ -2145,6 +2147,7 @@ impl Ws {
             .history_file
             .with_untracked(|file| file.as_ref().is_some_and(|(of, _)| of != repo))
         {
+            self.rescope();
             self.history_file.set(None);
             self.history_lines.set(None);
             self.history_changes.set(HashMap::new());
@@ -2357,9 +2360,19 @@ impl Ws {
             return;
         };
         self.set_active_repo(repo.clone());
+        let generation = self.rescope();
         self.task(async move {
             let (read_repo, read_rel) = (repo.clone(), rel.clone());
-            let head = Self::off(move || git::log::head_lines(&read_repo, &read_rel, shown)).await;
+            let head = Self::off(move || {
+                #[cfg(test)]
+                super::workspace::test_hook::wait_while_held(&read_repo);
+                git::log::head_lines(&read_repo, &read_rel, shown)
+            })
+            .await;
+            // Another file's history, or none, was asked for meanwhile.
+            if self.gens.with(|g| g.scope) != generation {
+                return;
+            }
             match head {
                 Ok(head) => self.scope_history(repo, rel, Some(LineScope { shown, head })),
                 Err(err) => self.error.set(Some(err.message.into())),
@@ -2369,6 +2382,7 @@ impl Ws {
 
     /// Lists the history of `rel` (of `lines` of it) in `repo`.
     fn scope_history(self, repo: PathBuf, rel: String, lines: Option<LineScope>) {
+        self.rescope();
         batch(|| {
             self.history_lines.set(lines);
             self.history_file.set(Some((repo, rel)));
@@ -2383,8 +2397,18 @@ impl Ws {
         }
     }
 
+    /// Starts a new choice of what the history is of; work still running
+    /// for an earlier one sees the generation it began with is gone.
+    fn rescope(self) -> u64 {
+        self.gens.with(|g| {
+            g.scope += 1;
+            g.scope
+        })
+    }
+
     /// Lists the whole repository's history again.
     pub fn clear_file_history(self) {
+        self.rescope();
         if self.history_file.with_untracked(Option::is_none) {
             return;
         }

@@ -269,18 +269,23 @@ fn document(text: &str, folder: &Path) -> Document {
 
 /// Makes the `src` of every image in `value` (a document as JSON) a path
 /// in `folder` when it is relative: not a URL, a `data:` URI or a path
-/// from the root.
+/// from the root. An image on another machine's share is dropped.
 fn resolve_images(value: &mut serde_json::Value, folder: &Path) {
     match value {
         serde_json::Value::Object(map) => {
             if map.get("type").and_then(|t| t.as_str()) == Some("image")
                 && let Some(serde_json::Value::String(src)) = map.get_mut("src")
-                && !src.is_empty()
-                && !src.contains(':')
-                && !src.starts_with('/')
-                && !src.starts_with('#')
             {
-                *src = folder.join(&*src).display().to_string();
+                if !src.is_empty()
+                    && !src.contains(':')
+                    && !src.starts_with('/')
+                    && !src.starts_with('#')
+                {
+                    *src = folder.join(&*src).display().to_string();
+                }
+                if on_a_share(src) {
+                    src.clear();
+                }
             }
             for child in map.values_mut() {
                 resolve_images(child, folder);
@@ -293,6 +298,58 @@ fn resolve_images(value: &mut serde_json::Value, folder: &Path) {
         }
         _ => {}
     }
+}
+
+/// Whether an image's `src` names a file on another machine: a UNC path
+/// (`\host\share`, `//host/share`) or a `file:` URL with a host. Windows
+/// signs in to such a share with the user's account, so a README opened in
+/// the preview could hand their password's hash to whoever runs the host.
+fn on_a_share(src: &str) -> bool {
+    let src = percent_decoded(src.trim());
+    let unc = |path: &str| {
+        let mut start = path.chars().take(2);
+        start.all(|c| c == '/' || c == '\\') && path.chars().count() > 2
+    };
+    if unc(&src) {
+        return true;
+    }
+    let Some(rest) = src
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .map(|_| &src[5..])
+    else {
+        return false;
+    };
+    let Some(after) = rest.strip_prefix("//").or_else(|| rest.strip_prefix(r"\\")) else {
+        return unc(rest);
+    };
+    let end = after.find(['/', '\\']).unwrap_or(after.len());
+    let (host, path) = after.split_at(end);
+    !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) || unc(path)
+}
+
+/// `text` with its `%XX` escapes read as the bytes they stand for.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The preview's look, the rich editor's.
@@ -398,6 +455,38 @@ mod tests {
         let json = serde_json::to_string(&document).unwrap();
         assert!(json.contains(r#""name":"frontmatter""#), "{json}");
         assert!(!json.contains(r#""type":"rule""#), "{json}");
+    }
+
+    #[test]
+    fn images_on_other_machines_are_dropped() {
+        for shared in [
+            "file://attacker/share/x.png",
+            "FILE://attacker/x.png",
+            "file:////attacker/share/x.png",
+            "file://localhost//attacker/x.png",
+            "file://%61ttacker/x.png",
+            "file:///%2F%2Fattacker/x.png",
+            r"\\attacker\share\x.png",
+            "//attacker/share/x.png",
+            r"/\attacker\x.png",
+        ] {
+            assert!(on_a_share(shared), "{shared}");
+            let source = format!("<img src=\"{shared}\">\n");
+            let json = serde_json::to_string(&document(&source, Path::new("/repo"))).unwrap();
+            assert!(!json.contains("attacker"), "{shared}: {json}");
+        }
+        for local in [
+            "file:///C:/Users/a.png",
+            "file://localhost/D:/x.png",
+            "file:///home/me/a.png",
+            r"C:\Users\a.png",
+            "/abs/c.png",
+            "img/a.png",
+            "https://example.com/b.png",
+            "data:image/png;base64,AAAA",
+        ] {
+            assert!(!on_a_share(local), "{local}");
+        }
     }
 
     #[test]

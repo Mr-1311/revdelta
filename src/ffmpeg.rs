@@ -45,9 +45,12 @@ impl Probe {
 }
 
 pub fn probe(file: &Path) -> Result<Probe, String> {
-    let ffprobe = find_program("ffprobe").ok_or("ffprobe was not found next to ffmpeg.")?;
+    let ffprobe =
+        find_program("ffprobe").ok_or("ffprobe is not installed (it comes with ffmpeg).")?;
     let out = background_command(ffprobe)
-        .args(["-v", "error", "-show_entries"])
+        .args(["-v", "error"])
+        .args(LOCAL_ONLY)
+        .arg("-show_entries")
         .arg("stream=codec_type,codec_name,width,height,avg_frame_rate:format=duration")
         .args(["-of", "default=noprint_wrappers=1"])
         .arg(file)
@@ -55,10 +58,20 @@ pub fn probe(file: &Path) -> Result<Probe, String> {
         .output()
         .map_err(|err| format!("could not run ffprobe: {err}"))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let message = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            format!("ffprobe could not read this file ({}).", out.status)
+        } else {
+            message
+        });
     }
     parse_probe(&String::from_utf8_lossy(&out.stdout))
 }
+
+/// ffmpeg reads only local files for a video: a file that is really a
+/// playlist (it goes by what a file holds, not its name) cannot make it
+/// reach out to the network.
+const LOCAL_ONLY: [&str; 2] = ["-protocol_whitelist", "file"];
 
 fn parse_probe(text: &str) -> Result<Probe, String> {
     let mut probe = Probe {
@@ -145,12 +158,17 @@ pub fn to_mp4(
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     }
-    // Written aside and moved in place, so a stopped run leaves no half file.
-    let partial = out.with_extension("partial.mp4");
+    // Written aside and moved in place, so a stopped run leaves no half
+    // file; a name of its own, as another tab may convert the same video.
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run_id = RUNS.fetch_add(1, Ordering::Relaxed);
+    let partial = out.with_extension(format!("{}-{run_id}.partial.mp4", std::process::id()));
     let run = |args: &[&str], step: &dyn Fn(Option<f32>)| -> Result<(), String> {
         let mut command = background_command(&ffmpeg);
         command
-            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(LOCAL_ONLY)
+            .arg("-i")
             .arg(file)
             .args(args)
             .args(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"])

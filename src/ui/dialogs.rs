@@ -12,7 +12,7 @@ use super::kit::{
     modal, sub,
 };
 use super::state::{Dialog, RemoteFormKind, Ws};
-use super::workspace::{menu_button, open_externally};
+use super::workspace::menu_button;
 use crate::app::display_name;
 use crate::git;
 use crate::github::{self, Cli, License, NewRepo};
@@ -648,8 +648,8 @@ pub fn remote_menu(ws: Ws) -> Option<AnyElement> {
     }))
 }
 
-/// Opens a web page in the browser.
+/// Opens a web page in the browser. The platform checks it is a URL, not a
+/// file or a program to run, and no shell reads it.
 fn open_url(url: impl Into<String>) {
-    let url = url.into();
-    open_externally(std::path::Path::new(&url));
+    drop(nsh_core::element::open_url(url));
 }

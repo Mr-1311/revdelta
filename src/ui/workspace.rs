@@ -353,43 +353,14 @@ pub fn reveal_label() -> &'static str {
 
 /// Shows `path` selected in the system's file manager.
 pub fn reveal(path: &Path) {
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open")
-            .arg("-R")
-            .arg(&path)
-            .status();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .status();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let folder = if path.is_dir() {
-                path.clone()
-            } else {
-                path.parent().map(Path::to_path_buf).unwrap_or(path.clone())
-            };
-            let _ = std::process::Command::new("xdg-open").arg(folder).status();
-        }
-    });
+    drop(nsh_core::element::reveal_path(path));
 }
 
-/// Opens `path` in the app the system uses for it.
+/// Opens `path` in the app the system uses for it. The platform opens it as
+/// a file (`ShellExecuteW` on Windows), with no shell between: a name like
+/// `a&calc&.webm` in a repository is a name, never a command to run.
 pub fn open_externally(path: &Path) {
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&path).status();
-        #[cfg(target_os = "windows")]
-        let _ = crate::app::background_command("cmd")
-            .args(["/C", "start", ""])
-            .arg(&path)
-            .status();
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let _ = std::process::Command::new("xdg-open").arg(&path).status();
-    });
+    drop(nsh_core::element::open_path(path));
 }
 
 // --- Sidebar ------------------------------------------------------------------

@@ -512,6 +512,68 @@ fn clicking_a_changed_file_shows_its_diff() {
 }
 
 #[test]
+fn files_and_pages_open_through_the_platform_never_a_shell() {
+    use nsh_core::file_dialog::FileRequest;
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    // `cmd /c start` would have run `calc` for this name.
+    let name = "clip&calc&.txt";
+    write(
+        &root, name, "x
+",
+    );
+    commit_all(&root, "init");
+    write(
+        &root, name, "y
+",
+    );
+    git::run(
+        &root,
+        &["remote", "add", "origin", "https://example.com/me/app.git"],
+    )
+    .unwrap();
+    let mut ui = open(&root);
+    ui.app.on_pick_paths(Vec::new()).unwrap();
+
+    let row = format!("id:change-u-{name}");
+    let file = root.join(name);
+    for (choice, request) in [
+        ("Open with Default App", FileRequest::OpenPath(file.clone())),
+        (
+            super::workspace::reveal_label(),
+            FileRequest::RevealPath(file.clone()),
+        ),
+    ] {
+        ui.app.wait_for(&row).unwrap();
+        ui.app.right_click(&row).unwrap();
+        ui.press(&format!("text:{choice}"));
+        let deadline = Instant::now() + PATIENCE;
+        while !ui.app.screen().file_requests().contains(&request) {
+            assert!(
+                Instant::now() < deadline,
+                "{choice} never reached the platform"
+            );
+            ui.app.idle(Duration::from_millis(20)).ok();
+        }
+    }
+
+    // The remote's button, then its submenu.
+    ui.press("text:origin");
+    ui.app.wait_for("text:origin >> nth=1").unwrap();
+    ui.press("text:origin >> nth=1");
+    ui.press("text:Open in Browser");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.app.screen().opened_urls().is_empty() {
+        assert!(Instant::now() < deadline, "the page was never opened");
+        ui.app.idle(Duration::from_millis(20)).ok();
+    }
+    assert_eq!(
+        ui.app.screen().opened_urls(),
+        ["https://example.com/me/app"]
+    );
+}
+
+#[test]
 fn folder_of_repos_lists_each_and_remembers_project() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

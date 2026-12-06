@@ -109,6 +109,18 @@ mod tests {
     use crate::git::testing::{commit_all, repo, write};
 
     #[test]
+    fn git_says_why_it_stopped_reading() {
+        let dir = repo();
+        write(dir.path(), "a.txt", "one\n");
+        commit_all(dir.path(), "init");
+        // Far more than a pipe holds, for a file git cannot blame.
+        let contents = "line\n".repeat(200_000);
+        let err = blame(dir.path(), "nowhere.txt", Some(&contents)).unwrap_err();
+        assert!(!err.message.contains("could not run git"), "{err}");
+        assert!(err.message.contains("nowhere.txt"), "{err}");
+    }
+
+    #[test]
     fn blames_committed_and_edited_lines() {
         let dir = repo();
         let root = dir.path();

@@ -332,10 +332,15 @@ pub fn run_with_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String>
         .stderr(Stdio::piped())
         .spawn()
         .map_err(spawn_error)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).map_err(spawn_error)?;
-    }
-    finish(child.wait_with_output().map_err(spawn_error)?, &[0])
+    // Git may stop reading early, on an error it explains on stderr: its
+    // own message says more than the pipe closing.
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
+    let output = finish(child.wait_with_output().map_err(spawn_error)?, &[0])?;
+    written.map_err(spawn_error)?;
+    Ok(output)
 }
 
 #[cfg(test)]

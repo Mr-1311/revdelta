@@ -2532,6 +2532,22 @@ impl Ws {
             .clone()
             .filter(|branch| upstream.as_deref() == Some(&format!("{remote}/{branch}")));
         let path = repo.path;
+        // One remote operation at a time: its end would clear another's.
+        let busy = move |path: &Path| {
+            let busy = self
+                .syncing
+                .with_untracked(|syncing| syncing.contains_key(path));
+            if busy {
+                self.error.set(Some(
+                    self.about(path, "Wait until the fetch, pull or push running ends.")
+                        .into(),
+                ));
+            }
+            busy
+        };
+        if busy(&path) {
+            return;
+        }
         self.task(async move {
             let ahead = match upstream.filter(|_| branch.is_some()) {
                 Some(upstream) => {
@@ -2560,6 +2576,9 @@ impl Ws {
                 .await
             {
                 self.toasts.push(format!("{name} was not pushed"));
+                return;
+            }
+            if busy(&path) {
                 return;
             }
             let done = self.about(&path, format!("Pushed {name} to {remote}"));

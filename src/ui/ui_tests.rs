@@ -2520,6 +2520,39 @@ fn sub_repo_with_remote(root: &Path, remotes: &Path, name: &str) -> PathBuf {
     path
 }
 
+#[test]
+fn a_tag_waits_for_the_sync_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let remotes = tempfile::tempdir().unwrap();
+    let alpha = sub_repo_with_remote(&root, remotes.path(), "alpha");
+    git::run(&alpha, &["tag", "v1"]).unwrap();
+    let mut ui = open(&root);
+    let a = alpha.clone();
+    ui.ws(move |ws| {
+        ws.syncing
+            .update(|s| _ = s.insert(a, super::state::SyncKind::Fetch))
+    });
+    let a = alpha.clone();
+    ui.ws(move |ws| ws.push_tag(a, "v1".into()));
+    ui.until("the push is refused", |ws| ws.error.with(Option::is_some));
+    // The fetch still runs, as far as the app knows.
+    let a = alpha.clone();
+    assert_eq!(
+        ui.ws(move |ws| untracked(|| ws.sync_state(&a))),
+        Some(super::state::SyncKind::Fetch)
+    );
+    // Once it ends, the tag goes.
+    ui.ws(|ws| ws.syncing.update(|s| s.clear()));
+    let a = alpha.clone();
+    ui.ws(move |ws| ws.push_tag(a, "v1".into()));
+    ui.until("the tag is pushed", |ws| {
+        ws.toasts.messages().iter().any(|m| m.contains("Pushed v1"))
+    });
+    let bare = remotes.path().join("alpha.git");
+    assert!(git::run(&bare, &["rev-parse", "-q", "--verify", "refs/tags/v1"]).is_ok());
+}
+
 /// A commit pushed to `name`'s remote from a clone of it elsewhere, which
 /// the repository of that name then falls behind once it fetches.
 fn commit_upstream(remotes: &Path, name: &str) {

@@ -129,13 +129,26 @@ pub fn merge(repo: &Path, other: &str) -> Result<Outcome> {
         return Ok(Outcome::UpToDate);
     }
     let before = head(repo);
+    let target = run(
+        repo,
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("{other}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .map(|out| out.trim().to_string());
     match run(repo, &["merge", "--no-edit", other]) {
         Ok(_) => {
-            let merged = run(repo, &["rev-parse", "-q", "--verify", "HEAD^2"]).is_ok();
+            // A merge commit is new, so HEAD landing on `other` itself is a
+            // fast-forward, even when `other` is a merge commit.
+            let after = head(repo);
             Ok(match () {
-                _ if merged => Outcome::Merged,
-                _ if head(repo) == before => Outcome::UpToDate,
-                _ => Outcome::FastForward,
+                _ if after == before => Outcome::UpToDate,
+                _ if after.is_some() && after == target => Outcome::FastForward,
+                _ => Outcome::Merged,
             })
         }
         // A merge that stopped on conflicts fails but leaves MERGE_HEAD:
@@ -247,6 +260,20 @@ mod tests {
         commit_all(root, "feature's");
         run(root, &["switch", "-q", "main"]).unwrap();
         assert_eq!(merge(root, "feature").unwrap(), Outcome::FastForward);
+    }
+
+    #[test]
+    fn fast_forwarding_onto_a_merge_is_a_fast_forward() {
+        let dir = repo();
+        let root = dir.path();
+        // `feature` ends in a merge of main's latest commit.
+        diverged(root, false);
+        run(root, &["switch", "-q", "feature"]).unwrap();
+        run(root, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        run(root, &["switch", "-q", "main"]).unwrap();
+        assert_eq!(merge(root, "feature").unwrap(), Outcome::FastForward);
+        let tip = |rev: &str| run(root, &["rev-parse", rev]).unwrap();
+        assert_eq!(tip("HEAD"), tip("feature"));
     }
 
     #[test]

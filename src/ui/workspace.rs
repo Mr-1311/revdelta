@@ -1550,6 +1550,18 @@ pub(crate) mod test_hook {
         }
     }
 
+    /// Projects whose searches take this long, as a big project's would.
+    pub static SLOW: LazyLock<Mutex<HashMap<PathBuf, std::time::Duration>>> =
+        LazyLock::new(Default::default);
+
+    /// Takes as long as a test asked `path`'s work to take.
+    pub fn take_time(path: &Path) {
+        let wait = SLOW.lock().unwrap().get(path).copied();
+        if let Some(wait) = wait {
+            std::thread::sleep(wait);
+        }
+    }
+
     pub static JOBS: LazyLock<Mutex<HashMap<PathBuf, async_channel::Sender<Job>>>> =
         LazyLock::new(Default::default);
 

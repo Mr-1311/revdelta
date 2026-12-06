@@ -331,6 +331,8 @@ pub struct SearchState {
     pub field: ElementRef,
     cancel: Stored<Arc<AtomicBool>>,
     generation: Stored<u64>,
+    /// Files changed while the search ran: it runs again once it is done.
+    stale: Stored<bool>,
 }
 
 /// A dialog over the window.
@@ -588,6 +590,7 @@ impl Ws {
                 field: element_ref(),
                 cancel: stored(Arc::new(AtomicBool::new(false))),
                 generation: stored(0),
+                stale: stored(false),
             },
             find: super::find_bar::FindState::new(),
             stats: super::stats_panel::StatsState::new(),
@@ -704,11 +707,17 @@ impl Ws {
             return;
         }
         self.tree.update(FileTree::reload);
-        // Saved edits and new files show up in the results.
+        // Saved edits and new files show up in the results. A search
+        // running is not started over, or files changing faster than it
+        // ends would keep it from ever ending: it runs again after.
         if self.tab.get_untracked() == Tab::Search
             && self.search.searched.with_untracked(Option::is_some)
         {
-            self.schedule_search(false);
+            if self.search.running.get_untracked() {
+                self.search.stale.with(|stale| *stale = true);
+            } else {
+                self.schedule_search(false);
+            }
         }
         let Some(scope) = scope else {
             return;
@@ -3327,6 +3336,7 @@ impl Ws {
     /// user is still typing.
     pub fn schedule_search(self, debounce: bool) {
         let search = self.search;
+        search.stale.with(|stale| *stale = false);
         let generation = search.generation.with(|g| {
             *g += 1;
             *g
@@ -3365,9 +3375,12 @@ impl Ws {
                 }
             }
             let asked = query.clone();
-            let result =
-                Self::off(move || search::search_under(&project, &under, &asked, options, &cancel))
-                    .await;
+            let result = Self::off(move || {
+                #[cfg(test)]
+                super::workspace::test_hook::take_time(&project);
+                search::search_under(&project, &under, &asked, options, &cancel)
+            })
+            .await;
             if search.generation.with(|g| *g) != generation {
                 return;
             }
@@ -3403,6 +3416,9 @@ impl Ws {
                     search.active.set(None);
                 }
             });
+            if search.stale.with(std::mem::take) {
+                self.schedule_search(false);
+            }
         });
     }
 

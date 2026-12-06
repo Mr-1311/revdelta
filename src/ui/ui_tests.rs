@@ -1329,6 +1329,36 @@ fn a_pushed_commit_tagged_later_needs_no_question() {
 }
 
 #[test]
+fn a_search_ends_though_files_keep_changing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "notes.md", "say hello\n");
+    let mut ui = open(&root);
+    ui.key("mod+f");
+    ui.type_into("id:search-field", "hello");
+    ui.until("the first results come", |ws| {
+        ws.search.results.with(|r| r.files.len() == 1)
+    });
+    // A big project's search, and files changing faster than it ends.
+    test_hook::SLOW
+        .lock()
+        .unwrap()
+        .insert(root.clone(), Duration::from_millis(200));
+    write(&root, "more.md", "hello again\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        ui.ws(|ws| ws.refresh_status());
+        let done = ui.ws(|ws| ws.search.results.with_untracked(|r| r.files.len() == 2));
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the search never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    test_hook::SLOW.lock().unwrap().remove(&root);
+}
+
+#[test]
 fn searching_names_and_text_and_stepping_through() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

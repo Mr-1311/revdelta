@@ -28,9 +28,18 @@ pub fn unstaged(repo: &Path, path: &str, context: Context) -> Result<String> {
     run(repo, &["diff", context.flag(), "--", path])
 }
 
-/// Index against HEAD.
-pub fn staged(repo: &Path, path: &str, context: Context) -> Result<String> {
-    run(repo, &["diff", "--cached", context.flag(), "--", path])
+/// Index against HEAD. A file staged as renamed names its old path too,
+/// so the rename is found.
+pub fn staged(
+    repo: &Path,
+    path: &str,
+    orig_path: Option<&str>,
+    context: Context,
+) -> Result<String> {
+    let mut args = vec!["diff", "--cached", "-M", context.flag(), "--"];
+    args.extend(orig_path);
+    args.push(path);
+    run(repo, &args)
 }
 
 /// An untracked file, shown as entirely added.
@@ -81,10 +90,51 @@ mod tests {
         run(root, &["add", "a.txt"]).unwrap();
         write(root, "a.txt", "three\n");
 
-        let staged = staged(root, "a.txt", Context::Hunks).unwrap();
+        let staged = staged(root, "a.txt", None, Context::Hunks).unwrap();
         assert!(staged.contains("-one") && staged.contains("+two"));
         let unstaged = unstaged(root, "a.txt", Context::Hunks).unwrap();
         assert!(unstaged.contains("-two") && unstaged.contains("+three"));
+    }
+
+    #[test]
+    fn a_staged_rename_is_a_rename() {
+        let dir = repo();
+        let root = dir.path();
+        let text: String = (1..=20)
+            .map(|n| {
+                format!(
+                    "line {n}
+"
+                )
+            })
+            .collect();
+        write(root, "old.txt", &text);
+        commit_all(root, "init");
+        run(root, &["mv", "old.txt", "new.txt"]).unwrap();
+        write(
+            root,
+            "new.txt",
+            &text.replace(
+                "line 7
+",
+                "line seven
+",
+            ),
+        );
+        run(root, &["add", "new.txt"]).unwrap();
+
+        let patch = staged(root, "new.txt", Some("old.txt"), Context::Hunks).unwrap();
+        assert!(patch.contains("rename from old.txt"), "{patch}");
+        assert!(!patch.contains("new file mode"), "{patch}");
+        let changed: Vec<&str> = patch
+            .lines()
+            .filter(|line| {
+                (line.starts_with('+') || line.starts_with('-'))
+                    && !line.starts_with("+++")
+                    && !line.starts_with("---")
+            })
+            .collect();
+        assert_eq!(changed, ["-line 7", "+line seven"]);
     }
 
     #[test]

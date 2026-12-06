@@ -541,6 +541,44 @@ fn clicking_a_changed_file_shows_its_diff() {
 }
 
 #[test]
+fn a_staged_rename_shows_as_a_rename() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    let text: String = (1..=20)
+        .map(|n| {
+            format!(
+                "line {n}
+"
+            )
+        })
+        .collect();
+    write(&root, "old.txt", &text);
+    commit_all(&root, "init");
+    git::run(&root, &["mv", "old.txt", "new.txt"]).unwrap();
+    write(
+        &root,
+        "new.txt",
+        &text.replace(
+            "line 7
+",
+            "line seven
+",
+        ),
+    );
+    git::run(&root, &["add", "new.txt"]).unwrap();
+    let mut ui = open(&root);
+    ui.press("id:change-s-new.txt");
+    ui.until("the diff loads", |ws| {
+        ws.diff.with(Option::is_some)
+            && matches!(ws.shown.get(), Some(Shown::Change(s)) if s.path == "new.txt")
+    });
+    let files = ui.diff_files();
+    assert_eq!(files.len(), 1);
+    // One line changed, not twenty added.
+    assert_eq!((files[0].1, files[0].2), (1, 1));
+}
+
+#[test]
 fn files_and_pages_open_through_the_platform_never_a_shell() {
     use nsh_core::file_dialog::FileRequest;
     let dir = repo();

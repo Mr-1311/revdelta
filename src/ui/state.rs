@@ -1424,6 +1424,15 @@ impl Ws {
             } => self
                 .commit_file(repo, hash, path)
                 .and_then(|file| file.orig_path),
+            // A file staged as renamed: its old path finds the rename.
+            Shown::Change(selection) if selection.staged => self.repos.with_untracked(|repos| {
+                repos
+                    .iter()
+                    .filter(|repo| repo.path == selection.repo)
+                    .flat_map(|repo| &repo.status.entries)
+                    .find(|entry| entry.path == selection.path)
+                    .and_then(|entry| entry.orig_path.clone())
+            }),
             // A commit shows nothing until one of its files is picked.
             Shown::Commit { file: None, .. } => {
                 batch(|| {
@@ -1437,7 +1446,12 @@ impl Ws {
         self.task(async move {
             let result: Result<String, String> = Self::off(move || match shown {
                 Shown::Change(selection) => if selection.staged {
-                    git::diff::staged(&selection.repo, &selection.path, context)
+                    git::diff::staged(
+                        &selection.repo,
+                        &selection.path,
+                        orig_path.as_deref(),
+                        context,
+                    )
                 } else if untracked_file {
                     git::diff::untracked(&selection.repo, &selection.path)
                 } else {

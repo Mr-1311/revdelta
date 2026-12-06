@@ -4,11 +4,12 @@
 //! cached, so a video converts once. Nothing here is bundled; without
 //! ffmpeg these files open in another app instead.
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use crate::app::{background_command, find_program};
 
@@ -147,40 +148,24 @@ pub fn to_mp4(
     // Written aside and moved in place, so a stopped run leaves no half file.
     let partial = out.with_extension("partial.mp4");
     let run = |args: &[&str], step: &dyn Fn(Option<f32>)| -> Result<(), String> {
-        let mut child = background_command(&ffmpeg)
+        let mut command = background_command(&ffmpeg);
+        command
             .args(["-nostdin", "-v", "error", "-y", "-i"])
             .arg(file)
             .args(args)
             .args(["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"])
-            .arg(&partial)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("could not run ffmpeg: {err}"))?;
-        let stdout = child.stdout.take().expect("piped");
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if cancel.load(Ordering::Relaxed) {
-                child.kill().ok();
-                child.wait().ok();
-                std::fs::remove_file(&partial).ok();
-                return Err("Stopped.".into());
-            }
+            .arg(&partial);
+        let result = run_watched(&mut command, cancel, |line| {
             if let Some(micros) = line.strip_prefix("out_time_us=")
                 && let (Ok(micros), Some(duration)) = (micros.parse::<f64>(), probe.duration)
             {
                 step(Some((micros / 1e6 / duration).clamp(0., 1.) as f32));
             }
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|err| format!("ffmpeg stopped: {err}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
+        });
+        if result.is_err() {
             std::fs::remove_file(&partial).ok();
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
         }
+        result
     };
     let rewrapped = probe.fits_mp4() && {
         progress(Step::Rewrapping);
@@ -188,7 +173,7 @@ pub fn to_mp4(
     };
     if !rewrapped {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped.".into());
+            return Err(STOPPED.into());
         }
         progress(Step::Encoding(probe.duration.map(|_| 0.)));
         // The Mac's own encoder is fast; others get the usual software one.
@@ -215,9 +200,133 @@ pub fn to_mp4(
     std::fs::rename(&partial, out).map_err(|err| err.to_string())
 }
 
+const STOPPED: &str = "Stopped.";
+
+/// Runs `command`, handing `on_line` each line it prints, until it ends or
+/// `cancel` is set, which kills it. What it says on stderr is read on the
+/// side, so it never waits on a full pipe, and is the error when it fails.
+fn run_watched(
+    command: &mut Command,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&str),
+) -> Result<(), String> {
+    // Enough of a failure's message to show.
+    const KEEP: usize = 16 * 1024;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not run ffmpeg: {err}"))?;
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let errors = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let mut chunk = [0; 4096];
+        while let Ok(read @ 1..) = stderr.read(&mut chunk) {
+            if text.len() < KEEP {
+                text.extend_from_slice(&chunk[..read]);
+            }
+        }
+        String::from_utf8_lossy(&text).trim().to_string()
+    });
+    let mut printing = true;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(STOPPED.into());
+        }
+        if printing {
+            match lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => on_line(&line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => printing = false,
+            }
+            continue;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(err) => return Err(format!("ffmpeg stopped: {err}")),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let errors = errors.join().unwrap_or_default();
+    Err(if errors.is_empty() {
+        format!("ffmpeg failed ({status}).")
+    } else {
+        errors
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell running `windows` or `unix`, whichever this is.
+    fn shell(windows: &str, unix: &str) -> Command {
+        if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::raw_arg(
+                &mut command,
+                format!("/D /C \"{windows}\""),
+            );
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", unix]);
+            command
+        }
+    }
+
+    #[test]
+    fn a_chatty_failure_is_read_to_the_end() {
+        // Far more on stderr than a pipe holds, before it exits.
+        let line = "x".repeat(100);
+        let mut command = shell(
+            &format!(
+                "echo out_time_us=1& (for /L %i in (1,1,3000) do @echo {line} 1>&2)& exit /b 3"
+            ),
+            &format!(
+                "echo out_time_us=1; i=0; while [ $i -lt 3000 ]; do echo {line} >&2; i=$((i+1)); done; exit 3"
+            ),
+        );
+        let mut lines = Vec::new();
+        let err = run_watched(&mut command, &AtomicBool::new(false), |l| {
+            lines.push(l.trim().to_string());
+        })
+        .unwrap_err();
+        assert_eq!(lines, ["out_time_us=1"]);
+        assert!(err.len() >= 16 * 1024, "kept only {} bytes", err.len());
+        assert!(err.starts_with(&line), "{}", &err[..err.len().min(200)]);
+    }
+
+    #[test]
+    fn stopping_works_while_it_prints_nothing() {
+        let mut command = shell("ping -n 30 127.0.0.1 >NUL", "sleep 30");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let result = run_watched(&mut command, &cancel, |_| {});
+        assert_eq!(result, Err(STOPPED.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn reads_ffprobe_output() {

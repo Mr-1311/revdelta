@@ -1049,6 +1049,61 @@ fn a_commit_lists_its_files_and_shows_one_at_a_time() {
 }
 
 #[test]
+fn going_back_to_a_commit_keeps_its_own_files() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(
+        &root,
+        "first.txt",
+        "one
+",
+    );
+    commit_all(&root, "first");
+    write(
+        &root,
+        "second.txt",
+        "two
+",
+    );
+    commit_all(&root, "second");
+    let mut ui = open(&root);
+    ui.press("id:tab-history");
+    ui.until("the history loads", |ws| ws.history.with(|h| h.len() == 2));
+    let hashes = ui.ws(|ws| {
+        ws.history
+            .with_untracked(|h| h.iter().map(|c| c.hash.clone()).collect::<Vec<_>>())
+    });
+    let (newest, oldest) = (hashes[0].clone(), hashes[1].clone());
+    let repo_path = root.clone();
+    let open_newest = newest.clone();
+    ui.ws(move |ws| ws.open_commit(repo_path, open_newest, "second".into()));
+    let loaded = newest.clone();
+    ui.until("its files load", move |ws| {
+        ws.commit_files
+            .with(|f| f.as_ref().is_some_and(|f| f.hash == loaded))
+    });
+    // The older commit, then straight back, before its files are read.
+    let repo_path = root.clone();
+    let back = newest.clone();
+    ui.ws(move |ws| {
+        ws.open_commit(repo_path.clone(), oldest, "first".into());
+        ws.open_commit(repo_path, back, "second".into());
+    });
+    ui.app.idle(Duration::from_millis(500)).ok();
+    let files = ui.ws(|ws| {
+        ws.commit_files.with_untracked(|f| {
+            f.as_ref().map(|f| {
+                (
+                    f.hash.clone(),
+                    f.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                )
+            })
+        })
+    });
+    assert_eq!(files, Some((newest, vec!["second.txt".to_string()])));
+}
+
+#[test]
 fn history_shows_commits_and_goes_back_in_time() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

@@ -2384,7 +2384,9 @@ impl Ws {
         let known = self
             .commit_files
             .with_untracked(|files| files.as_ref().is_some_and(|files| files.of(&repo, &hash)));
-        if !known {
+        if known {
+            self.stop_loading_commit_files();
+        } else {
             self.load_commit_files(repo.clone(), hash.clone());
         }
         if from.is_some() {
@@ -2650,6 +2652,8 @@ impl Ws {
         });
         if known.is_none() {
             self.load_commit_files(repo.clone(), hash.clone());
+        } else {
+            self.stop_loading_commit_files();
         }
         self.open(Shown::Commit {
             repo,
@@ -2657,6 +2661,12 @@ impl Ws {
             subject,
             file: known.flatten(),
         });
+    }
+
+    /// Drops the files of another commit still being read: a commit whose
+    /// files are known opened meanwhile, and they would replace its own.
+    fn stop_loading_commit_files(self) {
+        self.gens.with(|gens| gens.commit_files += 1);
     }
 
     /// Reads the files `hash` changed, then shows the first one if the

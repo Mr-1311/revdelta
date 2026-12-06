@@ -344,6 +344,30 @@ fn picked_tree_rows_move_to_the_trash() {
 }
 
 #[test]
+fn a_file_the_trash_refused_stays_open_with_its_edits() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    let mut ui = open(&root);
+    let a = root.join("a.txt");
+    open_file(&mut ui, &a);
+    ui.ws(|ws| ws.editor_changed(&"edited\n".into()));
+    ui.app.answer_dialogs_myself();
+    // The first cannot go, which stops the rest.
+    let paths = vec![root.join("gone.txt"), a.clone()];
+    ui.ws(move |ws| ws.move_to_trash(paths));
+    ui.answer_dialog("Move to Trash");
+    ui.until("the failure shows", |ws| ws.error.with(Option::is_some));
+    assert!(a.exists());
+    let still = ui.ws(|ws| {
+        ws.editing
+            .with_untracked(|e| e.as_ref().map(|e| (e.path.clone(), e.dirty)))
+    });
+    assert_eq!(still, Some((a, true)));
+}
+
+#[test]
 fn adding_a_remote_through_its_dialog() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();

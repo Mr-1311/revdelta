@@ -1908,7 +1908,10 @@ impl Ws {
             }
             let trashed = paths.clone();
             let result = Self::off(move || trash_all(&trashed)).await;
-            if matches!(self.shown.get_untracked(), Some(Shown::File(open)) if paths.iter().any(|path| open.starts_with(path)))
+            // Closed only once it is gone: a file the Trash refused keeps
+            // its unsaved edits.
+            if matches!(self.shown.get_untracked(), Some(Shown::File(open))
+                if paths.iter().any(|path| open.starts_with(path)) && !open.exists())
             {
                 self.shown.set(None);
                 self.editing.set(None);

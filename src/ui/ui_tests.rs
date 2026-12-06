@@ -3334,6 +3334,26 @@ fn the_stats_page_counts_what_is_not_committed_and_takes_any_range() {
 }
 
 #[test]
+fn the_file_change_link_comes_back_to_where_the_caret_is_now() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\ntwo\nthree\n");
+    commit_as(&root, "Ada", "first");
+    let mut ui = open(&root);
+    let a = root.join("a.txt");
+    open_file(&mut ui, &a);
+    ui.app.wait_for("id:blame-file").unwrap();
+    // The caret moves after the bar is drawn.
+    ui.ws(|ws| ws.blame.caret.set(2));
+    ui.app.wait_for("text:Ln 3").unwrap();
+    ui.press("id:blame-file");
+    ui.until("the commit shows", |ws| {
+        matches!(ws.shown.get(), Some(Shown::Commit { .. }))
+    });
+    assert_eq!(ui.ws(|ws| ws.return_to.get_untracked()), Some((a, Some(2))));
+}
+
+#[test]
 fn the_blame_bar_names_who_changed_the_caret_line() {
     use super::blame_bar::Lines;
     let dir = repo();

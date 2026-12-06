@@ -524,10 +524,6 @@ fn file_change(ws: Ws, blamed: &Blamed, now: i64) -> Option<View> {
         last.path.clone(),
     );
     let from = blamed.path.clone();
-    let line = ws
-        .editing
-        .with_untracked(|e| e.as_ref().is_some_and(|e| e.look == Look::Text))
-        .then(|| ws.blame.caret.get_untracked() as usize);
     let hint = format!(
         "The file last changed in:\n{}\n{} · {}\n{}\nShow what this commit changed in the file",
         commit.subject,
@@ -539,6 +535,11 @@ fn file_change(ws: Ws, blamed: &Blamed, now: i64) -> Option<View> {
     Some(
         pressable(
             move || {
+                // Where the caret is now, not when the bar was drawn.
+                let line = ws
+                    .editing
+                    .with_untracked(|e| e.as_ref().is_some_and(|e| e.look == Look::Text))
+                    .then(|| ws.blame.caret.get_untracked() as usize);
                 ws.open_file_commit(
                     repo.clone(),
                     hash.clone(),

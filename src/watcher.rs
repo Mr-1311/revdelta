@@ -119,9 +119,9 @@ fn is_ignore_file(path: &Path) -> bool {
 }
 
 /// Which changes cannot change what the app shows: build output,
-/// dependencies, what a repository's own ignore rules leave out, and what
-/// git keeps in `.git` besides the files that say where HEAD, the index and
-/// the branches are.
+/// dependencies, what a repository's own ignore rules leave out (unless
+/// git tracks it all the same), and what git keeps in `.git` besides the
+/// files that say where HEAD, the index and the branches are.
 struct Filter {
     root: PathBuf,
     repos: Vec<(PathBuf, Gitignore)>,
@@ -129,6 +129,10 @@ struct Filter {
     /// been looked at, read once (`None`: the folder has none).
     nested: HashMap<PathBuf, Option<Gitignore>>,
     global: Gitignore,
+    /// Each repository's tracked files that its ignore rules match, as git
+    /// names them, read when first needed and again once the index or the
+    /// rules change.
+    tracked: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl Filter {
@@ -138,6 +142,7 @@ impl Filter {
             repos: Vec::new(),
             nested: HashMap::new(),
             global: Gitignore::global().0,
+            tracked: HashMap::new(),
         }
     }
 
@@ -156,6 +161,7 @@ impl Filter {
         self.repos
             .sort_by_key(|(path, _)| std::cmp::Reverse(path.as_os_str().len()));
         self.nested.clear();
+        self.tracked.clear();
     }
 
     /// Reads the ignore file `path` again: a repository's top rules, or a
@@ -170,7 +176,37 @@ impl Filter {
             .find(|(repo, _)| path.starts_with(repo))
         {
             *rules = ignores(repo);
+            self.tracked.remove(repo);
         }
+    }
+
+    /// Whether git tracks `path`, which the ignore rules leave out: a file
+    /// committed before a rule matched it, or added with `--force`. Git
+    /// shows its changes all the same.
+    fn tracked(&mut self, path: &Path) -> bool {
+        let Some(repo) = self
+            .repos
+            .iter()
+            .map(|(repo, _)| repo)
+            .find(|repo| path.starts_with(repo))
+            .cloned()
+        else {
+            return false;
+        };
+        let Ok(rel) = path.strip_prefix(&repo) else {
+            return false;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let files = self
+            .tracked
+            .entry(repo.clone())
+            .or_insert_with(|| tracked_ignored(&repo));
+        // A folder holding one of them counts too.
+        files.contains(&rel)
+            || files.iter().any(|file| {
+                file.strip_prefix(rel.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
     }
 
     fn is_relevant(&mut self, path: &Path) -> bool {
@@ -194,6 +230,11 @@ impl Filter {
                     if is_lock {
                         return false;
                     }
+                    // What is tracked may have changed (in this repository,
+                    // a submodule or a linked worktree).
+                    if path.file_name().is_some_and(|name| name == "index") {
+                        self.tracked.clear();
+                    }
                     return match next.as_ref() {
                         // A submodule's or a linked worktree's own git
                         // folder (`modules/<name>/HEAD`): the same entries
@@ -212,10 +253,10 @@ impl Filter {
                         name => git_state(name),
                     };
                 }
-                "node_modules" => return false,
+                "node_modules" => return self.tracked(path),
                 // A build folder at the top of the project or of one of
                 // its repositories (Rust's).
-                "target" if depth == 0 => return false,
+                "target" if depth == 0 => return self.tracked(path),
                 _ => {}
             }
             depth += 1;
@@ -239,7 +280,7 @@ impl Filter {
             .next()
             .is_some_and(|c| c.as_os_str() == "target")
         {
-            return false;
+            return self.tracked(path);
         }
         let is_dir = path.is_dir();
         // As git reads them: the `.gitignore` of the nearest folder that
@@ -258,16 +299,18 @@ impl Filter {
             {
                 let matched = rules.matched_path_or_any_parents(below, is_dir);
                 if !matched.is_none() {
-                    return !matched.is_ignore();
+                    let ignored = matched.is_ignore();
+                    return !ignored || self.tracked(path);
                 }
             }
         }
         let rules = &self.repos[repo].1;
-        !(rules.matched_path_or_any_parents(rel, is_dir).is_ignore()
+        let ignored = rules.matched_path_or_any_parents(rel, is_dir).is_ignore()
             || self
                 .global
                 .matched_path_or_any_parents(rel, is_dir)
-                .is_ignore())
+                .is_ignore();
+        !ignored || self.tracked(path)
     }
 }
 
@@ -307,6 +350,31 @@ fn git_state(name: &str) -> bool {
 /// The folders of a git folder that churn without changing what it shows.
 fn git_noise(name: &str) -> bool {
     matches!(name, "objects" | "logs" | "hooks" | "lfs")
+}
+
+/// The tracked files of `repo` its ignore rules match, or that sit in a
+/// folder left out as dependencies or build output, as git names them
+/// (none when git cannot say).
+fn tracked_ignored(repo: &Path) -> HashSet<String> {
+    crate::git::run(
+        repo,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+            "--exclude=node_modules",
+            "--exclude=target",
+        ],
+    )
+    .map(|out| {
+        out.split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The `.gitignore` of `folder`, below a repository's top, if it has one.
@@ -389,6 +457,66 @@ mod tests {
         ] {
             assert!(!filter.is_relevant(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn tracked_files_count_though_left_out() {
+        use crate::git::testing::{commit_all, repo, write};
+        let dir = repo();
+        let root = dir.path();
+        write(
+            root,
+            "config.local",
+            "a
+",
+        );
+        write(
+            root,
+            "node_modules/patched/index.js",
+            "a
+",
+        );
+        write(
+            root,
+            "target/keep.txt",
+            "a
+",
+        );
+        commit_all(root, "init");
+        write(
+            root,
+            ".gitignore",
+            "config.local
+*.tmp
+node_modules/
+",
+        );
+        write(
+            root, "x.tmp", "a
+",
+        );
+        let mut filter = filter(root, &[""]);
+        for path in [
+            "config.local",
+            "node_modules/patched/index.js",
+            "node_modules/patched",
+            "target/keep.txt",
+        ] {
+            assert!(filter.is_relevant(&root.join(path)), "{path}");
+        }
+        for path in [
+            "x.tmp",
+            "node_modules/other/index.js",
+            "node_modules/patched/other.js",
+            "target/debug/app",
+        ] {
+            assert!(!filter.is_relevant(&root.join(path)), "{path}");
+        }
+
+        // Once git stops tracking it, it is left out again.
+        crate::git::run(root, &["rm", "-q", "--cached", "config.local"]).unwrap();
+        assert!(filter.is_relevant(&root.join(".git/index")));
+        assert!(!filter.is_relevant(&root.join("config.local")));
     }
 
     #[test]

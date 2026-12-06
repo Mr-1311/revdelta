@@ -175,16 +175,18 @@ fn starter_files(repo: &Path, new: &NewRepo) -> Result<Vec<(&'static str, String
         && !repo.join("LICENSE").exists()
     {
         let body = gh(&["api", &format!("licenses/{key}"), "--jq", ".body"], None)?;
-        files.push(("LICENSE", fill_license(&body, &author(repo))));
+        files.push(("LICENSE", fill_license(&body, &author(repo, &new.owner))));
     }
     Ok(files)
 }
 
 /// The name to put in a license: git's `user.name`, else the owner.
-fn author(repo: &Path) -> String {
+fn author(repo: &Path, owner: &str) -> String {
     git::run(repo, &["config", "user.name"])
         .map(|name| name.trim().to_string())
-        .unwrap_or_default()
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| owner.to_string())
 }
 
 fn fill_license(body: &str, author: &str) -> String {
@@ -293,6 +295,14 @@ mod tests {
         assert!(text.starts_with("Copyright (c) 20"), "{text}");
         assert!(text.ends_with(" Ada"), "{text}");
         assert!((2024..2200).contains(&current_year()));
+    }
+
+    #[test]
+    fn a_license_names_the_owner_when_git_knows_no_name() {
+        let dir = crate::git::testing::repo();
+        assert_eq!(author(dir.path(), "octo-org"), "Test");
+        git::run(dir.path(), &["config", "user.name", ""]).unwrap();
+        assert_eq!(author(dir.path(), "octo-org"), "octo-org");
     }
 
     #[test]

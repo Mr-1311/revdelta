@@ -117,6 +117,7 @@ fn window_content(
     #[cfg(debug_assertions)]
     super::demo::run(shell);
     super::menu_bar::install(shell);
+    super::updates::check_on_start(shell);
     // The theme follows the choice made last time.
     if shell.appearance.get_untracked() != Appearance::System {
         shell.set_appearance(shell.appearance.get_untracked());

@@ -24,6 +24,8 @@ cp target/release/revdelta "$app/Contents/MacOS/RevDelta"
 #   swift script/make-icon.swift assets/revdelta-icon-red-green.png /tmp/RevDelta.iconset
 #   iconutil -c icns /tmp/RevDelta.iconset -o assets/RevDelta.icns
 cp assets/RevDelta.icns "$app/Contents/Resources/RevDelta.icns"
+# What the updater reads: where updates come from, and this version.
+script/updater-files.sh "$app/Contents/Resources/nsh"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

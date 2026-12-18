@@ -52,6 +52,10 @@ fn main() -> impl std::process::Termination {
         platform::AppOptions {
             title: "RevDelta".to_owned(),
             app_id: revdelta::APP_ID.to_owned(),
+            // Where the updater finds nsh-updater.json in a release build
+            // (script/updater-files.sh); a cargo run has none and checks
+            // for nothing.
+            asset_base: updater_assets().map(platform::AssetBase::Directory),
             size: (1280, 800),
             appearance: match appearance {
                 Appearance::System => platform::Appearance::System,
@@ -61,6 +65,22 @@ fn main() -> impl std::process::Termination {
             ..Default::default()
         },
     )
+}
+
+/// The installed app's `nsh/assets`: `RevDelta.app/Contents/Resources/nsh`
+/// on macOS, `nsh` beside the executable elsewhere. `None` when it is not
+/// there.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn updater_assets() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let nsh = if cfg!(target_os = "macos") {
+        dir.parent()?.join("Resources/nsh")
+    } else {
+        dir.join("nsh")
+    };
+    let assets = nsh.join("assets");
+    assets.join("nsh-updater.json").is_file().then_some(assets)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

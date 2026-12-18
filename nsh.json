@@ -7,5 +7,9 @@
   "rust": ".",
   "root": "App",
   "theme": "assets/theme.json",
-  "appearance": "system"
+  "appearance": "system",
+  "updater": {
+    "github": "Mr-1311/revdelta",
+    "publicKey": "x5wO1n0tQY7+l1dJcTiMVAxdGl3sxz70GkTZybDn400="
+  }
 }

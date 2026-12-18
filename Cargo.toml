@@ -55,13 +55,13 @@ usvg = { version = "0.46", default-features = false }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math"] }
+nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "updater"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "net", "sound", "webp"] }
+nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "net", "sound", "webp", "updater"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "net", "media", "webp"] }
+nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "net", "media", "webp", "updater"] }
 
 # Puts the icon and the name Explorer, the taskbar and Task Manager show
 # into the Windows exe (build.rs). Windows' resource compiler does the work.

@@ -40,6 +40,8 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
             "RevDelta",
             [
                 MenuItem::role(MenuRole::About),
+                MenuItem::new("Check for Updates…")
+                    .on_select(move || super::updates::check_now(shell)),
                 sep(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),

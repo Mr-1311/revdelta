@@ -13,6 +13,11 @@
 #ifndef Exe
   #define Exe "target\release\revdelta.exe"
 #endif
+; The updater's files (script/updater-files.sh writes them), installed
+; beside the exe as nsh\.
+#ifndef Nsh
+  #define Nsh "dist\nsh"
+#endif
 #define AppVersion GetStringFileInfo(AddBackslash(SourcePath) + "..\" + Exe, "ProductVersion")
 #if AppVersion == ""
   #error "No version in the exe: build it first (build.rs puts the version in it)"
@@ -65,6 +70,7 @@ Name: "openfolder"; Description: "Add ""Open in RevDelta"" to folders' right-cli
 Source: "{#Exe}"; DestDir: "{app}"; DestName: "revdelta.exe"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Nsh}\*"; DestDir: "{app}\nsh"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{autoprograms}\RevDelta"; Filename: "{app}\revdelta.exe"; Comment: "A fast, lightweight git diff viewer and client"

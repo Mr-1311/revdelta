@@ -32,6 +32,7 @@ pub mod stats_charts;
 pub mod stats_panel;
 pub mod tab_strip;
 pub mod terminal_view;
+mod updates;
 pub mod workspace;
 pub mod worktrees;
 

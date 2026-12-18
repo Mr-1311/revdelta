@@ -79,7 +79,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           script/bundle-macos.sh
-          ditto -c -k --keepParent dist/RevDelta.app "dist/$ARCHIVE.zip"
+          # No extended attributes: ditto would add them as ._ files inside
+          # the app, which break its signature when the updater unpacks it.
+          ditto -c -k --norsrc --noextattr --keepParent dist/RevDelta.app "dist/$ARCHIVE.zip"
 
       - name: Bundle for Linux
         if: runner.os == 'Linux'
@@ -91,6 +93,7 @@ jobs:
           mkdir -p "$root"
           cp target/release/revdelta LICENSE README.md "$root/"
           cp assets/revdelta-icon-red-green.png "$root/dev.revdelta.RevDelta.png"
+          script/updater-files.sh "$root/nsh"
           cat > "$root/dev.revdelta.RevDelta.desktop" <<'DESKTOP'
           [Desktop Entry]
           Type=Application
@@ -102,6 +105,13 @@ jobs:
           StartupWMClass=dev.revdelta.RevDelta
           DESKTOP
           tar -C dist -czf "dist/$ARCHIVE.tar.gz" "$ARCHIVE"
+
+      # What the updater reads, beside the exe: in the zip and the installer.
+      - name: Updater files for Windows
+        if: runner.os == 'Windows'
+        run: |
+          command -v jq >/dev/null || choco install jq --no-progress -y
+          script/updater-files.sh "dist/$ARCHIVE/nsh"
 
       # The C runtime goes inside the exe, so a clean Windows does not need
       # the Visual C++ redistributable. --target keeps that flag away from
@@ -118,8 +128,10 @@ jobs:
           if ($exe.VersionInfo.FileDescription -ne 'RevDelta') {
             throw "revdelta.exe has no version resource: build.rs did not embed it"
           }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/revdelta.exe, LICENSE, README.md -DestinationPath "dist/$env:ARCHIVE.zip"
+          # One directory, the app: the updater replaces the installed one with it.
+          $root = "dist/$env:ARCHIVE"
+          Copy-Item target/x86_64-pc-windows-msvc/release/revdelta.exe, LICENSE, README.md -Destination $root
+          Compress-Archive -Path $root -DestinationPath "$root.zip"
 
       # The installer, beside the zip: Inno Setup 6, installed if the
       # runner has none.
@@ -132,7 +144,7 @@ jobs:
             choco install innosetup --no-progress -y
             if ($LASTEXITCODE -ne 0) { throw "could not install Inno Setup" }
           }
-          & $iscc /Q "/DExe=target\x86_64-pc-windows-msvc\release\revdelta.exe" "/DOutputName=$env:ARCHIVE-setup" script\windows-installer.iss
+          & $iscc /Q "/DExe=target\x86_64-pc-windows-msvc\release\revdelta.exe" "/DNsh=dist\$env:ARCHIVE\nsh" "/DOutputName=$env:ARCHIVE-setup" script\windows-installer.iss
           if ($LASTEXITCODE -ne 0) { throw "the installer did not build" }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -152,6 +164,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The scripts and nsh.json, for the update manifest.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -159,6 +173,13 @@ jobs:
       - name: Write checksums
         working-directory: dist
         run: sha256sum RevDelta-* > SHA256SUMS
+      # latest.json and its signature: what installed apps check for a newer
+      # version (releases/latest/download/latest.json).
+      - name: Write the update manifest
+        env:
+          UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: script/update-manifest.sh dist "$VERSION"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

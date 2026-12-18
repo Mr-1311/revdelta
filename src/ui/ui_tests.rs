@@ -3985,3 +3985,157 @@ fn the_search_fold_button_follows_the_files() {
     });
     ui.app.wait_for("label:Expand All").unwrap();
 }
+
+// --- Worktrees -------------------------------------------------------------------
+
+/// A repository in `app` under a temporary folder, with one commit: its
+/// worktrees go beside it, `app.worktrees/…`, inside the same folder.
+fn nested_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("app");
+    std::fs::create_dir(&root).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git::run(&root, args).unwrap();
+    }
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "first");
+    (dir, root)
+}
+
+/// Makes the worktree `name` of `root` on a new branch of that name, with a
+/// commit main lacks.
+fn worktree_with_commit(root: &Path, name: &str) -> PathBuf {
+    let folder = git::worktree::default_folder(root, name);
+    let branch = git::worktree::NewBranch::Create {
+        name: name.into(),
+        start: None,
+    };
+    git::worktree::add(root, &folder, &branch).unwrap();
+    write(&folder, "b.txt", "two\n");
+    commit_all(&folder, "second");
+    folder
+}
+
+fn branch_exists(root: &Path, name: &str) -> bool {
+    !git::run(root, &["branch", "--list", name])
+        .unwrap()
+        .trim()
+        .is_empty()
+}
+
+#[test]
+fn a_new_worktree_opens_in_a_tab_of_its_own_and_the_bar_names_it() {
+    let (_dir, root) = nested_repo();
+    let mut ui = open(&root);
+    // No worktrees but its own: the bar has no worktree button.
+    assert_eq!(ui.app.screen().count("id:worktree-button").unwrap(), 0);
+    ui.press("id:tab-worktrees");
+    ui.app.wait_for("id:worktree-row-app").unwrap();
+    ui.press("id:worktrees-new");
+    ui.type_into("id:worktree-branch", "feature");
+    // The folder follows the branch's name, beside the repository.
+    ui.app.wait_for("text:Create Worktree").unwrap();
+    ui.press("text:Create Worktree");
+    let folder = root.parent().unwrap().join("app.worktrees/feature");
+    let opened = folder.clone();
+    let deadline = Instant::now() + PATIENCE;
+    while ui.showing().as_deref() != Some(opened.as_path()) {
+        assert!(Instant::now() < deadline, "the worktree never opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ui.until("the worktree loads", |ws| {
+        !ws.loading.get() && ws.active().is_some_and(|repo| repo.worktrees.len() == 2)
+    });
+    assert_eq!(
+        git::run(&folder, &["branch", "--show-current"])
+            .unwrap()
+            .trim(),
+        "feature"
+    );
+    // Both tabs: the repository's and the worktree's.
+    assert_eq!(ui.tabs(), [Some(root.clone()), Some(folder.clone())]);
+    ui.app.wait_for("id:worktree-button").unwrap();
+
+    // main is the other worktree's: picking it in the branch menu goes there.
+    ui.key("shift+mod+b");
+    ui.press("id:branch-item-main");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.showing().as_deref() != Some(root.as_path()) {
+        assert!(Instant::now() < deadline, "the main worktree never showed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(ui.error(), None);
+    assert_eq!(ui.tabs().len(), 2, "its tab was there already");
+}
+
+#[test]
+fn the_worktrees_tab_measures_them_and_removes_one_with_its_branch() {
+    let (_dir, root) = nested_repo();
+    write(&root, ".gitignore", "target/\n");
+    commit_all(&root, "ignore");
+    let folder = worktree_with_commit(&root, "topic");
+    write(&folder, "target/out.bin", &"x".repeat(300_000));
+    let mut ui = open(&root);
+    ui.press("id:tab-worktrees");
+    ui.app.wait_for("id:worktree-row-topic").unwrap();
+    let measured = folder.clone();
+    ui.until("both are measured", move |ws| {
+        ws.worktrees.info.with(|info| {
+            info.get(&measured)
+                .and_then(|info| info.usage.clone())
+                .is_some_and(|usage| usage.ignored >= 300_000)
+        }) && !ws.worktrees.measuring.get()
+    });
+    let counted = folder.clone();
+    ui.until("topic is one commit ahead", move |ws| {
+        ws.worktrees
+            .info
+            .with(|info| info.get(&counted).and_then(|info| info.ahead_behind) == Some((1, 0)))
+    });
+    ui.app.wait_for("id:worktrees-total").unwrap();
+
+    ui.press("id:worktree-row-topic");
+    ui.app.wait_for("text:Merge into main…").unwrap();
+    ui.app.wait_for("text:1 COMMIT NOT IN MAIN").unwrap();
+    ui.app.answer_dialogs_myself();
+    ui.press("id:worktree-remove");
+    ui.answer_dialog("Remove and Delete Branch");
+    let gone = folder.clone();
+    let deadline = Instant::now() + PATIENCE;
+    while gone.exists() {
+        assert!(Instant::now() < deadline, "the worktree was never removed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ui.until("only the main worktree is left", |ws| {
+        ws.active().is_some_and(|repo| repo.worktrees.is_empty())
+    });
+    // Its commit was not in main: the branch went all the same, as asked.
+    assert!(!branch_exists(&root, "topic"));
+    assert_eq!(ui.error(), None);
+}
+
+#[test]
+fn a_worktree_merges_into_main_and_goes_away() {
+    let (_dir, root) = nested_repo();
+    let folder = worktree_with_commit(&root, "topic");
+    let mut ui = open(&folder);
+    ui.app.wait_for("id:worktree-button").unwrap();
+    ui.press("id:tab-worktrees");
+    ui.app.answer_dialogs_myself();
+    ui.press("id:worktree-merge");
+    ui.answer_dialog("Merge and Remove Worktree");
+    ui.answer_dialog("Remove and Delete Branch");
+    let deadline = Instant::now() + PATIENCE;
+    while folder.exists() || ui.showing().as_deref() != Some(root.as_path()) {
+        assert!(Instant::now() < deadline, "the worktree never went");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(read(&root, "b.txt"), "two\n", "main has its commit");
+    assert!(!branch_exists(&root, "topic"));
+    assert_eq!(ui.tabs(), [Some(root.clone())]);
+}

@@ -31,6 +31,7 @@ pub mod stats_panel;
 pub mod tab_strip;
 pub mod terminal_view;
 pub mod workspace;
+pub mod worktrees;
 
 #[cfg(test)]
 mod ui_tests;

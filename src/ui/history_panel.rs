@@ -616,6 +616,11 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
         )
         .icon(Icon::GitBranchPlus),
         item(
+            "New Worktree from Here…",
+            act(|ws, _repo, hash| super::worktrees::new_worktree(ws, Some(hash))),
+        )
+        .icon(Icon::GitFork),
+        item(
             "New Tag Here…",
             act(|ws, repo, hash| ws.tag_commit(repo, hash)),
         )
@@ -1037,6 +1042,38 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
         }
         for branch in &repo.branches {
             let (path, name) = (repo.path.clone(), branch.name.clone());
+            // A branch another worktree has checked out cannot be checked
+            // out here too: picking it shows that worktree.
+            if let Some(worktree) = repo.worktree_with(&branch.name) {
+                let (folder, tag) = (worktree.path.clone(), worktree.name());
+                // A worktree whose folder is gone has nothing to open.
+                let gone = worktree.prunable.is_some();
+                let tag = if gone {
+                    format!("{tag} (missing)")
+                } else {
+                    tag
+                };
+                entries.push(
+                    item(branch.name.clone(), move || {
+                        super::worktrees::open(ws, folder.clone())
+                    })
+                    .disabled(gone)
+                    .id(format!("branch-item-{}", branch.name))
+                    .keywords(tag.clone())
+                    .detail(move || {
+                        view()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .pl_3()
+                            .child(icon(Icon::GitFork, 11.0, c("magenta")))
+                            .child(chip(tag.clone(), "magenta"))
+                            .into_element()
+                    }),
+                );
+                continue;
+            }
             entries.push(
                 item(branch.name.clone(), move || {
                     let (repo, name) = (path.clone(), name.clone());
@@ -1059,6 +1096,11 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
             })
             .icon(Icon::GitBranchPlus)
             .keys(Command::NewBranch.key_label()),
+            item("New Worktree…", move || {
+                super::worktrees::new_worktree(ws, None)
+            })
+            .icon(Icon::GitFork)
+            .id("branch-new-worktree"),
         ];
         if let Some(current) = branches.iter().find(|branch| branch.current) {
             let old = current.name.clone();
@@ -1072,10 +1114,11 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
         if let Some(merge) = merge_menu(ws, &repo) {
             entries.push(merge);
         }
-        // The checked-out branch cannot be deleted, so it is not offered.
+        // The checked-out branch cannot be deleted, nor one another
+        // worktree has: they are not offered.
         let others: Vec<Entry> = branches
             .iter()
-            .filter(|branch| !branch.current)
+            .filter(|branch| !branch.current && repo.worktree_with(&branch.name).is_none())
             .map(|branch| {
                 let (repo, name) = (repo.path.clone(), branch.name.clone());
                 item(branch.name.clone(), move || {

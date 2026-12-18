@@ -24,6 +24,7 @@ pub enum Command {
     ShowHistory,
     ShowSearch,
     ShowStats,
+    ShowWorktrees,
     /// The find bar over the shown file; the project search without one.
     Find,
     FindAndReplace,
@@ -62,7 +63,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 51] = [
+    pub const ALL: [Command; 52] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -83,6 +84,7 @@ impl Command {
         Command::ShowHistory,
         Command::ShowSearch,
         Command::ShowStats,
+        Command::ShowWorktrees,
         Command::Find,
         Command::FindAndReplace,
         Command::FindNext,
@@ -142,11 +144,13 @@ impl Command {
             Command::ShowHistory if on_mac() => "mod+3",
             Command::ShowSearch if on_mac() => "mod+4",
             Command::ShowStats if on_mac() => "mod+5",
+            Command::ShowWorktrees if on_mac() => "mod+6",
             Command::ShowChanges => "alt+1",
             Command::ShowFiles => "alt+2",
             Command::ShowHistory => "alt+3",
             Command::ShowSearch => "alt+4",
             Command::ShowStats => "alt+5",
+            Command::ShowWorktrees => "alt+6",
             Command::Find => "mod+f",
             Command::FindAndReplace => "alt+mod+f",
             Command::FindNext => "mod+g",
@@ -241,6 +245,7 @@ impl Command {
             Command::ShowHistory => "History",
             Command::ShowSearch => "Search",
             Command::ShowStats => "Stats",
+            Command::ShowWorktrees => "Worktrees",
             Command::Find => "Find…",
             Command::FindAndReplace => "Find and Replace…",
             Command::FindNext => "Find Next",
@@ -304,6 +309,7 @@ impl Command {
             Command::ShowFiles => ws.set_tab(Tab::Files),
             Command::ShowHistory => ws.set_tab(Tab::History),
             Command::ShowStats => ws.set_tab(Tab::Stats),
+            Command::ShowWorktrees => ws.set_tab(Tab::Worktrees),
             Command::ShowSearch => {
                 ws.focus_search();
                 ws.search.field.focus();
@@ -343,7 +349,7 @@ impl Command {
                 match ws.tab.get_untracked() {
                     Tab::Changes => ws.pick_whole_section(),
                     Tab::Files => ws.pick_whole_tree(),
-                    Tab::History | Tab::Search | Tab::Stats => {}
+                    Tab::History | Tab::Search | Tab::Stats | Tab::Worktrees => {}
                 }
             }
             Command::ToggleTerminal => ws.toggle_terminal(),

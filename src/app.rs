@@ -9,6 +9,7 @@ use crate::git::branch::{self, Branch};
 use crate::git::merge::Operation;
 use crate::git::remote::{self, Remote};
 use crate::git::status::{self, RepoStatus, status};
+use crate::git::worktree::Worktree;
 
 /// One repository of the open project and its last known status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,9 @@ pub struct Repo {
     pub operation: Option<Operation>,
     /// The message git prepared for the commit that finishes it.
     pub prepared_message: Option<String>,
+    /// Every worktree of the repository, this one among them, the main one
+    /// first; empty when it has no linked worktrees.
+    pub worktrees: Vec<Worktree>,
 }
 
 impl Repo {
@@ -48,6 +52,20 @@ impl Repo {
             .iter()
             .filter(|entry| entry.conflicted())
             .count()
+    }
+
+    /// This repository's own entry among its worktrees.
+    pub fn this_worktree(&self) -> Option<&Worktree> {
+        self.worktrees
+            .iter()
+            .find(|worktree| worktree.path == self.path)
+    }
+
+    /// The worktree other than this one that has `branch` checked out.
+    pub fn worktree_with(&self, branch: &str) -> Option<&Worktree> {
+        self.worktrees.iter().find(|worktree| {
+            worktree.branch.as_deref() == Some(branch) && worktree.path != self.path
+        })
     }
 
     /// What a merge in progress brings in: `feature`, `origin/main`.
@@ -213,6 +231,20 @@ pub fn load_repo(
         .ok();
     let operation = crate::git::merge::in_progress(path);
     let prepared_message = operation.and_then(|_| crate::git::merge::prepared_message(path));
+    // Most repositories have none: their git folder says so without git.
+    let mut worktrees = if crate::git::worktree::has_linked(path) {
+        crate::git::worktree::list(path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Its own entry is written as the project has it, so a plain compare
+    // finds it.
+    if let Some(own) = worktrees
+        .iter_mut()
+        .find(|worktree| same_folder(&worktree.path, path))
+    {
+        own.path = path.to_path_buf();
+    }
     Repo {
         path: path.to_path_buf(),
         name,
@@ -224,7 +256,18 @@ pub fn load_repo(
         error,
         operation,
         prepared_message,
+        worktrees,
     }
+}
+
+/// Whether `a` and `b` are the same folder, however each is written (git
+/// gives worktrees' paths with symlinks resolved).
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
 }
 
 /// `path` without the `\\?\` that Windows' `canonicalize` puts in front:

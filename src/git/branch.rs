@@ -59,6 +59,11 @@ pub fn delete(repo: &Path, name: &str) -> Result<()> {
     run(repo, &["branch", "-d", name]).map(drop)
 }
 
+/// Deletes a branch whether or not its commits were merged anywhere.
+pub fn force_delete(repo: &Path, name: &str) -> Result<()> {
+    run(repo, &["branch", "-D", name]).map(drop)
+}
+
 /// Checks out a commit with HEAD detached, leaving branches untouched.
 pub fn checkout_detached(repo: &Path, hash: &str) -> Result<()> {
     run(repo, &["switch", "-q", "--detach", hash]).map(drop)

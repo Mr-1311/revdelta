@@ -214,6 +214,8 @@ fn project_page(ws: Ws) -> View {
 fn bar(ws: Ws) -> View {
     let several = computed(move || ws.repos.with(|repos| repos.len() > 1));
     let any = computed(move || ws.repos.with(|repos| !repos.is_empty()));
+    // A repository with worktrees besides its own folder names the one shown.
+    let linked = computed(move || ws.active().is_some_and(|repo| repo.worktrees.len() > 1));
     view()
         .flex_row()
         .flex_none()
@@ -238,6 +240,19 @@ fn bar(ws: Ws) -> View {
             },
         ))
         .child(when(
+            move || linked.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap_0p5()
+                    .child(super::worktrees::bar_button(ws))
+                    .child(icon(Icon::ChevronRight, 12.0, c("muted-foreground")).opacity(0.7))
+            },
+        ))
+        .child(when(
             move || any.get(),
             move || history_panel::branch_menu(ws),
         ))
@@ -258,6 +273,17 @@ fn bar(ws: Ws) -> View {
             .label("Terminal"),
             "Terminal (⌃`)",
         ))
+}
+
+/// [`menu_trigger`] with a clip of its own, for a button made elsewhere.
+pub fn menu_trigger_with(which: Icon, label: impl IntoReactive<SharedString>) -> View {
+    let label = label.into_reactive();
+    let clip = Clip::new();
+    clip.tip(
+        view().child(menu_trigger(which, label.clone(), clip, 200.0)),
+        label,
+        None,
+    )
 }
 
 /// The look of a button that opens a menu: an icon, a label and a caret.
@@ -370,7 +396,7 @@ pub fn open_externally(path: &Path) {
 const RAIL: f32 = 46.0;
 const RAIL_BUTTON: f32 = 34.0;
 
-const TABS: [(Tab, &str, Command, Icon); 5] = [
+const TABS: [(Tab, &str, Command, Icon); 6] = [
     (
         Tab::Changes,
         "Changes",
@@ -386,6 +412,12 @@ const TABS: [(Tab, &str, Command, Icon); 5] = [
     ),
     (Tab::Search, "Search", Command::ShowSearch, Icon::Search),
     (Tab::Stats, "Stats", Command::ShowStats, Icon::ChartColumn),
+    (
+        Tab::Worktrees,
+        "Worktrees",
+        Command::ShowWorktrees,
+        Icon::GitFork,
+    ),
 ];
 
 /// The sidebar's tabs, as a column of icons at the window's left edge, out
@@ -527,6 +559,7 @@ fn sidebar(ws: Ws) -> View {
             Tab::History => history_panel::panel(ws).into_element(),
             Tab::Search => search_panel::panel(ws).into_element(),
             Tab::Stats => stats_panel::panel(ws).into_element(),
+            Tab::Worktrees => super::worktrees::panel(ws),
         }))
         .child(when(
             move || ws.tab.get() == Tab::Changes,
@@ -570,7 +603,8 @@ fn main_pane(ws: Ws) -> View {
     // overview of repositories goes over either.
     let overview = computed(move || ws.overview.get());
     let stats = computed(move || ws.tab.get() == Tab::Stats && !overview.get());
-    let covered = computed(move || stats.get() || overview.get());
+    let worktrees = computed(move || ws.tab.get() == Tab::Worktrees && !overview.get());
+    let covered = computed(move || stats.get() || worktrees.get() || overview.get());
     view()
         .flex_1()
         .bg(c("background"))
@@ -591,6 +625,10 @@ fn main_pane(ws: Ws) -> View {
                 .child(dynamic(move || content(ws))),
         )
         .child(when(move || stats.get(), move || stats_panel::page(ws)))
+        .child(when(
+            move || worktrees.get(),
+            move || super::worktrees::page(ws),
+        ))
         .child(when(
             move || overview.get(),
             move || super::repos::overview(ws),
@@ -1437,6 +1475,7 @@ fn placeholder(ws: Ws) -> View {
         ),
         // Its own page covers this one.
         Tab::Stats => ("Statistics", ""),
+        Tab::Worktrees => ("Worktrees", ""),
     };
     let which = match ws.tab.get() {
         Tab::Search => Icon::TextSearch,
@@ -1455,7 +1494,7 @@ fn placeholder(ws: Ws) -> View {
                     format!(
                         "{} – {}",
                         keys(Command::ShowChanges),
-                        keys(Command::ShowStats)
+                        keys(Command::ShowWorktrees)
                     ),
                     "Sidebar tabs",
                 ))

@@ -51,6 +51,7 @@ pub enum Tab {
     History,
     Search,
     Stats,
+    Worktrees,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,6 +341,11 @@ pub struct SearchState {
 pub enum Dialog {
     Remote(RemoteFormKind),
     Github,
+    /// A worktree for the selected repository, its new branch starting at
+    /// this commit or branch (HEAD when none).
+    NewWorktree {
+        start: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,6 +506,8 @@ pub struct Ws {
     pub find: super::find_bar::FindState,
     /// The Stats tab's filters, history and numbers.
     pub stats: super::stats_panel::StatsState,
+    /// The Worktrees tab's pick and what it measured.
+    pub worktrees: super::worktrees::WorktreesState,
     reveal: Stored<Option<Reveal>>,
     pub dialog: Signal<Option<Dialog>>,
     pub toasts: Toasts,
@@ -598,6 +606,7 @@ impl Ws {
             },
             find: super::find_bar::FindState::new(),
             stats: super::stats_panel::StatsState::new(),
+            worktrees: super::worktrees::WorktreesState::new(),
             reveal: stored(None),
             dialog: signal(None),
             toasts: Toasts::new(),
@@ -778,6 +787,10 @@ impl Ws {
             })
             .await;
             self.apply_repos(loaded.0, loaded.1, discover);
+            // What the Worktrees tab shows follows the files.
+            if self.tab.get_untracked() == Tab::Worktrees && self.on_screen.get_untracked() {
+                super::worktrees::load(self);
+            }
             let next = self.refreshing.with(|refreshing| {
                 let next = refreshing.pending.take();
                 refreshing.running = next.is_some();
@@ -2071,6 +2084,10 @@ impl Ws {
         if self.tab.get_untracked() == Tab::History {
             self.load_history(false);
         }
+        if self.tab.get_untracked() == Tab::Worktrees {
+            self.worktrees.picked.set(None);
+            super::worktrees::load(self);
+        }
         if self.search.this_repo.get_untracked()
             && self.search.searched.with_untracked(Option::is_some)
         {
@@ -2254,6 +2271,9 @@ impl Ws {
         self.tab.set(tab);
         if tab == Tab::History {
             self.load_history(false);
+        }
+        if switched && tab == Tab::Worktrees {
+            super::worktrees::load(self);
         }
         if switched && tab == Tab::Search && self.search.searched.with_untracked(Option::is_some) {
             self.schedule_search(false);
@@ -2861,7 +2881,7 @@ impl Ws {
     }
 
     /// Settles unsaved edits to a file of `repo` (true: fine to go on).
-    async fn settle_unsaved_in(self, repo: &Path) -> bool {
+    pub async fn settle_unsaved_in(self, repo: &Path) -> bool {
         let mine = self.editing.with_untracked(|editing| {
             editing
                 .as_ref()

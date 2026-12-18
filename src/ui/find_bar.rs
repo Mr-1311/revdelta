@@ -149,7 +149,7 @@ impl Default for FindState {
 /// picture, a PDF or a player, not the Markdown preview, not the Stats
 /// page over the pane.
 pub fn target(ws: Ws) -> Option<Target> {
-    if ws.tab.get() == Tab::Stats
+    if matches!(ws.tab.get(), Tab::Stats | Tab::Worktrees)
         || ws.diff_error.with(Option::is_some)
         || ws.media.with(Option::is_some)
         || ws.preview.with(Option::is_some)

@@ -56,7 +56,11 @@ pub fn discover_home(home: &Path) -> Vec<PathBuf> {
 fn walk(dir: &Path, depth: usize, max: usize, top: &[&str], repos: &mut Vec<PathBuf>) {
     // A worktree or submodule has a `.git` file rather than a directory.
     if dir.join(".git").exists() {
-        repos.push(dir.to_path_buf());
+        // A linked worktree below the root is listed with its repository's
+        // worktrees, not as a repository of its own.
+        if depth == 0 || !is_linked_worktree(dir) {
+            repos.push(dir.to_path_buf());
+        }
         return;
     }
     if depth == max {
@@ -79,6 +83,19 @@ fn walk(dir: &Path, depth: usize, max: usize, top: &[&str], repos: &mut Vec<Path
             walk(&entry.path(), depth + 1, max, top, repos);
         }
     }
+}
+
+/// Whether `dir` is a worktree `git worktree add` made: its `.git` file
+/// points into another repository's `.git/worktrees`. A submodule's points
+/// into `.git/modules`.
+fn is_linked_worktree(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    if !dot_git.is_file() {
+        return false;
+    }
+    // Its git folder names the one it shares in `commondir`; a submodule's
+    // git folder is whole, even one kept under `.git/modules/worktrees`.
+    crate::git::merge::git_dir(dir).join("commondir").is_file()
 }
 
 #[cfg(test)]
@@ -110,6 +127,25 @@ mod tests {
             discover(root),
             [root.join("group/proj-2"), root.join("proj-1")]
         );
+    }
+
+    #[test]
+    fn linked_worktrees_go_with_their_repository_but_open_as_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mkdir(root, "app/.git/worktrees/fix");
+        std::fs::write(root.join("app/.git/worktrees/fix/commondir"), "../..\n").unwrap();
+        mkdir(root, "app/.git/modules/worktrees/lib");
+        mkdir(root, "fix");
+        std::fs::write(root.join("fix/.git"), "gitdir: ../app/.git/worktrees/fix\n").unwrap();
+        mkdir(root, "lib");
+        std::fs::write(
+            root.join("lib/.git"),
+            "gitdir: ../app/.git/modules/worktrees/lib\n",
+        )
+        .unwrap();
+        assert_eq!(discover(root), [root.join("app"), root.join("lib")]);
+        assert_eq!(discover(&root.join("fix")), [root.join("fix")]);
     }
 
     #[test]

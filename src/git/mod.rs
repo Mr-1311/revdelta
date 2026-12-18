@@ -13,6 +13,7 @@ pub mod status;
 pub mod sync;
 pub mod tag;
 pub mod uncommitted;
+pub mod worktree;
 
 use std::fmt;
 use std::io::Write;

@@ -54,6 +54,18 @@ fn step_once(shell: Shell, step: &str) {
         "files" => ws.set_tab(Tab::Files),
         "history" => ws.set_tab(Tab::History),
         "stats" => ws.set_tab(Tab::Stats),
+        "worktrees" => ws.set_tab(Tab::Worktrees),
+        "new-worktree" => ws.dialog.set(Some(Dialog::NewWorktree { start: None })),
+        "pick-worktree" => {
+            let index = argument.parse().unwrap_or(0);
+            let picked = ws.active().and_then(|repo| {
+                super::worktrees::worktrees_of(&repo)
+                    .get(index)
+                    .map(|worktree| worktree.path.clone())
+            });
+            ws.worktrees.picked.set(picked);
+            super::worktrees::load_unmerged(ws);
+        }
         "change" => {
             let index = argument.parse().unwrap_or(0);
             if let Some(selection) = ws.change_selections().into_iter().nth(index) {

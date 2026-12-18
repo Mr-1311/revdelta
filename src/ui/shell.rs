@@ -253,6 +253,71 @@ impl Shell {
         });
     }
 
+    /// Shows the checkout at `path` (a worktree): selected in the tab that
+    /// has it among its repositories, else in a tab of its own. That tab's
+    /// state.
+    pub fn open_checkout(self, path: PathBuf) -> Option<Ws> {
+        let found = self.pages.with_untracked(|pages| {
+            pages.iter().find_map(|page| {
+                let ws = page.ws?;
+                let repo = ws.repos.with_untracked(|repos| {
+                    repos
+                        .iter()
+                        .find(|repo| crate::app::same_folder(&repo.path, &path))
+                        .map(|repo| repo.path.clone())
+                })?;
+                Some((page.id, ws, repo))
+            })
+        });
+        if let Some((id, ws, repo)) = found {
+            self.activate(id);
+            ws.set_active_repo(repo);
+            return Some(ws);
+        }
+        // A tab still reading its repositories may be the one.
+        let open = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .find(|page| {
+                    page.project
+                        .as_deref()
+                        .is_some_and(|project| crate::app::same_folder(project, &path))
+                })
+                .map(|page| page.project.clone().unwrap_or_default())
+        });
+        self.open(open.unwrap_or(path));
+        self.current()
+    }
+
+    /// Closes the tab whose project is the folder `path`, once its unsaved
+    /// edits are settled. False when the user kept it.
+    pub async fn close_checkout(self, path: &Path) -> bool {
+        let page = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .find(|page| {
+                    page.project
+                        .as_deref()
+                        .is_some_and(|project| crate::app::same_folder(project, path))
+                })
+                .cloned()
+        });
+        let Some(page) = page else {
+            return true;
+        };
+        if !self.may_close(&page).await {
+            return false;
+        }
+        self.drop_page(page.id);
+        true
+    }
+
+    /// The state of every open project's tab.
+    pub fn workspaces(self) -> Vec<Ws> {
+        self.pages
+            .with_untracked(|pages| pages.iter().filter_map(|page| page.ws).collect())
+    }
+
     /// Asks for a folder and opens it as a project.
     pub fn add_project(self) {
         self.task(async move {

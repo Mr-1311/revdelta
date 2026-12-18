@@ -50,6 +50,13 @@ pub fn overlay(ws: Ws) -> AnyElement {
                 )
                 .into_element()
             }
+            Dialog::NewWorktree { start } => modal(
+                "New Worktree",
+                DIALOG_WIDTH,
+                close,
+                worktree_form(ws, repo, start),
+            )
+            .into_element(),
             Dialog::Github => {
                 let taken = ws.active_remote_names();
                 modal(
@@ -227,6 +234,196 @@ fn remote_form(
         .child(buttons(
             move || ws.dialog.set(None),
             action,
+            busy,
+            || false,
+            move || on_button(),
+        ))
+}
+
+/// Makes a worktree for the selected repository: a branch of its own
+/// (new, or one that exists and is checked out nowhere), in a folder
+/// beside the repository unless another is typed.
+fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View {
+    use super::worktrees::{default_folder, typed_folder};
+    use git::worktree::NewBranch;
+    let name = signal(String::new());
+    let folder = signal(String::new());
+    // Typing in the folder stops it following the branch's name.
+    let folder_typed = signal(false);
+    let open_after = signal(true);
+    let error = signal(None::<SharedString>);
+    let busy = signal(false);
+    let current = repo.status.branch.clone();
+    let mut starts: Vec<String> = Vec::new();
+    starts.extend(start.clone());
+    starts.extend(current.clone());
+    for branch in &repo.branches {
+        if !starts.contains(&branch.name) {
+            starts.push(branch.name.clone());
+        }
+    }
+    if starts.is_empty() {
+        starts.push("HEAD".into());
+    }
+    let start_from = signal(starts[0].clone());
+    let starts = signal(starts);
+    let branches = repo.branches.clone();
+    // What the typed name is: a branch to make, one to check out, or one
+    // that is checked out already (in a worktree, or here).
+    let kind = {
+        let repo = repo.clone();
+        computed(move || {
+            let typed = name.get().trim().to_string();
+            match branches.iter().find(|branch| branch.name == typed) {
+                None => Ok(false),
+                Some(branch) if branch.current => Err(format!("{typed} is checked out here.")),
+                Some(_) => match repo.worktree_with(&typed) {
+                    Some(worktree) => Err(format!(
+                        "{typed} is checked out in the worktree “{}”.",
+                        worktree.name()
+                    )),
+                    None => Ok(true),
+                },
+            }
+        })
+    };
+    let picked_start = start.is_some();
+    let submit = std::rc::Rc::new(move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let typed = name.get_untracked().trim().to_string();
+        let place = folder.get_untracked().trim().to_string();
+        if typed.is_empty() || place.is_empty() {
+            error.set(Some("Name the branch and its folder.".into()));
+            return;
+        }
+        let existing = match kind.get_untracked() {
+            Ok(existing) => existing,
+            Err(why) => {
+                error.set(Some(why.into()));
+                return;
+            }
+        };
+        let branch = if existing {
+            NewBranch::Existing(typed)
+        } else {
+            let from = start_from.get_untracked();
+            NewBranch::Create {
+                name: typed,
+                start: (from != "HEAD").then_some(from),
+            }
+        };
+        let target = typed_folder(&place, &repo.path);
+        if target.exists()
+            && std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some())
+        {
+            error.set(Some("That folder exists and has files in it.".into()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let (repo_path, folder_path) = (repo.path.clone(), target.clone());
+        let open = open_after.get_untracked();
+        ws.task(async move {
+            let result = blocking(move || {
+                #[cfg(test)]
+                super::workspace::test_hook::wait_while_held(&repo_path);
+                git::worktree::add(&repo_path, &folder_path, &branch)
+            })
+            .await
+            .expect("git ran");
+            let shown = busy.try_set(false);
+            match result {
+                Ok(()) => {
+                    if shown {
+                        ws.dialog.set(None);
+                    }
+                    ws.toasts
+                        .push(format!("Made the worktree “{}”", display_name(&target)));
+                    ws.refresh();
+                    if open {
+                        ws.shell.open_checkout(target);
+                    }
+                }
+                Err(err) => {
+                    error.try_set(Some(err.message.into()));
+                }
+            }
+        });
+    });
+    let first = element_ref();
+    set_timeout(std::time::Duration::from_millis(50), move || first.focus());
+    let (on_name, on_folder, on_button) = (submit.clone(), submit.clone(), submit);
+    let follow = move || {
+        if !folder_typed.get_untracked() {
+            folder.set(default_folder(ws, &name.get_untracked()));
+        }
+    };
+    view()
+        .gap_3()
+        .child(labeled(
+            "Branch",
+            field(name, "feature-login")
+                .element_ref(&first)
+                .test_id("worktree-branch")
+                .label("Branch")
+                .on_change(move |text_: &str| {
+                    name.set(text_.to_owned());
+                    follow();
+                })
+                .on_submit(move |_: &str| on_name()),
+            None,
+        ))
+        .child(dynamic(move || {
+            let hint = match kind.get() {
+                Ok(true) => "Checks out this existing branch.".to_string(),
+                Ok(false) if name.with(|name| name.trim().is_empty()) => {
+                    "A new branch, or one that exists.".to_string()
+                }
+                Ok(false) => "A new branch.".to_string(),
+                Err(why) => why,
+            };
+            let bad = kind.get().is_err();
+            Some(text(hint).text_xs().mt(px(-8.0)).text_color(if bad {
+                c("danger")
+            } else {
+                c("muted-foreground")
+            }))
+        }))
+        .child(dynamic(move || {
+            // An existing branch starts where it is.
+            if kind.get() == Ok(true) {
+                return None;
+            }
+            Some(labeled(
+                "Start From",
+                chooser(starts, start_from, move || busy.get(), "worktree-start"),
+                picked_start.then(|| "The commit picked in the History.".into()),
+            ))
+        }))
+        .child(labeled(
+            "Folder",
+            field(folder, "~/dev/app.worktrees/feature-login")
+                .test_id("worktree-folder")
+                .label("Folder")
+                .on_change(move |text_: &str| {
+                    folder.set(text_.to_owned());
+                    folder_typed.set(true);
+                })
+                .on_submit(move |_: &str| on_folder()),
+            Some("Beside the repository, so nothing in it needs ignoring.".into()),
+        ))
+        .child(checkbox_row(
+            "Open it when it is made",
+            move || open_after.get(),
+            move || busy.get(),
+            move |on| open_after.set(on),
+        ))
+        .child(error_line(error))
+        .child(buttons(
+            move || ws.dialog.set(None),
+            "Create Worktree",
             busy,
             || false,
             move || on_button(),

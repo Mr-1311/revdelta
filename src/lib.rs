@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod discover;
+pub mod disk;
 pub mod ffmpeg;
 #[allow(dead_code)]
 pub mod git;

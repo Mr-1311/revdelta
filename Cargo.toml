@@ -1,6 +1,6 @@
 [package]
 name = "revdelta"
-version = "0.3.3"
+version = "1.0.0"
 edition = "2024"
 description = "A fast, lightweight git diff viewer and client"
 

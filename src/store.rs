@@ -18,6 +18,19 @@ pub enum Appearance {
     Dark,
 }
 
+/// What a machine's copy of a repository had waiting when last read, kept
+/// so the New Tab page can say so without asking the machine, also after
+/// a restart. Only copies with commits waiting are kept.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Waiting {
+    /// Commits the copy has that the repository here lacks.
+    pub incoming: u32,
+    /// The copy's uncommitted files.
+    pub changed: u32,
+    /// When it was read, in Unix seconds.
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Store {
@@ -44,6 +57,9 @@ pub struct Store {
     /// Where each machine (by id) has its copies of each repository here
     /// (by path), as found there, so reopening needs no new search.
     pub machine_repos: HashMap<String, HashMap<PathBuf, Vec<String>>>,
+    /// What each machine (by id) had waiting for each repository here (by
+    /// path), as last read.
+    pub machine_waiting: HashMap<String, HashMap<PathBuf, Waiting>>,
 }
 
 impl Default for Store {
@@ -62,6 +78,7 @@ impl Default for Store {
             machines: Vec::new(),
             machine_seen: HashMap::new(),
             machine_repos: HashMap::new(),
+            machine_waiting: HashMap::new(),
         }
     }
 }
@@ -131,6 +148,11 @@ impl Store {
         for copies in self.machine_repos.values_mut() {
             copies.retain(|repo, _| !repo.starts_with(project));
         }
+        for waiting in self.machine_waiting.values_mut() {
+            waiting.retain(|repo, _| !repo.starts_with(project));
+        }
+        self.machine_waiting
+            .retain(|_, waiting| !waiting.is_empty());
         if self.last_project.as_deref() == Some(project) {
             self.last_project = None;
         }
@@ -159,6 +181,7 @@ impl Store {
         self.machines.retain(|machine| machine.id != id);
         self.machine_seen.remove(id);
         self.machine_repos.remove(id);
+        self.machine_waiting.remove(id);
     }
 
     /// Notes that machine `id` answered at `at` (Unix seconds).
@@ -182,6 +205,27 @@ impl Store {
             .entry(id.to_string())
             .or_default()
             .insert(repo.to_path_buf(), paths);
+    }
+
+    /// Remembers what machine `id` has waiting for the repository at
+    /// `repo`; nothing waiting (no commits) forgets it.
+    pub fn set_machine_waiting(&mut self, id: &str, repo: &Path, waiting: Option<Waiting>) {
+        match waiting.filter(|waiting| waiting.incoming > 0) {
+            Some(waiting) => {
+                self.machine_waiting
+                    .entry(id.to_string())
+                    .or_default()
+                    .insert(repo.to_path_buf(), waiting);
+            }
+            None => {
+                if let Some(all) = self.machine_waiting.get_mut(id) {
+                    all.remove(repo);
+                    if all.is_empty() {
+                        self.machine_waiting.remove(id);
+                    }
+                }
+            }
+        }
     }
 
     /// The tabs to open on launch: the ones left open, or the last project
@@ -308,12 +352,36 @@ mod tests {
         );
         assert_eq!(back.machine_copies(&mac, Path::new("/q/lib")), None);
 
-        // Forgetting a project forgets where its repositories' copies are.
+        let waiting = Waiting {
+            incoming: 3,
+            changed: 1,
+            at: 1_797_496_200,
+        };
+        store.set_machine_waiting(&mac, Path::new("/p/app"), Some(waiting));
+        store.set_machine_waiting(&other, Path::new("/q/lib"), Some(waiting));
+        store.save(&path).unwrap();
+        assert_eq!(Store::load(&path), store);
+        // Nothing waiting is not kept.
+        store.set_machine_waiting(
+            &other,
+            Path::new("/q/lib"),
+            Some(Waiting {
+                incoming: 0,
+                ..waiting
+            }),
+        );
+        assert!(!store.machine_waiting.contains_key(&other));
+        store.set_machine_waiting(&other, Path::new("/q/lib"), Some(waiting));
+
+        // Forgetting a project forgets where its repositories' copies are,
+        // and what they had waiting.
         store.forget(Path::new("/p"));
         assert_eq!(store.machine_copies(&mac, Path::new("/p/app")), None);
+        assert!(!store.machine_waiting.contains_key(&mac));
         store.remove_machine(&other);
         assert_eq!(store.machines.len(), 1);
         assert!(!store.machine_repos.contains_key(&other));
+        assert!(store.machine_waiting.is_empty());
         store.remove_machine(&mac);
         assert!(store.machine_seen.is_empty() && store.machine(&mac).is_none());
     }

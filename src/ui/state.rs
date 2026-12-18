@@ -511,6 +511,8 @@ pub struct Ws {
     pub terminal_height: Signal<f32>,
     /// The folder the terminal's shell runs in; a new project starts a new one.
     pub terminal_cwd: Signal<Option<PathBuf>>,
+    /// The terminal's sessions on other machines, and the one shown.
+    pub terminal: super::terminal_view::TerminalState,
     pub search: SearchState,
     /// The find bar over the main pane's file.
     pub find: super::find_bar::FindState,
@@ -601,6 +603,7 @@ impl Ws {
             fetch_all_count: signal((0, 0)),
             last_fetch: signal(HashMap::new()),
             terminal_cwd: signal(None),
+            terminal: super::terminal_view::TerminalState::new(),
             search: SearchState {
                 query: signal(String::new()),
                 options: signal(Options::default()),
@@ -1322,6 +1325,18 @@ impl Ws {
         }
         self.terminal_open.set(open);
         self.shell.update_store(|store| store.terminal_open = open);
+    }
+
+    /// Shows the terminal if it is hidden, starting the shell here the
+    /// first time.
+    pub fn show_terminal(self) {
+        if self.terminal_cwd.get_untracked().is_none() {
+            self.terminal_cwd.set(self.terminal_start());
+        }
+        if !self.terminal_open.get_untracked() {
+            self.terminal_open.set(true);
+            self.shell.update_store(|store| store.terminal_open = true);
+        }
     }
 
     /// Remembers a dragged terminal height.

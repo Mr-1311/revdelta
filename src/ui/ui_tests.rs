@@ -480,7 +480,7 @@ fn terminal_toggles_and_opens_in_the_project() {
     let mut ui = open(&root);
     ui.press("label:Terminal");
     ui.app.wait_for("id:terminal").unwrap();
-    ui.app.wait_for("text:Terminal").unwrap();
+    ui.app.wait_for("id:terminal-tab-local").unwrap();
     assert_eq!(
         ui.ws(|ws| ws.terminal_cwd.get_untracked()),
         Some(root.clone())
@@ -493,7 +493,8 @@ fn terminal_toggles_and_opens_in_the_project() {
     ui.key("enter");
     let deadline = Instant::now() + PATIENCE;
     loop {
-        let shown = ui.ws(|_| super::terminal_view::newest_text());
+        let shown =
+            ui.ws(|ws| super::terminal_view::text_of(ws, &super::terminal_view::SessionKey::Local));
         if shown.contains("rev42delta") {
             break;
         }
@@ -511,7 +512,8 @@ fn terminal_toggles_and_opens_in_the_project() {
     assert!(!Store::load(&ui.store).terminal_open);
     // Laid out at no size while hidden, its lines keep their width.
     ui.app.idle(Duration::from_millis(300)).ok();
-    let shown = ui.ws(|_| super::terminal_view::newest_text());
+    let shown =
+        ui.ws(|ws| super::terminal_view::text_of(ws, &super::terminal_view::SessionKey::Local));
     assert!(shown.contains("rev42delta"), "{shown}");
 }
 
@@ -4260,6 +4262,10 @@ fn the_machines_tab_shows_a_copys_commits_and_changes_and_pulls_them() {
     ui.app.wait_for("id:machine-pull").unwrap();
 
     // Pulling fast-forwards this branch to theirs.
+    // A read still running would draw the button again under the press.
+    ui.until("no machine is being read", |ws| {
+        ws.machines.probing.with(|probing| probing.is_empty())
+    });
     ui.press("id:machine-pull");
     let (here, there) = (root.clone(), copy.clone());
     let deadline = Instant::now() + PATIENCE;
@@ -4299,6 +4305,10 @@ fn a_pull_from_a_machine_that_moved_on_too_asks_before_merging() {
             })
     });
     ui.app.answer_dialogs_myself();
+    // A read still running would draw the button again under the press.
+    ui.until("no machine is being read", |ws| {
+        ws.machines.probing.with(|probing| probing.is_empty())
+    });
     ui.press("id:machine-pull");
     ui.answer_dialog("Merge into main");
     let deadline = Instant::now() + PATIENCE;
@@ -4349,4 +4359,182 @@ fn the_bar_shows_machines_only_once_one_is_added() {
     ui.app.wait_for("id:machine-row-shim").unwrap();
     ui.press("id:machines-button");
     ui.app.wait_for("id:machine-menu-shim").unwrap();
+}
+
+/// Waits until session `key`'s terminal shows `wanted`.
+fn until_terminal_shows(ui: &mut Ui, key: super::terminal_view::SessionKey, wanted: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let of = key.clone();
+        let shown = ui.ws(move |ws| super::terminal_view::text_of(ws, &of));
+        if shown.contains(wanted) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{wanted} never showed in {key:?}: {shown}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_terminal_on_a_machine_opens_beside_the_one_here() {
+    use super::terminal_view::SessionKey;
+    let (_dir, root, copy, machine) = machine_and_copy();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    // The shell here first.
+    ui.press("label:Terminal");
+    ui.type_into("label:Terminal input", "echo here$((1+1))");
+    ui.key("enter");
+    until_terminal_shows(&mut ui, SessionKey::Local, "here2");
+
+    // Once the machine's copy is found, its terminal opens in it.
+    ui.press("id:tab-machines");
+    ui.until("the copy is found", |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, "shim").copy.is_some()
+    });
+    ui.press("id:machine-terminal");
+    ui.app.wait_for("id:terminal-tab-shim").unwrap();
+    assert_eq!(
+        ui.ws(|ws| ws.terminal.shown.get_untracked()),
+        SessionKey::Machine("shim".into())
+    );
+    let remote = SessionKey::Machine("shim".into());
+    ui.type_into("label:Terminal input on Shim", "pwd; echo there$((2+3))");
+    ui.key("enter");
+    until_terminal_shows(&mut ui, remote.clone(), "there5");
+    until_terminal_shows(&mut ui, remote.clone(), &copy.display().to_string());
+    // The shell here kept running, with what it showed.
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::Local)));
+    until_terminal_shows(&mut ui, SessionKey::Local, "here2");
+
+    // Opened again, the machine's session is the same one.
+    ui.press("id:terminal-tab-local");
+    assert_eq!(
+        ui.ws(|ws| ws.terminal.shown.get_untracked()),
+        SessionKey::Local
+    );
+    ui.press("id:machine-terminal");
+    assert_eq!(ui.ws(|ws| ws.terminal.remotes.with_untracked(Vec::len)), 1);
+    assert_eq!(
+        ui.ws(|ws| ws.terminal.shown.get_untracked()),
+        remote.clone()
+    );
+    until_terminal_shows(&mut ui, remote.clone(), "there5");
+
+    // Its ssh exiting says so, with a way to start it again.
+    ui.type_into("label:Terminal input on Shim", "exit");
+    ui.key("enter");
+    ui.app.wait_for("id:terminal-ended").unwrap();
+    let ended = remote.clone();
+    assert!(!ui.ws(move |ws| ws.terminal.running(&ended)));
+    ui.press("id:terminal-restart-shim");
+    let restarted = remote.clone();
+    ui.until("the session runs again", move |ws| {
+        ws.terminal.running(&restarted)
+    });
+
+    // Closing it hangs it up, and the shell here shows again.
+    ui.press("id:terminal-close-shim");
+    ui.app
+        .wait_for_gone("id:terminal-tab-shim", PATIENCE)
+        .unwrap();
+    assert_eq!(
+        ui.ws(|ws| ws.terminal.shown.get_untracked()),
+        SessionKey::Local
+    );
+    assert!(ui.ws(|ws| ws.terminal.remotes.with_untracked(Vec::is_empty)));
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::Local)));
+    // The shell here ending offers to start it again, as before.
+    ui.type_into("label:Terminal input", "exit");
+    ui.key("enter");
+    ui.press("id:terminal-restart");
+    ui.until("the shell here runs again", |ws| {
+        ws.terminal.running(&SessionKey::Local)
+    });
+
+    // The bar's menu opens one too.
+    ui.press("id:machines-button");
+    ui.press("id:machine-menu-shim");
+    ui.press("id:machine-menu-terminal-shim");
+    ui.app.wait_for("id:terminal-tab-shim").unwrap();
+}
+
+#[test]
+fn a_machine_that_refuses_the_key_offers_ssh_in_a_terminal() {
+    let (_dir, root) = nested_repo();
+    crate::machine::testing::install_shim();
+    let mut machine = crate::machine::Machine::new("Box", "denied-box", &[]);
+    // Connected before, so the refusal comes from reading the copy.
+    machine.git = Some("/usr/bin/git".into());
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.app.wait_for("id:machine-open-ssh").unwrap();
+    // Not offline: a terminal is how the user fixes it.
+    assert!(ui.app.screen().enabled("id:machine-terminal").unwrap());
+    ui.press("id:machine-open-ssh");
+    ui.app.wait_for("id:terminal-tab-box").unwrap();
+    // The shim refuses again, as ssh would without the password.
+    ui.app.wait_for("id:terminal-ended").unwrap();
+    until_terminal_shows(
+        &mut ui,
+        super::terminal_view::SessionKey::Machine("box".into()),
+        "Permission denied",
+    );
+}
+
+#[test]
+fn an_offline_machine_has_no_terminal() {
+    let (_dir, root) = nested_repo();
+    crate::machine::testing::install_shim();
+    let machine = crate::machine::Machine::new("Laptop", "offline-laptop", &[]);
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.app.wait_for("text:Laptop is offline").unwrap();
+    ui.app.wait_for("id:machine-terminal").unwrap();
+    assert!(!ui.app.screen().enabled("id:machine-terminal").unwrap());
+}
+
+#[test]
+fn a_new_tab_badge_shows_what_a_machine_has_waiting_and_opens_it() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "b.txt", "two\n");
+    commit_all(&copy, "second");
+    write(&copy, "c.txt", "three\n");
+    commit_all(&copy, "third");
+    write(&copy, "a.txt", "changed there\n");
+    let mut ui = open_with_machines(&root, vec![machine.clone()]);
+    ui.press("id:tab-machines");
+    ui.until("its commits are counted", |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, "shim").incoming() == 2
+    });
+    // What was read is kept for the New Tab page.
+    let waiting = Store::load(&ui.store).machine_waiting["shim"][&root];
+    assert_eq!((waiting.incoming, waiting.changed), (2, 1));
+    ui.shell(|shell| shell.new_tab());
+    ui.app.wait_for("id:project-waiting-app").unwrap();
+    ui.app.wait_for("text:Shim ↓2 · 1 changed").unwrap();
+
+    // After a restart, with no tab open: it shows from the store alone,
+    // and pressing it opens the project on its Machines tab.
+    let config = tempfile::tempdir().unwrap();
+    let mut store = Store::load(&ui.store);
+    store.open_tabs.clear();
+    store.last_project = None;
+    store.save(&config.path().join("projects.json")).unwrap();
+    drop(ui);
+    let mut ui = start(None, config, None);
+    assert_eq!(ui.tabs(), [None]);
+    ui.press("id:project-waiting-app");
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    assert_eq!(ui.tabs(), [Some(root.clone())]);
+    assert_eq!(ui.ws(|ws| ws.tab.get_untracked()), Tab::Machines);
+    assert_eq!(
+        ui.ws(|ws| ws.machines.picked.get_untracked()),
+        Some("shim".to_string())
+    );
+    ui.app.wait_for("id:machine-row-shim").unwrap();
 }

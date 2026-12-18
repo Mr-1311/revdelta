@@ -16,7 +16,7 @@ use super::state::Ws;
 use crate::app::display_name;
 use crate::discover::discover_home;
 use crate::machine::Machine;
-use crate::store::{Appearance, Store};
+use crate::store::{Appearance, Store, Waiting};
 
 /// A tab: a project, or the New Tab page.
 #[derive(Clone)]
@@ -61,6 +61,9 @@ pub struct Shell {
     pub machines: Signal<Vec<Machine>>,
     /// When each machine (by id) last answered, in Unix seconds.
     pub machine_seen: Signal<HashMap<String, i64>>,
+    /// What each machine (by id) had waiting for each repository, as last
+    /// read: the New Tab page's badges.
+    pub machine_waiting: Signal<HashMap<String, HashMap<PathBuf, Waiting>>>,
     /// The window has the keyboard's focus: the user is at it.
     pub focused: Signal<bool>,
 }
@@ -83,6 +86,7 @@ impl Shell {
             projects: signal(store.projects.clone()),
             machines: signal(store.machines.clone()),
             machine_seen: signal(store.machine_seen.clone()),
+            machine_waiting: signal(store.machine_waiting.clone()),
             focused: signal(true),
             appearance: signal(store.appearance),
             soft_wrap: signal(store.soft_wrap),
@@ -159,6 +163,13 @@ impl Shell {
         }
         if self.machine_seen.with_untracked(|known| *known != seen) {
             self.machine_seen.set(seen);
+        }
+        let waiting = self.store.with(|store| store.machine_waiting.clone());
+        if self
+            .machine_waiting
+            .with_untracked(|known| *known != waiting)
+        {
+            self.machine_waiting.set(waiting);
         }
     }
 
@@ -548,6 +559,20 @@ impl Shell {
         let wrap = !self.soft_wrap.get_untracked();
         self.soft_wrap.set(wrap);
         self.update_store(|store| store.soft_wrap = wrap);
+    }
+
+    /// Shows `project` on its Machines tab, with machine `id` picked and
+    /// `repo` selected: what a New Tab badge points at.
+    pub fn open_machines(self, project: PathBuf, id: String, repo: PathBuf) {
+        self.open(project);
+        let Some(ws) = self.current() else {
+            return;
+        };
+        // Before its repositories are read, the selection waits for them.
+        ws.set_active_repo(repo);
+        ws.machines.picked.set(Some(id));
+        super::machines::close_inspect(ws);
+        ws.set_tab(super::state::Tab::Machines);
     }
 
     /// Whether `project` has a tab.

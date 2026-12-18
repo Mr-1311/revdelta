@@ -1,12 +1,24 @@
 //! A shell running in a pseudo-terminal, through `portable-pty` (ConPTY on
-//! Windows). No UI types: the view feeds what the shell prints to NSH's
-//! terminal and sends back what the user types.
+//! Windows): the user's own, or ssh to another machine. No UI types: the
+//! view feeds what the shell prints to NSH's terminal and sends back what
+//! the user types.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// What runs in the pseudo-terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    /// The user's login shell.
+    Shell,
+    /// A program and its arguments, such as an interactive ssh to another
+    /// machine (`crate::machine::ssh::terminal_command`).
+    Command(OsString, Vec<String>),
+}
 
 /// What the shell's side sends the view.
 #[derive(Debug)]
@@ -28,9 +40,10 @@ pub struct Pty {
 }
 
 impl Pty {
-    /// Starts the user's login shell in `cwd`, `columns` × `lines` cells.
-    /// The receiver reports its output and its exit.
+    /// Starts `program` in `cwd`, `columns` × `lines` cells. The receiver
+    /// reports its output and its exit.
     pub fn spawn(
+        program: &Program,
         cwd: &Path,
         columns: u16,
         lines: u16,
@@ -40,7 +53,7 @@ impl Pty {
             .map_err(std::io::Error::other)?;
         let mut child = pair
             .slave
-            .spawn_command(command(cwd))
+            .spawn_command(command(program, cwd))
             .map_err(std::io::Error::other)?;
         // The shell holds the only other end now, so the reader sees the
         // end of its output once the shell (and what it started) is gone.
@@ -132,13 +145,17 @@ fn size(columns: u16, lines: u16) -> PtySize {
     }
 }
 
-/// The login shell (the user's from the password database on Unix,
-/// PowerShell on Windows) in `cwd`, told what terminal it is in.
-fn command(cwd: &Path) -> CommandBuilder {
-    let mut command = if cfg!(windows) {
-        CommandBuilder::new("powershell")
-    } else {
-        CommandBuilder::new_default_prog()
+/// `program` in `cwd`, told what terminal it is in. The login shell is
+/// the user's from the password database on Unix, PowerShell on Windows.
+fn command(program: &Program, cwd: &Path) -> CommandBuilder {
+    let mut command = match program {
+        Program::Command(program, args) => {
+            let mut command = CommandBuilder::new(program);
+            command.args(args);
+            command
+        }
+        Program::Shell if cfg!(windows) => CommandBuilder::new("powershell"),
+        Program::Shell => CommandBuilder::new_default_prog(),
     };
     command.cwd(cwd);
     command.env("TERM", "xterm-256color");
@@ -165,7 +182,7 @@ mod tests {
     fn runs_commands_in_its_folder_and_reports_its_exit() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("marker-file.txt"), "").unwrap();
-        let (pty, events) = Pty::spawn(dir.path(), 80, 24).unwrap();
+        let (pty, events) = Pty::spawn(&Program::Shell, dir.path(), 80, 24).unwrap();
         pty.write(&b"ls; exit\r"[..]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut output = Vec::new();

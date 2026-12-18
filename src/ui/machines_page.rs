@@ -542,6 +542,24 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
             .test_id("machine-push-pull"),
             push_hint,
         );
+        let terminal_hint = machines::terminal_blocked(ws, &id).unwrap_or_else(|| {
+            format!(
+                "A shell on {name}, in its copy of the repository, in the terminal under this page"
+            )
+        });
+        let typed = id.clone();
+        let terminal = tip(
+            btn(
+                Tone::Outline,
+                Size::Small,
+                Some(Icon::SquareTerminal),
+                Some(format!("Terminal on {name}").into()),
+                move || super::terminal_view::open_on_machine(ws, &typed),
+            )
+            .disabled(machines::terminal_blocked(ws, &id).is_some())
+            .test_id("machine-terminal"),
+            terminal_hint,
+        );
         let asked = id.clone();
         let refresh = icon_button(Icon::RefreshCw, format!("Ask {name} again"), move || {
             machines::probe_machine(ws, &asked, How::FORCED)
@@ -585,6 +603,7 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
                 .gap_1p5()
                 .child(pull)
                 .child(push)
+                .child(terminal)
                 .child(view().flex_1())
                 .child(refresh)
                 .child(more),
@@ -688,6 +707,26 @@ fn banner(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyElem
                         );
                 } else {
                     buttons = buttons.child(retry());
+                }
+                // The terminal's ssh asks for what batch mode refuses: a
+                // password, or whether to trust the host key.
+                let fix = match err.kind {
+                    ErrorKind::Auth => Some(("Open SSH in Terminal", "machine-open-ssh")),
+                    ErrorKind::HostKey => Some(("Verify in Terminal", "machine-verify-host")),
+                    _ => None,
+                };
+                if let Some((label, test_id)) = fix {
+                    let typed = id.clone();
+                    buttons = buttons.child(
+                        btn(
+                            Tone::Secondary,
+                            Size::Tiny,
+                            Some(Icon::SquareTerminal),
+                            Some(label.into()),
+                            move || super::terminal_view::open_on_machine(ws, &typed),
+                        )
+                        .test_id(test_id),
+                    );
                 }
                 return Some(note_box(
                     which,
@@ -1139,17 +1178,39 @@ fn changes(ws: Ws, machine: &Machine, known: Memo<Known>) -> AnyElement {
                     .into_element()
             })
             .collect();
+        let blocked = machines::terminal_blocked(ws, &machine.id);
+        let typed = machine.id.clone();
+        let open = tip(
+            btn(
+                Tone::Ghost,
+                Size::Tiny,
+                Some(Icon::SquareTerminal),
+                Some(format!("Terminal on {name}").into()),
+                move || super::terminal_view::open_on_machine(ws, &typed),
+            )
+            .disabled(blocked.is_some())
+            .test_id("machine-changes-terminal"),
+            blocked.unwrap_or_else(|| format!("Commit or stash them in a shell on {name}")),
+        );
         Some(
             card_box(title)
                 .test_id("machine-changes")
                 .children(rows)
                 .child(
-                    text(format!(
-                        "Read-only. Use a terminal on {name} to commit or stash."
-                    ))
-                    .pt_1()
-                    .text_xs()
-                    .text_color(c("muted-foreground")),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            text(format!(
+                                "Read-only. Use a terminal on {name} to commit or stash."
+                            ))
+                            .text_xs()
+                            .text_color(c("muted-foreground")),
+                        )
+                        .child(open),
                 ),
         )
     })

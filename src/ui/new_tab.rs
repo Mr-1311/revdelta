@@ -8,12 +8,18 @@ use std::time::Duration;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
-use super::kit::{Size, Tone, btn, c, count_pill, empty_block, field, icon, line, tip};
+use super::kit::{
+    Size, Tone, btn, c, count_pill, empty_block, field, icon, line, tip, tip_live, tok,
+};
+use super::machines::commits_words;
 use super::shell::Shell;
-use crate::app::{display_name, matches_filter, tilde_path};
+use crate::app::{display_name, matches_filter, relative_time, tilde_path};
 
 const WIDTH: f32 = 1000.0;
 const ROW: f32 = 46.0;
+/// A badge read longer ago than this (seconds) is dimmed: the machine may
+/// have moved on since.
+const STALE: i64 = 60 * 60;
 
 /// What is shown of the found repositories: those not added yet that match.
 fn found_rows(shell: Shell, query: &str) -> Option<Vec<PathBuf>> {
@@ -257,6 +263,7 @@ fn row(shell: Shell, path: PathBuf, known: bool) -> View {
                         .text_color(c("muted-foreground")),
                 ),
         )
+        .child(known.then(|| waiting_badge(shell, &path)))
         .child(open_tab.map(|is_open| {
             when(is_open, || {
                 text("Open")
@@ -283,4 +290,172 @@ fn remove_button(shell: Shell, path: &Path) -> View {
         .label("Remove from List")
         .on_press(move || shell.remove_project(path.clone()))
         .child(icon(Icon::X, 13.0, c("muted-foreground")))
+}
+
+/// What one machine has waiting for a project's repositories, as last read.
+#[derive(Debug, Clone, PartialEq)]
+struct Waiting {
+    machine: String,
+    name: String,
+    /// Commits its copies have that the repositories here lack.
+    incoming: u32,
+    /// Its copies' uncommitted files.
+    changed: u32,
+    /// When the oldest of it was read.
+    at: i64,
+    /// The repository with the most commits waiting: the one to show.
+    repo: PathBuf,
+}
+
+/// The machines with commits waiting for a repository of `project`, most
+/// first, from what the store keeps of the last reads (tracked). Never asks
+/// a machine: the page must stay instant.
+fn waiting_in(shell: Shell, project: &Path) -> Vec<Waiting> {
+    let machines = shell.machines.get();
+    let mut found: Vec<Waiting> = shell.machine_waiting.with(|all| {
+        machines
+            .iter()
+            .filter_map(|machine| {
+                let repos = all.get(&machine.id)?;
+                let mut theirs: Vec<(&PathBuf, &crate::store::Waiting)> = repos
+                    .iter()
+                    .filter(|(repo, waiting)| repo.starts_with(project) && waiting.incoming > 0)
+                    .collect();
+                theirs.sort_by_key(|(repo, waiting)| (std::cmp::Reverse(waiting.incoming), *repo));
+                let (repo, _) = theirs.first()?;
+                Some(Waiting {
+                    machine: machine.id.clone(),
+                    name: machine.name.clone(),
+                    incoming: theirs.iter().map(|(_, waiting)| waiting.incoming).sum(),
+                    changed: theirs.iter().map(|(_, waiting)| waiting.changed).sum(),
+                    at: theirs
+                        .iter()
+                        .map(|(_, waiting)| waiting.at)
+                        .min()
+                        .unwrap_or(0),
+                    repo: (*repo).clone(),
+                })
+            })
+            .collect()
+    });
+    found.sort_by_key(|waiting| std::cmp::Reverse(waiting.incoming));
+    found
+}
+
+/// What a project's badge says: `mac ↓3`, `mac ↓3 · 2 changed`, or
+/// `2 machines ↓`.
+fn badge_text(waiting: &[Waiting]) -> String {
+    match waiting {
+        [] => String::new(),
+        [one] if one.changed > 0 => {
+            format!("{} ↓{} · {} changed", one.name, one.incoming, one.changed)
+        }
+        [one] => format!("{} ↓{}", one.name, one.incoming),
+        several => format!("{} machines ↓", several.len()),
+    }
+}
+
+/// The pill at a project's row's end while another machine has commits
+/// its repositories lack: pressing it shows them in the project's
+/// Machines tab. Dimmed once it was read a while ago.
+fn waiting_badge(shell: Shell, project: &Path) -> AnyElement {
+    let project = project.to_path_buf();
+    let waiting = {
+        let project = project.clone();
+        computed(move || waiting_in(shell, &project))
+    };
+    dynamic(move || {
+        let waiting = waiting.get();
+        let first = waiting.first()?.clone();
+        let now = crate::machine::now();
+        let stale = waiting.iter().any(|waiting| now - waiting.at > STALE);
+        let color = if stale { "muted-foreground" } else { "primary" };
+        let hint = {
+            let waiting = waiting.clone();
+            move || -> SharedString {
+                let now = crate::machine::now();
+                waiting
+                    .iter()
+                    .map(|waiting| {
+                        let mut line = format!(
+                            "{} has {} this project lacks",
+                            waiting.name,
+                            commits_words(waiting.incoming)
+                        );
+                        if waiting.changed > 0 {
+                            line.push_str(&format!(
+                                ", and {} uncommitted",
+                                match waiting.changed {
+                                    1 => "1 file".to_string(),
+                                    n => format!("{n} files"),
+                                }
+                            ));
+                        }
+                        line.push_str(&format!(" · as of {}", relative_time(waiting.at, now)));
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into()
+            }
+        };
+        let opened = project.clone();
+        let name = display_name(&project);
+        Some(tip_live(
+            view()
+                .flex_row()
+                .flex_none()
+                .max_w(px(200.0))
+                .items_center()
+                .gap_1()
+                .h(px(20.0))
+                .px_2()
+                .rounded_full()
+                .bg(move || tok(color).opacity(0.12))
+                .hover(move |s| s.bg(move || tok(color).opacity(0.22)))
+                .cursor(Cursor::Pointer)
+                .role(AccessibilityRole::Button)
+                .label(format!("Show in Machines: {}", badge_text(&waiting)))
+                .test_id(&format!("project-waiting-{name}"))
+                .on_press(move || {
+                    shell.open_machines(opened.clone(), first.machine.clone(), first.repo.clone())
+                })
+                .child(
+                    text(badge_text(&waiting))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(color))
+                        .number_of_lines(1),
+                ),
+            hint,
+            Placement::Bottom,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting(name: &str, incoming: u32, changed: u32) -> Waiting {
+        Waiting {
+            machine: name.to_lowercase(),
+            name: name.to_string(),
+            incoming,
+            changed,
+            at: 0,
+            repo: PathBuf::from("/p"),
+        }
+    }
+
+    #[test]
+    fn badges_say_what_waits_in_few_words() {
+        assert_eq!(badge_text(&[]), "");
+        assert_eq!(badge_text(&[waiting("mac", 3, 0)]), "mac ↓3");
+        assert_eq!(badge_text(&[waiting("mac", 3, 2)]), "mac ↓3 · 2 changed");
+        assert_eq!(
+            badge_text(&[waiting("mac", 3, 2), waiting("pc", 1, 0)]),
+            "2 machines ↓"
+        );
+    }
 }

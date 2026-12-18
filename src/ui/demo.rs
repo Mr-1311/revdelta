@@ -141,7 +141,23 @@ fn step_once(shell: Shell, step: &str) {
         "github" => ws.dialog.set(Some(Dialog::Github)),
         "terminal" => ws.toggle_terminal(),
         // Runs a command in the open terminal.
-        "term" => super::terminal_view::run_command(argument),
+        "term" => super::terminal_view::run_command(ws, argument),
+        // `machine-terminal 0`: a terminal on the first machine, beside the
+        // shell here.
+        "machine-terminal" => {
+            let index = argument.parse().unwrap_or(0);
+            let id = shell
+                .machines
+                .with_untracked(|all| all.get(index).map(|machine| machine.id.clone()));
+            if let Some(id) = id {
+                super::terminal_view::open_on_machine(ws, &id);
+            }
+        }
+        // `terminal-tab local`, `terminal-tab mac`: that session shows.
+        "terminal-tab" => ws.terminal.shown.set(match argument {
+            "local" | "" => super::terminal_view::SessionKey::Local,
+            id => super::terminal_view::SessionKey::Machine(id.to_string()),
+        }),
         "file" => {
             if let Some(project) = project {
                 ws.open(Shown::File(project.join(argument)));

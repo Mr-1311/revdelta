@@ -31,6 +31,7 @@ use crate::machine::discover::Candidate;
 use crate::machine::fetch::{self, PullOutcome};
 use crate::machine::remote::{self, RemoteStatus};
 use crate::machine::{self, ErrorKind, Machine, MachineError, RemoteOs};
+use crate::store::Waiting;
 
 /// How many commits each list shows.
 pub const LISTED: usize = 50;
@@ -667,6 +668,27 @@ fn apply(ws: Ws, key: &Key, learned: Option<remote::Probe>, result: machine::Res
             if let Some(copies) = searched {
                 store.set_machine_copies(id, repo, copies);
             }
+            // For the New Tab page, which never asks a machine.
+            if store.machine(id).is_some() {
+                match &result {
+                    Ok(read) => store.set_machine_waiting(
+                        id,
+                        repo,
+                        read.apart.map(|apart| Waiting {
+                            incoming: apart.theirs,
+                            changed: read
+                                .status
+                                .as_ref()
+                                .map_or(0, |status| status.status.entries.len() as u32),
+                            at: now,
+                        }),
+                    ),
+                    Err(err) if err.kind == ErrorKind::NoRepository => {
+                        store.set_machine_waiting(id, repo, None)
+                    }
+                    Err(_) => {}
+                }
+            }
         });
     }
     let reach = match &result {
@@ -1225,6 +1247,7 @@ pub fn remove(ws: Ws, id: String) {
         .await
         .expect("background work panicked");
         for tab in shell.workspaces() {
+            super::terminal_view::close_on_machine(tab, &id);
             let state = tab.machines;
             state.known.update(|known| known.retain(|(_, of), _| *of != id));
             state.reach.update(|reach| {
@@ -1642,6 +1665,19 @@ pub fn summary(ws: Ws, repo: &Path, id: &str) -> String {
     parts.join(" · ")
 }
 
+/// Why a terminal on machine `id` cannot open now: it is offline
+/// (tracked). One that refused the key or the host key still can, as it
+/// is where the user fixes that.
+pub fn terminal_blocked(ws: Ws, id: &str) -> Option<String> {
+    match reach(ws, id) {
+        Some(Reach::Offline) => {
+            let name = machine_of(ws.shell, id).map_or_else(|| id.to_string(), |m| m.name);
+            Some(format!("{name} is offline"))
+        }
+        _ => None,
+    }
+}
+
 /// The bar's Machines button, on its right beside the remote: what the
 /// machines have that this repository lacks, and a menu to pull it. Only
 /// once a machine is added.
@@ -1731,7 +1767,7 @@ fn menu_entries(ws: Ws) -> Vec<Entry> {
         let name = machine.name.clone();
         let count = known.incoming();
         let summary = summary(ws, &repo.path, &id);
-        let (pulled, pushed, shown) = (id.clone(), id.clone(), id.clone());
+        let (pulled, pushed, shown, typed) = (id.clone(), id.clone(), id.clone(), id.clone());
         let items = vec![
             item(
                 if count > 0 {
@@ -1750,6 +1786,12 @@ fn menu_entries(ws: Ws) -> Vec<Entry> {
             .icon(Icon::ArrowUpFromLine)
             .disabled(!usable || repo.remotes.is_empty()),
             Entry::Separator,
+            item(format!("Terminal on {name}"), move || {
+                super::terminal_view::open_on_machine(ws, &typed)
+            })
+            .icon(Icon::SquareTerminal)
+            .disabled(terminal_blocked(ws, &id).is_some())
+            .id(format!("machine-menu-terminal-{id}")),
             item("Inspect in Machines…", move || {
                 ws.machines.picked.set(Some(shown.clone()));
                 ws.machines.inspect.set(None);

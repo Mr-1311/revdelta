@@ -81,33 +81,46 @@ pub fn unquote(path: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// The `-c` options every git call gets, here and on other machines
+/// (`crate::machine` passes the same list to a remote git).
+pub(crate) const CONFIG: [&str; 10] = [
+    // Paths come back verbatim instead of octal-escaped.
+    "-c",
+    "core.quotePath=false",
+    // Patches name their files `a/…` and `b/…`, as the diff view and the
+    // parsers here read them, whatever the user's own diffs use (`i/` and
+    // `w/` under `diff.mnemonicPrefix`, none under `diff.noprefix`, their
+    // own under `diff.srcPrefix`).
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.srcPrefix=a/",
+    "-c",
+    "diff.dstPrefix=b/",
+];
+
+/// The environment every git call gets, here and on other machines.
+pub(crate) const ENV: [(&str, &str); 4] = [
+    // A path is a file's name, never a pattern: discarding `a[1].log`
+    // must not delete `a1.log` too.
+    ("GIT_LITERAL_PATHSPECS", "1"),
+    // Never block on a credential or editor prompt we cannot show.
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_EDITOR", "true"),
+    // Background status calls must not fight the user's own git for the
+    // index lock.
+    ("GIT_OPTIONAL_LOCKS", "0"),
+];
+
 fn command(repo: &Path, args: &[&str]) -> Command {
     let mut cmd = crate::app::background_command("git");
     cmd.arg("-C")
         .arg(repo)
-        // Paths come back verbatim instead of octal-escaped.
-        .args(["-c", "core.quotePath=false"])
-        // Patches name their files `a/…` and `b/…`, as the diff view and
-        // the parsers here read them, whatever the user's own diffs use
-        // (`i/` and `w/` under `diff.mnemonicPrefix`, none under
-        // `diff.noprefix`, their own under `diff.srcPrefix`).
-        .args([
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "-c",
-            "diff.noprefix=false",
-        ])
-        .args(["-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/"])
+        .args(CONFIG)
         .args(args)
-        // A path is a file's name, never a pattern: discarding `a[1].log`
-        // must not delete `a1.log` too.
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        // Never block on a credential or editor prompt we cannot show.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true")
-        // Background status calls must not fight the user's own git for the
-        // index lock.
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(ENV)
         .stdin(Stdio::null());
     cmd
 }
@@ -212,11 +225,23 @@ pub(crate) fn parse_progress(line: &str) -> Option<Progress> {
 pub(crate) fn run_progress(
     repo: &Path,
     args: &[&str],
+    progress: impl FnMut(Progress),
+) -> Result<()> {
+    run_progress_with(repo, args, &[], progress)
+}
+
+/// [`run_progress`] with `env` set for git too (how a fetch from another
+/// machine reaches it over ssh).
+pub(crate) fn run_progress_with(
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, String)],
     mut progress: impl FnMut(Progress),
 ) -> Result<()> {
     use std::io::Read;
 
     let mut child = command(repo, args)
+        .envs(env.iter().map(|(key, value)| (*key, value)))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

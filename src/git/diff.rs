@@ -14,7 +14,7 @@ pub enum Context {
 }
 
 impl Context {
-    fn flag(self) -> &'static str {
+    pub(crate) fn flag(self) -> &'static str {
         match self {
             Self::Hunks => "--unified=3",
             // More lines than any file the app will show.

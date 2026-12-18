@@ -28,30 +28,50 @@ pub struct CommitFile {
 
 const FORMAT: &str = "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D";
 
+/// The refs that decorate a commit (`%D`): git's own default set, named
+/// outright so that neither `log.initialDecorationSet=all` nor
+/// `log.excludeDecoration` in the user's config brings in the refs fetched
+/// from other machines (`refs/machines/…`), which are no branches of
+/// this repository. The user's exclusions still apply.
+const DECORATE: [&str; 5] = [
+    "--decorate-refs=HEAD",
+    "--decorate-refs=refs/heads/",
+    "--decorate-refs=refs/remotes/",
+    "--decorate-refs=refs/tags/",
+    "--decorate-refs=refs/stash",
+];
+
 /// One page of history from HEAD, newest first.
 pub fn log(repo: &Path, skip: usize, limit: usize) -> Result<Vec<Commit>> {
     // `git log` errors on a repository with no commits yet.
     if run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
         return Ok(Vec::new());
     }
-    let out = run(
-        repo,
-        &[
-            "log",
-            "-z",
-            FORMAT,
-            "-n",
-            &limit.to_string(),
-            "--skip",
-            &skip.to_string(),
-        ],
-    )?;
+    let (limit, skip) = (limit.to_string(), skip.to_string());
+    let mut args = vec!["log", "-z", FORMAT];
+    args.extend(DECORATE);
+    args.extend(["-n", &limit, "--skip", &skip]);
+    let out = run(repo, &args)?;
+    Ok(out.split('\0').filter_map(parse_commit).collect())
+}
+
+/// Up to `limit` commits reachable from `from` but not from `not`, newest
+/// first: the commits one side of a comparison has that the other lacks.
+pub fn range(repo: &Path, from: &str, not: &str, limit: usize) -> Result<Vec<Commit>> {
+    let mut args = vec!["log", "-z", FORMAT];
+    args.extend(DECORATE);
+    let limit = limit.to_string();
+    args.extend(["-n", &limit, from, "--not", not, "--"]);
+    let out = run(repo, &args)?;
     Ok(out.split('\0').filter_map(parse_commit).collect())
 }
 
 /// The commit `hash` names, on its own.
 pub fn commit(repo: &Path, hash: &str) -> Result<Option<Commit>> {
-    let out = run(repo, &["show", "-s", "-z", FORMAT, hash, "--"])?;
+    let mut args = vec!["show", "-s", "-z", FORMAT];
+    args.extend(DECORATE);
+    args.extend([hash, "--"]);
+    let out = run(repo, &args)?;
     Ok(out.split('\0').find_map(parse_commit))
 }
 
@@ -75,23 +95,11 @@ pub fn file_log(repo: &Path, path: &str, skip: usize, limit: usize) -> Result<Ve
         return Ok(Vec::new());
     }
     let format = format!("--format=%x1e{}", &FORMAT["--format=".len()..]);
-    let out = run(
-        repo,
-        &[
-            "log",
-            "--follow",
-            "-M",
-            "--numstat",
-            "--no-color",
-            &format,
-            "-n",
-            &limit.to_string(),
-            "--skip",
-            &skip.to_string(),
-            "--",
-            path,
-        ],
-    )?;
+    let (limit, skip) = (limit.to_string(), skip.to_string());
+    let mut args = vec!["log", "--follow", "-M", "--numstat", "--no-color", &format];
+    args.extend(DECORATE);
+    args.extend(["-n", &limit, "--skip", &skip, "--", path]);
+    let out = run(repo, &args)?;
     Ok(parse_file_log(&out, path))
 }
 
@@ -177,19 +185,11 @@ pub fn line_log(
     }
     let format = format!("--format=%x1e{}", &FORMAT["--format=".len()..]);
     let range = format!("-L{start},{end}:{path}");
-    let out = run(
-        repo,
-        &[
-            "log",
-            &range,
-            "--no-color",
-            &format,
-            "-n",
-            &limit.to_string(),
-            "--skip",
-            &skip.to_string(),
-        ],
-    )?;
+    let (limit, skip) = (limit.to_string(), skip.to_string());
+    let mut args = vec!["log", &range, "--no-color", &format];
+    args.extend(DECORATE);
+    args.extend(["-n", &limit, "--skip", &skip]);
+    let out = run(repo, &args)?;
     Ok(parse_line_log(&out, path))
 }
 

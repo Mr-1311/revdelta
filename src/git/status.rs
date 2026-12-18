@@ -114,7 +114,8 @@ pub fn unpublished(repo: &Path) -> Result<u32> {
     Ok(out.trim().parse().unwrap_or(0))
 }
 
-fn parse(out: &str) -> RepoStatus {
+/// `git status --porcelain=v2 -z --branch` output, read into a status.
+pub(crate) fn parse(out: &str) -> RepoStatus {
     let mut status = RepoStatus::default();
     let mut saw_ab = false;
     let mut records = out.split('\0');

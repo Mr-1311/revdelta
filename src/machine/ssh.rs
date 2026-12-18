@@ -1,0 +1,550 @@
+//! Running commands on another machine through the system's `ssh`. Every
+//! call to a machine goes through [`run`]: it never asks for a password or
+//! accepts a host key (`BatchMode`), gives up on an unreachable machine in
+//! seconds, shares one connection per machine between calls on Unix, and
+//! runs at most [`PER_MACHINE`] at once on a machine, below the 10 sessions
+//! an ssh server allows by default.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
+
+use super::{ErrorKind, MachineError, Result};
+
+/// How many ssh processes may talk to one machine at once.
+pub const PER_MACHINE: usize = 4;
+
+/// The ssh program a test points at instead (a shim that runs commands
+/// here), set once for the whole test run.
+#[cfg(test)]
+pub(crate) static TEST_PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The ssh program to run, and whether it is the system's own: another
+/// one (`REVDELTA_SSH`, for tests) shares no connections.
+fn program() -> (OsString, bool) {
+    #[cfg(test)]
+    if let Some(shim) = TEST_PROGRAM.get() {
+        return (shim.clone().into_os_string(), false);
+    }
+    match std::env::var_os("REVDELTA_SSH").filter(|program| !program.is_empty()) {
+        Some(program) => (program, false),
+        // Windows has OpenSSH in System32; git's own sh, which runs the
+        // command a fetch gets, would otherwise find git's bundled ssh,
+        // whose config and known hosts live elsewhere.
+        None if cfg!(windows) => (
+            crate::app::find_program("ssh")
+                .map_or_else(|| OsString::from("ssh"), PathBuf::into_os_string),
+            true,
+        ),
+        None => (OsString::from("ssh"), true),
+    }
+}
+
+/// The folder of the sockets shared connections go through, created on
+/// first use (only the user may enter it). `None` where connections are not
+/// shared: on Windows, whose OpenSSH cannot, and where the path would be too
+/// long for a socket's (about 100 bytes).
+fn control_dir() -> Option<PathBuf> {
+    static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        if cfg!(windows) {
+            return None;
+        }
+        let dir = dirs::cache_dir()?.join("revdelta-ssh");
+        // `%C` is 40 hex digits.
+        if dir.as_os_str().len() + 41 > 100 {
+            return None;
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        }
+        Some(dir)
+    });
+    DIR.clone()
+}
+
+/// The options every ssh call gets. `batch`: fail rather than ask for a
+/// password (off only for a terminal the user types in). Host keys are
+/// checked as the user's ssh config says: never loosened here.
+fn options(real: bool, batch: bool) -> Vec<String> {
+    let mut options: Vec<String> = Vec::new();
+    let mut option = |value: String| {
+        options.push("-o".into());
+        options.push(value);
+    };
+    if batch {
+        option("BatchMode=yes".into());
+    }
+    option("ConnectTimeout=5".into());
+    option("ServerAliveInterval=5".into());
+    option("ServerAliveCountMax=2".into());
+    if let Some(dir) = real.then(control_dir).flatten() {
+        option("ControlMaster=auto".into());
+        option(format!("ControlPath={}/%C", dir.display()));
+        option("ControlPersist=60".into());
+    }
+    options
+}
+
+/// The ssh command, sh-quoted, that git runs to fetch from a machine
+/// (`GIT_SSH_COMMAND`): the same program and options as every other call.
+pub(crate) fn git_ssh_command() -> String {
+    let (program, real) = program();
+    let mut words = vec![program.to_string_lossy().into_owned()];
+    words.extend(options(real, true));
+    super::quote::sh_join(&words)
+}
+
+/// The program and arguments of the ssh command, for a fetch over git's
+/// `ext::` transport (to a Windows machine).
+pub(crate) fn command_words() -> Vec<String> {
+    let (program, real) = program();
+    let mut words = vec![program.to_string_lossy().into_owned()];
+    words.extend(options(real, true));
+    words
+}
+
+/// The program and arguments of an interactive shell on `machine`, in
+/// `dir` when given, for a terminal: the user may type a password there.
+pub fn terminal_command(machine: &super::Machine, dir: Option<&str>) -> (OsString, Vec<String>) {
+    let (program, real) = program();
+    let mut args = options(real, false);
+    args.push("-t".into());
+    args.push(machine.target.clone());
+    if let Some(dir) = dir {
+        args.push(match machine.os() {
+            super::RemoteOs::Unix => {
+                format!("cd {} && exec \"$SHELL\" -l", super::quote::sh_quote(dir))
+            }
+            super::RemoteOs::Windows => {
+                let script = format!("Set-Location -LiteralPath {}", super::quote::ps_quote(dir));
+                super::quote::powershell(&script).replacen("-NonInteractive", "-NoExit", 1)
+            }
+        });
+    }
+    (program, args)
+}
+
+/// What a finished ssh call left: its exit code (`None` when killed),
+/// stdout as bytes and stderr as text.
+#[derive(Debug, Clone)]
+pub(crate) struct Output {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// Rejects a destination ssh would read as an option, or that holds a
+/// space: what the user typed must name a host, nothing more.
+pub(crate) fn check_target(target: &str) -> Result<()> {
+    if target.is_empty() {
+        return Err(MachineError::other("No ssh destination given"));
+    }
+    if target.starts_with('-')
+        || target
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(MachineError::other(format!(
+            "“{target}” is not an ssh destination"
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `command` on `target` (a command line for its login shell, quoted
+/// already), with `stdin` sent to it. Fails only when ssh could not start;
+/// the exit code is for [`check`] to judge.
+/// Blocking: run on a background thread.
+pub(crate) fn run(target: &str, command: &str, stdin: Option<&[u8]>) -> Result<Output> {
+    check_target(target)?;
+    let _slot = Slot::take(target);
+    let (program, real) = program();
+    let mut child = crate::app::background_command(&program)
+        .args(options(real, true))
+        .arg("-T")
+        .arg(target)
+        .arg(command)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            MachineError::other(format!(
+                "Could not run {}: {err}",
+                program.to_string_lossy()
+            ))
+        })?;
+    // Written and read apart, so neither a big input nor a chatty stderr
+    // can stall the other pipes.
+    let writer = stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            // A command that stops reading early says why on stderr.
+            let _ = pipe.write_all(&bytes);
+        })
+    });
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            let _ = sender.send(text);
+        });
+    }
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_end(&mut stdout)
+            .map_err(|err| MachineError::other(format!("Could not read from ssh: {err}")))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|err| MachineError::other(format!("ssh did not finish: {err}")))?;
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    // A shared connection's master, started by this call, lives on in the
+    // background; should it hold stderr open, what came so far will do.
+    let stderr = receiver
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    Ok(Output {
+        code: status.code(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// `output`'s stdout when its exit code is one of `ok_codes`; otherwise
+/// the error, classified, with ssh's or git's message.
+pub(crate) fn check(output: Output, ok_codes: &[i32]) -> Result<Vec<u8>> {
+    if output.code.is_some_and(|code| ok_codes.contains(&code)) {
+        return Ok(output.stdout);
+    }
+    Err(error(&output))
+}
+
+/// The error a failed call stands for.
+pub(crate) fn error(output: &Output) -> MachineError {
+    let mut message = message(&output.stderr);
+    if message.is_empty() {
+        message = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    }
+    if message.is_empty() {
+        message = match output.code {
+            Some(code) => format!("The command failed (exit code {code})"),
+            None => "The command was stopped".to_string(),
+        };
+    }
+    MachineError::new(classify(output.code, &output.stderr), message)
+}
+
+/// `stderr` without the warnings OpenSSH prints that say nothing of what
+/// went wrong (`** WARNING: connection is not using a post-quantum key
+/// exchange algorithm`).
+fn message(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|line| !line.starts_with("** "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// What kind of failure an exit code and stderr tell of. ssh itself
+/// fails with 255, after its own message; anything else is the command's.
+/// The scripts here exit with 3 for a folder that is gone, 4 for a folder
+/// that is no repository and 127 when git cannot be found.
+pub fn classify(code: Option<i32>, stderr: &str) -> ErrorKind {
+    let text = stderr.to_lowercase();
+    let says = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if code == Some(255) {
+        return if says(&[
+            "host key verification failed",
+            "remote host identification has changed",
+            "host key is known for",
+            "host key for",
+        ]) {
+            ErrorKind::HostKey
+        } else if says(&[
+            "permission denied (",
+            "too many authentication failures",
+            "no more authentication methods",
+            "authentication failed",
+        ]) {
+            ErrorKind::Auth
+        } else if says(&[
+            "could not resolve hostname",
+            "name or service not known",
+            "nodename nor servname",
+            "temporary failure in name resolution",
+            "no address associated",
+            "no route to host",
+            "connection refused",
+            "connection timed out",
+            "operation timed out",
+            "timed out",
+            "network is unreachable",
+            "host is down",
+            "timeout, server",
+            "connection closed by",
+            "connection reset",
+            "kex_exchange_identification",
+            "broken pipe",
+        ]) {
+            ErrorKind::Offline
+        } else {
+            ErrorKind::Other
+        };
+    }
+    match code {
+        Some(127) => ErrorKind::GitMissing,
+        Some(3 | 4) => ErrorKind::NoRepository,
+        _ if says(&[
+            "not a git repository",
+            "does not appear to be a git repository",
+            "cannot change to",
+        ]) =>
+        {
+            ErrorKind::NoRepository
+        }
+        _ if says(&[
+            "authentication failed",
+            "could not read username",
+            "could not read password",
+            "terminal prompts disabled",
+            "permission denied",
+            "access denied",
+        ]) =>
+        {
+            ErrorKind::RemoteAuth
+        }
+        _ => ErrorKind::Other,
+    }
+}
+
+/// The ssh processes running per machine (by destination), and a signal
+/// for the calls waiting for one to end.
+struct Slots {
+    busy: Mutex<HashMap<String, usize>>,
+    freed: Condvar,
+}
+
+static SLOTS: LazyLock<Slots> = LazyLock::new(|| Slots {
+    busy: Mutex::new(HashMap::new()),
+    freed: Condvar::new(),
+});
+
+/// One of a machine's [`PER_MACHINE`] places, held while an ssh process
+/// (a call, or a fetch's) runs.
+pub(crate) struct Slot {
+    target: String,
+}
+
+impl Slot {
+    /// Waits for a free place on `target`.
+    pub(crate) fn take(target: &str) -> Self {
+        let mut busy = SLOTS.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while busy.get(target).copied().unwrap_or(0) >= PER_MACHINE {
+            busy = SLOTS
+                .freed
+                .wait(busy)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *busy.entry(target.to_string()).or_default() += 1;
+        Self {
+            target: target.to_string(),
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut busy = SLOTS.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = busy.get_mut(&self.target) {
+            *count -= 1;
+            if *count == 0 {
+                busy.remove(&self.target);
+            }
+        }
+        SLOTS.freed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_are_told_apart_by_ssh_and_git_messages() {
+        let cases: &[(i32, &str, ErrorKind)] = &[
+            (
+                255,
+                "ssh: connect to host mac port 22: Connection refused\r\n",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "ssh: connect to host 100.64.0.2 port 22: Operation timed out",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "ssh: connect to host pc port 22: No route to host",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "ssh: Could not resolve hostname nowhere: Name or service not known",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "ssh: Could not resolve hostname nowhere: nodename nor servname provided, or not known",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "kex_exchange_identification: read: Connection reset by peer",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "me@mac: Permission denied (publickey,password,keyboard-interactive).",
+                ErrorKind::Auth,
+            ),
+            (
+                255,
+                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 Host key verification failed.",
+                ErrorKind::HostKey,
+            ),
+            (
+                255,
+                "No ED25519 host key is known for mac and you have requested strict checking.\n\
+                 Host key verification failed.",
+                ErrorKind::HostKey,
+            ),
+            (
+                255,
+                "Unable to negotiate with 10.0.0.2 port 22: no matching cipher found",
+                ErrorKind::Other,
+            ),
+            (
+                127,
+                "env: 'git': No such file or directory",
+                ErrorKind::GitMissing,
+            ),
+            (127, "git not found: /usr/bin/git", ErrorKind::GitMissing),
+            (
+                128,
+                "fatal: cannot change to '/home/me/gone': No such file or directory",
+                ErrorKind::NoRepository,
+            ),
+            (
+                4,
+                "fatal: not a git repository (or any of the parent directories): .git",
+                ErrorKind::NoRepository,
+            ),
+            (
+                128,
+                "remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/me/app.git/'",
+                ErrorKind::RemoteAuth,
+            ),
+            (
+                128,
+                "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+                ErrorKind::RemoteAuth,
+            ),
+            (
+                128,
+                "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+                ErrorKind::RemoteAuth,
+            ),
+            (
+                1,
+                " ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs",
+                ErrorKind::Other,
+            ),
+        ];
+        for (code, stderr, kind) in cases {
+            assert_eq!(classify(Some(*code), stderr), *kind, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn messages_keep_what_went_wrong_and_drop_ssh_warnings() {
+        let err = error(&Output {
+            code: Some(255),
+            stdout: Vec::new(),
+            stderr: "** WARNING: connection is not using a post-quantum key exchange algorithm.\n\
+                     ** This session may be vulnerable to \"store now, decrypt later\" attacks.\n\
+                     me@pc: Permission denied (publickey).\n"
+                .into(),
+        });
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert_eq!(err.message, "me@pc: Permission denied (publickey).");
+        let silent = error(&Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: String::new(),
+        });
+        assert_eq!(silent.message, "The command failed (exit code 2)");
+    }
+
+    #[test]
+    fn destinations_that_read_as_options_are_refused() {
+        assert!(check_target("me@mac").is_ok());
+        assert!(check_target("ssh://me@mac:2222").is_ok());
+        for bad in ["", "-oProxyCommand=touch /tmp/x", "mac evil", "mac\nx"] {
+            assert!(check_target(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn options_never_loosen_host_key_checks() {
+        for real in [false, true] {
+            let options = options(real, true).join(" ");
+            assert!(options.contains("BatchMode=yes"));
+            assert!(options.contains("ConnectTimeout=5"));
+            assert!(!options.contains("StrictHostKeyChecking"));
+            assert!(!options.contains("UserKnownHostsFile"));
+        }
+        assert!(!options(false, true).join(" ").contains("ControlMaster"));
+        assert!(!options(false, false).join(" ").contains("BatchMode"));
+    }
+
+    #[test]
+    fn at_most_four_calls_run_on_a_machine_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    let _slot = Slot::take("slots-test-host");
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            // Another machine is not held up by this one.
+            let _other = Slot::take("slots-test-other");
+        });
+        let most = most.load(Ordering::SeqCst);
+        assert!((2..=PER_MACHINE).contains(&most), "{most}");
+    }
+}

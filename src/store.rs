@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::machine::Machine;
+
 /// Which theme the app uses.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +37,13 @@ pub struct Store {
     pub line_age: bool,
     /// Each project's Stats time range, as `Span::key` writes it.
     pub stats_span: HashMap<PathBuf, String>,
+    /// The other machines the user added, in the order they were added.
+    pub machines: Vec<Machine>,
+    /// When each machine (by id) last answered, in Unix seconds.
+    pub machine_seen: HashMap<String, i64>,
+    /// Where each machine (by id) has its copies of each repository here
+    /// (by path), as found there, so reopening needs no new search.
+    pub machine_repos: HashMap<String, HashMap<PathBuf, Vec<String>>>,
 }
 
 impl Default for Store {
@@ -50,6 +59,9 @@ impl Default for Store {
             selected_repo: HashMap::new(),
             line_age: false,
             stats_span: HashMap::new(),
+            machines: Vec::new(),
+            machine_seen: HashMap::new(),
+            machine_repos: HashMap::new(),
         }
     }
 }
@@ -116,9 +128,60 @@ impl Store {
         self.open_tabs.retain(|open| open != project);
         self.selected_repo.remove(project);
         self.stats_span.remove(project);
+        for copies in self.machine_repos.values_mut() {
+            copies.retain(|repo, _| !repo.starts_with(project));
+        }
         if self.last_project.as_deref() == Some(project) {
             self.last_project = None;
         }
+    }
+
+    /// The machine with id `id`.
+    pub fn machine(&self, id: &str) -> Option<&Machine> {
+        self.machines.iter().find(|machine| machine.id == id)
+    }
+
+    pub fn machine_mut(&mut self, id: &str) -> Option<&mut Machine> {
+        self.machines.iter_mut().find(|machine| machine.id == id)
+    }
+
+    /// Adds a machine called `name`, reached at `target`, with an id of
+    /// its own, and returns it.
+    pub fn add_machine(&mut self, name: &str, target: &str) -> &mut Machine {
+        let machine = Machine::new(name, target, &self.machines);
+        self.machines.push(machine);
+        self.machines.last_mut().expect("just added")
+    }
+
+    /// Forgets machine `id` and what was learned of it. Its fetched refs
+    /// stay in each repository until `machine::fetch::remove_refs`.
+    pub fn remove_machine(&mut self, id: &str) {
+        self.machines.retain(|machine| machine.id != id);
+        self.machine_seen.remove(id);
+        self.machine_repos.remove(id);
+    }
+
+    /// Notes that machine `id` answered at `at` (Unix seconds).
+    pub fn saw_machine(&mut self, id: &str, at: i64) {
+        self.machine_seen.insert(id.to_string(), at);
+    }
+
+    /// Where machine `id` has its copies of the repository at `repo`, as
+    /// last found; `None` when it was never looked for there.
+    pub fn machine_copies(&self, id: &str, repo: &Path) -> Option<&[String]> {
+        self.machine_repos
+            .get(id)
+            .and_then(|copies| copies.get(repo))
+            .map(Vec::as_slice)
+    }
+
+    /// Remembers where machine `id` has its copies of the repository at
+    /// `repo` (none found is remembered too).
+    pub fn set_machine_copies(&mut self, id: &str, repo: &Path, paths: Vec<String>) {
+        self.machine_repos
+            .entry(id.to_string())
+            .or_default()
+            .insert(repo.to_path_buf(), paths);
     }
 
     /// The tabs to open on launch: the ones left open, or the last project
@@ -214,6 +277,45 @@ mod tests {
         // Older files without the field follow the system.
         let store: Store = serde_json::from_str("{}").unwrap();
         assert_eq!(store.appearance, Appearance::System);
+    }
+
+    #[test]
+    fn machines_round_trip_and_go_with_what_was_learned_of_them() {
+        // Older files have no machines.
+        let mut store: Store = serde_json::from_str(r#"{"projects": ["/p"]}"#).unwrap();
+        assert!(store.machines.is_empty() && store.machine_repos.is_empty());
+
+        let mac = store.add_machine("Mac", "me@mac").id.clone();
+        let other = store.add_machine("Mac", "me@other-mac").id.clone();
+        assert_eq!((mac.as_str(), other.as_str()), ("mac", "mac-2"));
+        store.machine_mut(&mac).unwrap().os = Some(crate::machine::RemoteOs::Unix);
+        store.saw_machine(&mac, 1_797_496_200);
+        store.set_machine_copies(&mac, Path::new("/p/app"), vec!["/Users/me/app".into()]);
+        store.set_machine_copies(&other, Path::new("/q/lib"), Vec::new());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        store.save(&path).unwrap();
+        let back = Store::load(&path);
+        assert_eq!(back, store);
+        assert_eq!(
+            back.machine_copies(&mac, Path::new("/p/app")),
+            Some(&["/Users/me/app".to_string()][..])
+        );
+        assert_eq!(
+            back.machine_copies(&other, Path::new("/q/lib")),
+            Some(&[][..])
+        );
+        assert_eq!(back.machine_copies(&mac, Path::new("/q/lib")), None);
+
+        // Forgetting a project forgets where its repositories' copies are.
+        store.forget(Path::new("/p"));
+        assert_eq!(store.machine_copies(&mac, Path::new("/p/app")), None);
+        store.remove_machine(&other);
+        assert_eq!(store.machines.len(), 1);
+        assert!(!store.machine_repos.contains_key(&other));
+        store.remove_machine(&mac);
+        assert!(store.machine_seen.is_empty() && store.machine(&mac).is_none());
     }
 
     #[test]

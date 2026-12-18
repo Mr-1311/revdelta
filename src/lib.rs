@@ -12,6 +12,7 @@ pub mod ffmpeg;
 #[allow(dead_code)]
 pub mod git;
 pub mod github;
+pub mod machine;
 pub mod media;
 pub mod pdf;
 pub mod search;

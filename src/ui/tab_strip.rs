@@ -269,6 +269,12 @@ fn tab(
         .label(move || SharedString::from(title.get()))
         .test_id(&format!("project-tab-{id}"))
         .on_press(move || shell.activate(id))
+        // A middle click closes the tab, as in a browser.
+        .on_aux_click(move |event: &AuxClickEvent| {
+            if matches!(event.button, AuxClickButton::Middle) {
+                shell.close(id);
+            }
+        })
         .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
             let moved = request.event.gesture.delta;
             if moved.x.0.hypot(moved.y.0) >= DRAG_SLOP {

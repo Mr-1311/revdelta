@@ -54,7 +54,7 @@ pub fn panel(ws: Ws) -> AnyElement {
             .min_h(px(0.0))
             .child(dynamic(move || pick_bar(ws)))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         let row = computed(move || rows.with(|rows| rows.get(at.index()).cloned()));

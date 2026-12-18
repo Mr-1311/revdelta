@@ -34,28 +34,29 @@ notify = "8.2.0"
 portable-pty = "0.9.0"
 # NSH's core (elements, signals, layout) and its unstyled components. Its
 # Editor and DiffView highlight code with syntect's grammars.
-nsh-core = "=0.7.0"
-nsh-base = "=0.7.0"
+nsh-core = "=0.10.1"
+nsh-base = "=0.10.1"
 regex = "1.13"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-pcm", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-ogg"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-trash = "5.2.9"
 usvg = { version = "0.46", default-features = false }
 
 # Each desktop's own backend: AppKit, GTK 4, Win32. No QuickJS: the app is
 # Rust from end to end. Without the default features a backend has only
 # what is asked for: what NSH 0.4 always had (SVG for the icons, shaders,
 # math in Markdown and, on Linux and Windows, remote images, NSH's sounds
-# and video).
+# and video). Since NSH 0.9 the Linux and Windows backends decode WebP
+# only with `webp` (macOS reads it with ImageIO), and since 0.7.1 Linux
+# loads GStreamer when a sound plays, so building needs no GStreamer.
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math"] }
+nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math", "net", "sound"] }
+nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "net", "sound", "webp"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.7.0", default-features = false, features = ["svg", "shader", "math", "net", "media"] }
+nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math", "net", "media", "webp"] }
 
 # Puts the icon and the name Explorer, the taskbar and Task Manager show
 # into the Windows exe (build.rs). Windows' resource compiler does the work.
@@ -63,8 +64,8 @@ nsh-platform-windows = { version = "=0.7.0", default-features = false, features 
 winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
-nsh-engine = { version = "=0.7.0", default-features = false }
-nsh-testing = { version = "=0.7.0", default-features = false }
+nsh-engine = { version = "=0.10.1", default-features = false }
+nsh-testing = { version = "=0.10.1", default-features = false }
 tempfile = "3.27.0"
 
 [profile.release]

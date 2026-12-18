@@ -379,7 +379,8 @@ fn classes() -> RichEditorClasses {
     let mut classes = RichEditorClasses::default();
     classes.root = Some("text-[15px] leading-relaxed".into());
     classes.content = Some("w-full max-w-3xl self-center px-10 pt-6 pb-24".into());
-    classes.list_marker = Some("text-muted-foreground".into());
+    classes.bullet_marker = Some("text-muted-foreground".into());
+    classes.ordered_marker = Some("text-muted-foreground".into());
     classes.task_checkbox = Some("mt-1 mr-2".into());
     classes.nodes = map(&[
         ("paragraph", "my-2"),

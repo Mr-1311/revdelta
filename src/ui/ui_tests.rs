@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use nsh_base::rich_editor::state::TextSelection;
 use nsh_base::{DiffViewApi, EditorApi};
+use nsh_core::file_dialog::FileRequest;
 use nsh_core::keymap::Modifiers;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
@@ -333,14 +334,23 @@ fn picked_tree_rows_move_to_the_trash() {
     ui.app
         .on_dialog(|_| DialogAnswer::Press("Move to Trash".into()));
     ui.press("text:Move to Trash");
-    let gone = root.join("two.txt");
+    let trashed = |ui: &Ui| -> Vec<PathBuf> {
+        ui.app
+            .screen()
+            .file_requests()
+            .iter()
+            .filter_map(|request| match request {
+                FileRequest::MoveToTrash(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
     let deadline = Instant::now() + PATIENCE;
-    while gone.exists() {
+    while trashed(&ui).len() < 2 {
         assert!(Instant::now() < deadline, "the files were not trashed");
-        std::thread::sleep(Duration::from_millis(20));
+        ui.app.idle(Duration::from_millis(20)).ok();
     }
-    assert!(!root.join("one.txt").exists());
-    assert!(root.join("three.txt").exists());
+    assert_eq!(trashed(&ui), [root.join("one.txt"), root.join("two.txt")]);
 }
 
 #[test]
@@ -354,8 +364,8 @@ fn a_file_the_trash_refused_stays_open_with_its_edits() {
     open_file(&mut ui, &a);
     ui.ws(|ws| ws.editor_changed(&"edited\n".into()));
     ui.app.answer_dialogs_myself();
-    // The first cannot go, which stops the rest.
-    let paths = vec![root.join("gone.txt"), a.clone()];
+    // The headless platform has no Trash: it refuses the file.
+    let paths = vec![a.clone()];
     ui.ws(move |ws| ws.move_to_trash(paths));
     ui.answer_dialog("Move to Trash");
     ui.until("the failure shows", |ws| ws.error.with(Option::is_some));
@@ -594,7 +604,6 @@ fn a_staged_rename_shows_as_a_rename() {
 
 #[test]
 fn files_and_pages_open_through_the_platform_never_a_shell() {
-    use nsh_core::file_dialog::FileRequest;
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     // `cmd /c start` would have run `calc` for this name.
@@ -1913,6 +1922,23 @@ fn a_tab_closes_from_its_button() {
     ui.open_tab(&b);
     let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[1].id));
     ui.press(&format!("id:project-tab-{id} >> label:Close Tab"));
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs().len() != 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+    }
+    assert_eq!(ui.showing(), Some(a));
+}
+
+#[test]
+fn a_middle_click_closes_a_tab() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let id = ui.shell(|shell| shell.pages.with_untracked(|pages| pages[1].id));
+    ui.app
+        .press_button(&format!("id:project-tab-{id}"), None, MouseButton::Middle)
+        .unwrap();
     let deadline = Instant::now() + PATIENCE;
     while ui.tabs().len() != 1 {
         assert!(Instant::now() < deadline, "the tab never closed");

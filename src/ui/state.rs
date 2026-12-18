@@ -1921,8 +1921,15 @@ impl Ws {
             if !confirm(message, detail.into(), "Move to Trash", true).await {
                 return;
             }
-            let trashed = paths.clone();
-            let result = Self::off(move || trash_all(&trashed)).await;
+            // NSH asks the platform (NSFileManager, GIO, the shell's file
+            // operation): the first that cannot go stops the rest.
+            let mut result = Ok(());
+            for path in &paths {
+                if let Err(err) = nsh_core::element::move_to_trash(path.clone()).await {
+                    result = Err(err);
+                    break;
+                }
+            }
             // Closed only once it is gone: a file the Trash refused keeps
             // its unsaved edits.
             if matches!(self.shown.get_untracked(), Some(Shown::File(open))
@@ -3649,25 +3656,6 @@ pub fn change_selections(repos: &[Repo]) -> Vec<Selection> {
         }
     }
     selections
-}
-
-#[cfg(not(test))]
-fn trash_all(paths: &[PathBuf]) -> Result<(), String> {
-    trash::delete_all(paths).map_err(|err| err.to_string())
-}
-
-/// Tests delete outright instead of filling the real Trash.
-#[cfg(test)]
-fn trash_all(paths: &[PathBuf]) -> Result<(), String> {
-    for path in paths {
-        let removed = if path.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
-        removed.map_err(|err| err.to_string())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

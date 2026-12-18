@@ -328,7 +328,7 @@ fn results(ws: Ws) -> AnyElement {
             list.scroll_to_index(at as u32, percentage(0.5), px(0.0), false);
         }
     });
-    virtual_list(
+    nsh_core::element::list(
         move || rows.with(Vec::len),
         move |at| {
             let row = computed(move || rows.with(|rows| rows.get(at.index()).copied()));

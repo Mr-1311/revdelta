@@ -115,7 +115,7 @@ pub fn pdf(path: PathBuf) -> AnyElement {
             .bg(c("muted"))
             .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
             .child(
-                virtual_list(
+                list(
                     move || pages.with(Vec::len),
                     move |at| {
                         view().w_full().items_center().pt(px(MARGIN)).child(

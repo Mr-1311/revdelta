@@ -246,7 +246,7 @@ fn list(ws: Ws, repo: PathBuf) -> View {
     let now = now();
     let count = computed(move || ws.history.with(Vec::len));
     view().flex_1().min_h(px(0.0)).child(
-        virtual_list(
+        nsh_core::element::list(
             move || count.get(),
             move |at| {
                 let repo = repo.clone();
@@ -641,11 +641,11 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
         .icon(Icon::TriangleAlert),
         Entry::Separator,
         item("Copy Hash", move || {
-            drop(set_clipboard(hash.clone()));
+            drop(set_clipboard_text(hash.clone()));
         })
         .icon(Icon::Copy),
         item("Copy Message", move || {
-            drop(set_clipboard(subject.clone()));
+            drop(set_clipboard_text(subject.clone()));
         }),
     ]);
     entries
@@ -803,7 +803,7 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
                                             Some(Icon::Copy),
                                             Some(short(&hash).to_string().into()),
                                             move || {
-                                                drop(set_clipboard(copied.clone()));
+                                                drop(set_clipboard_text(copied.clone()));
                                             },
                                         ),
                                         "Copy Full Hash",

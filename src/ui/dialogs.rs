@@ -623,7 +623,7 @@ pub fn remote_menu(ws: Ws) -> Option<AnyElement> {
             let copied = remote.url.clone();
             items.push(
                 item("Copy URL", move || {
-                    drop(set_clipboard(copied.clone()));
+                    drop(set_clipboard_text(copied.clone()));
                 })
                 .icon(Icon::Copy),
             );

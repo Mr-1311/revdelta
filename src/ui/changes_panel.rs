@@ -384,7 +384,7 @@ fn list(ws: Ws) -> View {
         .min_h(px(0.0))
         .child(dynamic(move || pick_bar(ws)))
         .child(
-            virtual_list(
+            nsh_core::element::list(
                 move || rows.with(Vec::len),
                 move |at| {
                     let row = computed(move || rows.with(|rows| rows.get(at.index()).cloned()));
@@ -889,13 +889,13 @@ pub fn file_menu_items(ws: Ws, file: PathBuf, relative: Option<String>) -> Vec<E
     let absolute = file.display().to_string();
     entries.push(
         item("Copy Path", move || {
-            drop(set_clipboard(absolute.clone()));
+            drop(set_clipboard_text(absolute.clone()));
         })
         .icon(Icon::Copy),
     );
     if let Some(relative) = relative {
         entries.push(item("Copy Relative Path", move || {
-            drop(set_clipboard(relative.clone()));
+            drop(set_clipboard_text(relative.clone()));
         }));
     }
     entries

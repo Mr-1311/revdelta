@@ -86,6 +86,17 @@ fn command(repo: &Path, args: &[&str]) -> Command {
         .arg(repo)
         // Paths come back verbatim instead of octal-escaped.
         .args(["-c", "core.quotePath=false"])
+        // Patches name their files `a/…` and `b/…`, as the diff view and
+        // the parsers here read them, whatever the user's own diffs use
+        // (`i/` and `w/` under `diff.mnemonicPrefix`, none under
+        // `diff.noprefix`, their own under `diff.srcPrefix`).
+        .args([
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+        ])
+        .args(["-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/"])
         .args(args)
         // A path is a file's name, never a pattern: discarding `a[1].log`
         // must not delete `a1.log` too.

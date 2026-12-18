@@ -97,6 +97,24 @@ mod tests {
     }
 
     #[test]
+    fn patches_name_files_as_a_and_b_whatever_the_users_prefixes() {
+        let dir = repo();
+        let root = dir.path();
+        write(root, "a.txt", "one\n");
+        commit_all(root, "init");
+        write(root, "a.txt", "two\n");
+        // `i/` and `w/`, or no prefix at all, in the user's own diffs.
+        for (key, value) in [("diff.mnemonicPrefix", "true"), ("diff.noprefix", "true")] {
+            run(root, &["config", key, value]).unwrap();
+            let patch = unstaged(root, "a.txt", Context::Hunks).unwrap();
+            assert!(
+                patch.contains("--- a/a.txt\n+++ b/a.txt\n"),
+                "{key}: {patch}"
+            );
+        }
+    }
+
+    #[test]
     fn a_staged_rename_is_a_rename() {
         let dir = repo();
         let root = dir.path();

@@ -252,6 +252,21 @@ fn change(root: &Path, path: &str, staged: bool) -> Selection {
     }
 }
 
+/// The key held to add a row to a pick: ⌘ on a Mac, Ctrl elsewhere.
+fn adding() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        }
+    } else {
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        }
+    }
+}
+
 #[test]
 fn shift_and_cmd_click_pick_several_changes() {
     let dir = repo();
@@ -271,10 +286,7 @@ fn shift_and_cmd_click_pick_several_changes() {
         shift: true,
         ..Modifiers::default()
     };
-    let cmd = Modifiers {
-        cmd: true,
-        ..Modifiers::default()
-    };
+    let cmd = adding();
     let (c, b) = (change(&root, "c.txt", false), change(&root, "b.txt", false));
     ui.ws(move |ws| {
         ws.click_change(c, shift);
@@ -319,18 +331,11 @@ fn picked_tree_rows_move_to_the_trash() {
     ui.press("id:tab-files");
     ui.press("id:tree-one.txt");
     let two = root.join("two.txt");
-    ui.ws(move |ws| {
-        ws.click_tree(
-            two,
-            false,
-            Modifiers {
-                cmd: true,
-                ..Modifiers::default()
-            },
-        )
-    });
+    ui.ws(move |ws| ws.click_tree(two, false, adding()));
     let picked = ui.ws(|ws| ws.tree_picked.get_untracked());
     assert_eq!(picked, [root.join("one.txt"), root.join("two.txt")]);
+    // The platform has a Trash, which takes them without touching them.
+    ui.app.on_pick_paths(Vec::new()).unwrap();
     ui.app
         .on_dialog(|_| DialogAnswer::Press("Move to Trash".into()));
     ui.press("text:Move to Trash");

@@ -293,20 +293,22 @@ mod tests {
     use super::*;
 
     /// A shell running `windows` or `unix`, whichever this is.
-    fn shell(windows: &str, unix: &str) -> Command {
-        if cfg!(windows) {
-            let mut command = Command::new("cmd");
-            #[cfg(windows)]
-            std::os::windows::process::CommandExt::raw_arg(
-                &mut command,
-                format!("/D /C \"{windows}\""),
-            );
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", unix]);
-            command
-        }
+    #[cfg(windows)]
+    fn shell(windows: &str, _unix: &str) -> Command {
+        let mut command = Command::new("cmd");
+        std::os::windows::process::CommandExt::raw_arg(
+            &mut command,
+            format!("/D /C \"{windows}\""),
+        );
+        command
+    }
+
+    /// A shell running `windows` or `unix`, whichever this is.
+    #[cfg(not(windows))]
+    fn shell(_windows: &str, unix: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", unix]);
+        command
     }
 
     #[test]

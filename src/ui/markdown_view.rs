@@ -276,7 +276,11 @@ fn resolve_images(value: &mut serde_json::Value, folder: &Path) {
             if map.get("type").and_then(|t| t.as_str()) == Some("image")
                 && let Some(serde_json::Value::String(src)) = map.get_mut("src")
             {
-                if !src.is_empty()
+                // Checked as written: joined to the folder, `\\host\share`
+                // is a file name on macOS and Linux and no longer looks like
+                // a share.
+                if !on_a_share(src)
+                    && !src.is_empty()
                     && !src.contains(':')
                     && !src.starts_with('/')
                     && !src.starts_with('#')

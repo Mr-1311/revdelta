@@ -58,6 +58,10 @@ pub struct Machine {
     /// Learned on connecting.
     #[serde(default)]
     pub os: Option<RemoteOs>,
+    /// What the system calls itself (`Darwin`, `Linux`, `Windows`),
+    /// learned on connecting.
+    #[serde(default)]
+    pub system: Option<String>,
     /// The absolute path of the machine's git, learned on connecting.
     #[serde(default)]
     pub git: Option<String>,
@@ -77,6 +81,7 @@ impl Machine {
             name: name.trim().to_string(),
             target: target.trim().to_string(),
             os: None,
+            system: None,
             git: None,
             home: None,
             roots: Vec::new(),
@@ -86,6 +91,20 @@ impl Machine {
     /// The machine's system, Unix until a connection says otherwise.
     pub fn os(&self) -> RemoteOs {
         self.os.unwrap_or(RemoteOs::Unix)
+    }
+
+    /// What its system is called, for people: `macOS`, `Linux`,
+    /// `Windows`; none before it is connected.
+    pub fn system_name(&self) -> Option<String> {
+        if self.os == Some(RemoteOs::Windows) {
+            return Some("Windows".to_string());
+        }
+        let system = self.system.as_deref()?;
+        Some(match system {
+            "Darwin" => "macOS".to_string(),
+            "Linux" => "Linux".to_string(),
+            other => other.to_string(),
+        })
     }
 
     /// The folders looked in for repositories: the roots set, else home.
@@ -99,6 +118,7 @@ impl Machine {
     /// Fills in what a connection learned.
     pub fn learn(&mut self, probe: &remote::Probe) {
         self.os = Some(probe.os);
+        self.system = Some(probe.system.clone()).filter(|system| !system.is_empty());
         self.git = probe.git.clone();
         self.home = Some(probe.home.clone()).filter(|home| !home.is_empty());
     }

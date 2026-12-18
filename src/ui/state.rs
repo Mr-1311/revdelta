@@ -52,6 +52,7 @@ pub enum Tab {
     Search,
     Stats,
     Worktrees,
+    Machines,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +202,7 @@ pub struct DiffShown {
 }
 
 impl DiffShown {
-    fn new(patch: String, load: u64) -> Self {
+    pub(crate) fn new(patch: String, load: u64) -> Self {
         let (mut files, mut additions, mut deletions) = (0, 0, 0);
         for line in patch.lines() {
             if line.starts_with("diff --git ") {
@@ -346,6 +347,12 @@ pub enum Dialog {
     NewWorktree {
         start: Option<String>,
     },
+    /// A machine to add, its fields filled in as given (a suggestion's, or
+    /// what was typed before).
+    AddMachine {
+        name: String,
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -489,6 +496,9 @@ pub struct Ws {
     /// How far each repository's fetch, pull or push has got, as git last
     /// said; none until git says anything (while it connects).
     pub sync_progress: Signal<HashMap<PathBuf, git::Progress>>,
+    /// What a sync that is not the remote's own says it is doing
+    /// ("Pulling from mac…"), by repository.
+    pub sync_verb: Signal<HashMap<PathBuf, SharedString>>,
     /// Fetch All is running.
     pub fetching_all: Signal<bool>,
     /// How many of the repositories Fetch All set out to fetch are done,
@@ -508,6 +518,9 @@ pub struct Ws {
     pub stats: super::stats_panel::StatsState,
     /// The Worktrees tab's pick and what it measured.
     pub worktrees: super::worktrees::WorktreesState,
+    /// What is known of the other machines' copies, and the Machines tab's
+    /// pick.
+    pub machines: super::machines::MachinesState,
     reveal: Stored<Option<Reveal>>,
     pub dialog: Signal<Option<Dialog>>,
     pub toasts: Toasts,
@@ -583,6 +596,7 @@ impl Ws {
             commit_tag: signal(String::new()),
             syncing: signal(HashMap::new()),
             sync_progress: signal(HashMap::new()),
+            sync_verb: signal(HashMap::new()),
             fetching_all: signal(false),
             fetch_all_count: signal((0, 0)),
             last_fetch: signal(HashMap::new()),
@@ -607,6 +621,7 @@ impl Ws {
             find: super::find_bar::FindState::new(),
             stats: super::stats_panel::StatsState::new(),
             worktrees: super::worktrees::WorktreesState::new(),
+            machines: super::machines::MachinesState::new(),
             reveal: stored(None),
             dialog: signal(None),
             toasts: Toasts::new(),
@@ -620,6 +635,7 @@ impl Ws {
             ws.stats.span.set(span);
         }
         ws.open_project(project);
+        super::machines::follow(ws);
         ws
     }
 
@@ -2088,6 +2104,8 @@ impl Ws {
             self.worktrees.picked.set(None);
             super::worktrees::load(self);
         }
+        // What the Machines tab inspected was of the repository left.
+        self.machines.inspect.set(None);
         if self.search.this_repo.get_untracked()
             && self.search.searched.with_untracked(Option::is_some)
         {
@@ -2237,6 +2255,41 @@ impl Ws {
         self.last_fetch.with(|last| last.get(repo).copied())
     }
 
+    /// What the sync running in `repo` says it is doing, when it is not
+    /// the remote's own fetch, pull or push (tracked).
+    pub fn sync_verb(self, repo: &Path) -> Option<SharedString> {
+        self.sync_verb.with(|all| all.get(repo).cloned())
+    }
+
+    /// Marks `repo` busy with a sync of `kind` that is said as `verb` in
+    /// the bar ("Pulling from mac…"). False when it is busy already.
+    pub fn start_sync(self, repo: &Path, kind: SyncKind, verb: impl Into<SharedString>) -> bool {
+        if self
+            .syncing
+            .with_untracked(|syncing| syncing.contains_key(repo))
+        {
+            return false;
+        }
+        let verb = verb.into();
+        self.sync_verb.update(|all| {
+            all.insert(repo.to_path_buf(), verb);
+        });
+        self.set_syncing(repo, Some(kind));
+        true
+    }
+
+    /// Tells how far the sync running in `repo` has got.
+    pub fn sync_progressed(self, repo: &Path, step: git::Progress) {
+        self.sync_progress.update(|all| {
+            all.insert(repo.to_path_buf(), step);
+        });
+    }
+
+    /// Ends the sync [`Ws::start_sync`] started.
+    pub fn finish_sync(self, repo: &Path) {
+        self.set_syncing(repo, None);
+    }
+
     fn set_syncing(self, repo: &Path, kind: Option<SyncKind>) {
         // A new sync starts with nothing said; a finished one has no more.
         if self
@@ -2244,6 +2297,11 @@ impl Ws {
             .with_untracked(|all| all.contains_key(repo))
         {
             self.sync_progress.update(|all| {
+                all.remove(repo);
+            });
+        }
+        if kind.is_none() && self.sync_verb.with_untracked(|all| all.contains_key(repo)) {
+            self.sync_verb.update(|all| {
                 all.remove(repo);
             });
         }
@@ -2274,6 +2332,9 @@ impl Ws {
         }
         if switched && tab == Tab::Worktrees {
             super::worktrees::load(self);
+        }
+        if switched && tab == Tab::Machines {
+            super::machines::probe(self, super::machines::How::default());
         }
         if switched && tab == Tab::Search && self.search.searched.with_untracked(Option::is_some) {
             self.schedule_search(false);

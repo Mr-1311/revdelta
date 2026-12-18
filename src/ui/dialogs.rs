@@ -23,8 +23,20 @@ const DIALOG_WIDTH: f32 = 520.0;
 pub fn overlay(ws: Ws) -> AnyElement {
     dynamic(move || {
         let dialog = ws.dialog.get()?;
-        let repo = untracked(|| ws.active())?;
         let close = move || ws.dialog.set(None);
+        // Machines are added whatever the project holds.
+        if let Dialog::AddMachine { name, target } = dialog {
+            return Some(
+                modal(
+                    "Add Machine",
+                    DIALOG_WIDTH,
+                    close,
+                    machine_form(ws, name, target),
+                )
+                .into_element(),
+            );
+        }
+        let repo = untracked(|| ws.active())?;
         Some(match dialog {
             Dialog::Remote(kind) => {
                 let title = match &kind {
@@ -57,6 +69,7 @@ pub fn overlay(ws: Ws) -> AnyElement {
                 worktree_form(ws, repo, start),
             )
             .into_element(),
+            Dialog::AddMachine { .. } => return None,
             Dialog::Github => {
                 let taken = ws.active_remote_names();
                 modal(
@@ -424,6 +437,112 @@ fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View 
         .child(buttons(
             move || ws.dialog.set(None),
             "Create Worktree",
+            busy,
+            || false,
+            move || on_button(),
+        ))
+}
+
+/// Adds a machine: what to call it, how ssh reaches it, and where on it
+/// repositories are; it is connected to before it is added, so a wrong
+/// destination or a missing key shows here.
+fn machine_form(ws: Ws, name: String, target: String) -> View {
+    use crate::machine::Machine;
+    let typed_target = !target.is_empty();
+    let name = signal(name);
+    let target = signal(target);
+    let roots = signal(String::new());
+    let error = signal(None::<SharedString>);
+    let busy = signal(false);
+    let submit = std::rc::Rc::new(move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let (named, reached) = (name.get_untracked(), target.get_untracked());
+        if reached.trim().is_empty() {
+            error.set(Some(
+                "Give the ssh destination: user@host, or an alias from ~/.ssh/config.".into(),
+            ));
+            return;
+        }
+        let folders: Vec<String> = roots
+            .get_untracked()
+            .split([',', '\n'])
+            .map(|root| root.trim().to_string())
+            .filter(|root| !root.is_empty())
+            .collect();
+        busy.set(true);
+        error.set(None);
+        ws.task(async move {
+            let result =
+                super::machines::connect_and_add(ws.shell, named.clone(), reached.clone(), folders)
+                    .await;
+            let open = busy.try_set(false);
+            match result {
+                Ok(id) => {
+                    if open {
+                        ws.dialog.set(None);
+                    }
+                    ws.set_tab(super::state::Tab::Machines);
+                    super::machines::added(ws, &id);
+                }
+                Err(err) => {
+                    let machine =
+                        Machine::new(&super::machines::name_from_target(&reached), &reached, &[]);
+                    let (title, detail) = super::machines::explain(&machine, &err, None);
+                    let words = if detail.is_empty() {
+                        format!("{title}.\n{}", err.message)
+                    } else {
+                        format!("{title}. {detail}\n{}", err.message)
+                    };
+                    error.try_set(Some(words.into()));
+                }
+            }
+        });
+    });
+    let first = element_ref();
+    set_timeout(std::time::Duration::from_millis(50), move || first.focus());
+    let (on_name, on_target, on_roots, on_button) =
+        (submit.clone(), submit.clone(), submit.clone(), submit);
+    let name_field = field(name, "mac")
+        .test_id("machine-name")
+        .label("Name")
+        .on_submit(move |_: &str| on_name());
+    let target_field = field(target, "me@mac.local")
+        .test_id("machine-target")
+        .label("SSH Destination")
+        .on_submit(move |_: &str| on_target());
+    // The field to type in first: the destination, unless a suggestion
+    // gave it.
+    let (name_field, target_field) = if typed_target {
+        (name_field.element_ref(&first), target_field)
+    } else {
+        (name_field, target_field.element_ref(&first))
+    };
+    view()
+        .gap_3()
+        .child(labeled(
+            "SSH Destination",
+            target_field,
+            Some("user@host, a host, or an alias from ~/.ssh/config. It must let you in with a key, without a password.".into()),
+        ))
+        .child(labeled(
+            "Name",
+            name_field,
+            Some("What to call it here; its host name when empty.".into()),
+        ))
+        .child(labeled(
+            "Folders",
+            field(roots, "~/dev, ~/work")
+                .test_id("machine-roots")
+                .label("Folders")
+                .on_submit(move |_: &str| on_roots()),
+            Some("Where its repositories are, separated by commas; its home folder when empty.".into()),
+        ))
+        .child(error_line(error))
+        .child(buttons(
+            move || ws.dialog.set(None),
+            "Connect and Add",
             busy,
             || false,
             move || on_button(),

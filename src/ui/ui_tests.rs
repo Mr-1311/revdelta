@@ -4139,3 +4139,214 @@ fn a_worktree_merges_into_main_and_goes_away() {
     assert!(!branch_exists(&root, "topic"));
     assert_eq!(ui.tabs(), [Some(root.clone())]);
 }
+
+// --- Machines --------------------------------------------------------------
+
+/// A project `app` with one commit, and a copy of it cloned into
+/// `<dir>/elsewhere/app`, as another machine would have it: the machine
+/// the ssh shim reaches (this one) finds it there.
+fn machine_and_copy() -> (tempfile::TempDir, PathBuf, PathBuf, crate::machine::Machine) {
+    let (dir, root) = nested_repo();
+    let elsewhere = dir.path().canonicalize().unwrap().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let copy = elsewhere.join("app");
+    let cloned = std::process::Command::new("git")
+        .args(["clone", "-q"])
+        .arg(&root)
+        .arg(&copy)
+        .status()
+        .unwrap();
+    assert!(cloned.success());
+    for args in [
+        &["config", "user.name", "Other"][..],
+        &["config", "user.email", "other@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git::run(&copy, args).unwrap();
+    }
+    let machine = crate::machine::testing::machine(&[elsewhere.as_path()]);
+    (dir, root, copy, machine)
+}
+
+/// Opens `project` with `machines` added already.
+fn open_with_machines(project: &Path, machines: Vec<crate::machine::Machine>) -> Ui {
+    let config = tempfile::tempdir().unwrap();
+    let store = Store {
+        machines,
+        ..Store::default()
+    };
+    store.save(&config.path().join("projects.json")).unwrap();
+    let mut ui = start(Some(project), config, None);
+    ui.until("the project loads", |ws| !ws.loading.get_untracked());
+    ui
+}
+
+/// What the window knows of machine `id`'s copy of the selected repository.
+fn known_of(ui: &mut Ui, id: &str) -> super::machines::Known {
+    let id = id.to_string();
+    ui.ws(move |ws| {
+        let repo = ws.active().unwrap().path;
+        untracked(|| super::machines::known(ws, &repo, &id))
+    })
+}
+
+fn head(repo: &Path) -> String {
+    git::run(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn the_machines_tab_shows_a_copys_commits_and_changes_and_pulls_them() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "b.txt", "two\n");
+    commit_all(&copy, "second");
+    write(&copy, "c.txt", "three\n");
+    commit_all(&copy, "third");
+    write(&copy, "a.txt", "one\nchanged there\n");
+    write(&copy, "new.txt", "untracked\n");
+    let id = machine.id.clone();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.app.wait_for(&format!("id:machine-row-{id}")).unwrap();
+    let counted = id.clone();
+    ui.until("its two commits are counted", move |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, &counted).incoming() == 2
+    });
+    ui.app
+        .wait_for(&format!("id:machine-incoming-{id}"))
+        .unwrap();
+    // The bar sums it up too.
+    ui.app.wait_for("id:machines-incoming").unwrap();
+    let known = known_of(&mut ui, &id);
+    assert_eq!(known.branch().as_deref(), Some("main"));
+    assert_eq!(known.changes().len(), 2);
+    assert_eq!(
+        known
+            .theirs
+            .iter()
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["third", "second"]
+    );
+
+    // An uncommitted file's diff, read from the machine, over the page.
+    ui.press("id:machine-change-a.txt");
+    ui.until("its diff is read", |ws| {
+        matches!(ws.machines.inspect_diff.get(), Some(Ok(patch)) if patch.contains("+changed there"))
+    });
+    ui.app.wait_for("id:machine-inspector").unwrap();
+    ui.press("id:machine-back");
+    ui.app
+        .wait_for_gone("id:machine-inspector", PATIENCE)
+        .unwrap();
+    ui.press("id:machine-change-new.txt");
+    ui.until("the untracked file shows as added", |ws| {
+        matches!(ws.machines.inspect_diff.get(), Some(Ok(patch)) if patch.contains("+untracked"))
+    });
+    ui.press("id:machine-back");
+
+    // A commit of theirs, with its file, and Esc back to the page.
+    let third = known.theirs[0].short_hash.clone();
+    ui.press(&format!("id:machine-commit-{third}"));
+    ui.until(
+        "the commit's diff is read",
+        |ws| matches!(ws.machines.inspect_diff.get(), Some(Ok(patch)) if patch.contains("+three")),
+    );
+    ui.key("escape");
+    ui.until("Esc goes back", |ws| ws.machines.inspect.get().is_none());
+    ui.app.wait_for("id:machine-pull").unwrap();
+
+    // Pulling fast-forwards this branch to theirs.
+    ui.press("id:machine-pull");
+    let (here, there) = (root.clone(), copy.clone());
+    let deadline = Instant::now() + PATIENCE;
+    while head(&here) != head(&there) {
+        assert!(Instant::now() < deadline, "the pull never landed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = id.clone();
+    ui.until("nothing is left to pull", move |ws| {
+        let repo = ws.active().unwrap().path;
+        let known = super::machines::known(ws, &repo, &after);
+        known.apart.is_some_and(|apart| apart.theirs == 0) && ws.sync_state(&repo).is_none()
+    });
+    assert_eq!(ui.error(), None);
+    // Their uncommitted change stayed theirs.
+    assert_eq!(read(&root, "a.txt"), "one\n");
+}
+
+#[test]
+fn a_pull_from_a_machine_that_moved_on_too_asks_before_merging() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "b.txt", "theirs\n");
+    commit_all(&copy, "on the machine");
+    write(&root, "c.txt", "ours\n");
+    commit_all(&root, "here");
+    let id = machine.id.clone();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    let counted = id.clone();
+    ui.until("both sides are counted", move |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, &counted).apart
+            == Some(super::machines::Apart {
+                theirs: 1,
+                ours: 1,
+                stale: false,
+            })
+    });
+    ui.app.answer_dialogs_myself();
+    ui.press("id:machine-pull");
+    ui.answer_dialog("Merge into main");
+    let deadline = Instant::now() + PATIENCE;
+    while git::run(&root, &["log", "-1", "--format=%s"])
+        .unwrap()
+        .trim()
+        != "Merge branch 'main' of Shim"
+    {
+        assert!(Instant::now() < deadline, "the merge never happened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(read(&root, "b.txt"), "theirs\n");
+    assert_eq!(read(&root, "c.txt"), "ours\n");
+}
+
+#[test]
+fn an_offline_machine_is_shown_calmly() {
+    let (_dir, root) = nested_repo();
+    crate::machine::testing::install_shim();
+    let machine = crate::machine::Machine::new("Laptop", "offline-laptop", &[]);
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.until("it is offline", |ws| {
+        matches!(
+            ws.machines.reach.get().get("laptop"),
+            Some(super::machines::Reach::Offline)
+        )
+    });
+    ui.app.wait_for("text:Laptop is offline").unwrap();
+    ui.app.wait_for("id:machine-retry").unwrap();
+    // Not an error, and nothing to pull from it.
+    assert_eq!(ui.error(), None);
+    assert!(!ui.app.screen().enabled("id:machine-pull").unwrap());
+}
+
+#[test]
+fn the_bar_shows_machines_only_once_one_is_added() {
+    let (_dir, root, _copy, machine) = machine_and_copy();
+    let mut ui = open(&root);
+    ui.app.wait_for("id:branch-button").unwrap();
+    assert!(!ui.app.shows("id:machines-button"));
+    // No machine yet: the tab is where one is added.
+    ui.press("id:tab-machines");
+    ui.app.wait_for("id:machines-setup").unwrap();
+    ui.shell(move |shell| shell.update_store(|store| store.machines.push(machine)));
+    ui.app.wait_for("id:machines-button").unwrap();
+    ui.app.wait_for_gone("id:machines-setup", PATIENCE).unwrap();
+    ui.app.wait_for("id:machine-row-shim").unwrap();
+    ui.press("id:machines-button");
+    ui.app.wait_for("id:machine-menu-shim").unwrap();
+}

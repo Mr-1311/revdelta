@@ -15,6 +15,8 @@ pub mod find_bar;
 pub mod history_panel;
 pub mod icons;
 pub mod kit;
+pub mod machines;
+pub mod machines_page;
 pub mod markdown_view;
 pub mod media_view;
 mod menu_bar;

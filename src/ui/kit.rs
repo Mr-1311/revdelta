@@ -681,6 +681,10 @@ pub enum Entry {
         label: SharedString,
         icon: Option<Icon>,
         entries: Vec<Entry>,
+        /// At the row's end, before the arrow.
+        detail: Option<Detail>,
+        /// The row's test id.
+        id: Option<SharedString>,
     },
 }
 
@@ -744,7 +748,7 @@ impl Entry {
 
     /// With what `make` makes at the row's end.
     pub fn detail(mut self, make: impl Fn() -> AnyElement + 'static) -> Self {
-        if let Entry::Item { detail, .. } = &mut self {
+        if let Entry::Item { detail, .. } | Entry::Sub { detail, .. } = &mut self {
             *detail = Some(Rc::new(make));
         }
         self
@@ -775,7 +779,7 @@ impl Entry {
 
     /// With a test id on its row.
     pub fn id(mut self, test_id: impl Into<SharedString>) -> Self {
-        if let Entry::Item { id, .. } = &mut self {
+        if let Entry::Item { id, .. } | Entry::Sub { id, .. } = &mut self {
             *id = Some(test_id.into());
         }
         self
@@ -802,6 +806,8 @@ pub fn sub(label: impl Into<SharedString>, entries: Vec<Entry>) -> Entry {
         label: label.into(),
         icon: None,
         entries,
+        detail: None,
+        id: None,
     }
 }
 
@@ -911,24 +917,30 @@ fn menu_row(entry: Entry, checks: bool, lit: Option<Rc<dyn Fn() -> bool>>) -> An
             label,
             icon: which,
             entries,
-        } => submenu()
-            .trigger(
-                item_row(which, label, false, checks, false, None).child(icon(
-                    Icon::ChevronRight,
-                    12.0,
-                    c("muted-foreground"),
-                )),
-            )
-            .back(item_row(
-                Some(Icon::ChevronRight),
-                "Back".into(),
-                false,
-                false,
-                false,
-                None,
-            ))
-            .child(menu_rows(entries))
-            .into_element(),
+            detail,
+            id,
+        } => {
+            let mut trigger = item_row(which, label, false, checks, false, detail).child(icon(
+                Icon::ChevronRight,
+                12.0,
+                c("muted-foreground"),
+            ));
+            if let Some(id) = id {
+                trigger = trigger.test_id(&id);
+            }
+            submenu()
+                .trigger(trigger)
+                .back(item_row(
+                    Some(Icon::ChevronRight),
+                    "Back".into(),
+                    false,
+                    false,
+                    false,
+                    None,
+                ))
+                .child(menu_rows(entries))
+                .into_element()
+        }
     }
 }
 
@@ -1217,11 +1229,12 @@ pub async fn confirm(
 pub async fn choose(
     title: String,
     detail: String,
-    actions: &[&'static str],
+    actions: &[impl AsRef<str>],
 ) -> Option<SharedString> {
     let mut dialog = alert_dialog().title(title).description(detail);
     for action in actions {
-        dialog = dialog.action(*action, *action);
+        let action = action.as_ref().to_string();
+        dialog = dialog.action(action.clone(), action);
     }
     dialog
         .cancel("cancel", "Cancel")
@@ -1230,6 +1243,16 @@ pub async fn choose(
         .ok()
         .and_then(|result| result.action)
         .filter(|id| id != "cancel")
+}
+
+/// Says `title` with `detail`, with only OK to press.
+pub async fn tell(title: String, detail: String) {
+    let _ = alert_dialog()
+        .title(title)
+        .description(detail)
+        .action("ok", "OK")
+        .show()
+        .await;
 }
 
 /// A brief note in the corner that something went through.

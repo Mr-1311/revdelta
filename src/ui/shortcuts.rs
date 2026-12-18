@@ -25,6 +25,7 @@ pub enum Command {
     ShowSearch,
     ShowStats,
     ShowWorktrees,
+    ShowMachines,
     /// The find bar over the shown file; the project search without one.
     Find,
     FindAndReplace,
@@ -63,7 +64,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 52] = [
+    pub const ALL: [Command; 53] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -85,6 +86,7 @@ impl Command {
         Command::ShowSearch,
         Command::ShowStats,
         Command::ShowWorktrees,
+        Command::ShowMachines,
         Command::Find,
         Command::FindAndReplace,
         Command::FindNext,
@@ -145,12 +147,14 @@ impl Command {
             Command::ShowSearch if on_mac() => "mod+4",
             Command::ShowStats if on_mac() => "mod+5",
             Command::ShowWorktrees if on_mac() => "mod+6",
+            Command::ShowMachines if on_mac() => "mod+7",
             Command::ShowChanges => "alt+1",
             Command::ShowFiles => "alt+2",
             Command::ShowHistory => "alt+3",
             Command::ShowSearch => "alt+4",
             Command::ShowStats => "alt+5",
             Command::ShowWorktrees => "alt+6",
+            Command::ShowMachines => "alt+7",
             Command::Find => "mod+f",
             Command::FindAndReplace => "alt+mod+f",
             Command::FindNext => "mod+g",
@@ -246,6 +250,7 @@ impl Command {
             Command::ShowSearch => "Search",
             Command::ShowStats => "Stats",
             Command::ShowWorktrees => "Worktrees",
+            Command::ShowMachines => "Machines",
             Command::Find => "Find…",
             Command::FindAndReplace => "Find and Replace…",
             Command::FindNext => "Find Next",
@@ -304,12 +309,18 @@ impl Command {
             return;
         };
         match self {
-            Command::Refresh => ws.refresh(),
+            Command::Refresh => {
+                ws.refresh();
+                if ws.tab.get_untracked() == Tab::Machines {
+                    super::machines::probe(ws, super::machines::How::FORCED);
+                }
+            }
             Command::ShowChanges => ws.set_tab(Tab::Changes),
             Command::ShowFiles => ws.set_tab(Tab::Files),
             Command::ShowHistory => ws.set_tab(Tab::History),
             Command::ShowStats => ws.set_tab(Tab::Stats),
             Command::ShowWorktrees => ws.set_tab(Tab::Worktrees),
+            Command::ShowMachines => ws.set_tab(Tab::Machines),
             Command::ShowSearch => {
                 ws.focus_search();
                 ws.search.field.focus();
@@ -340,6 +351,13 @@ impl Command {
             Command::ToggleWholeFile => ws.toggle_whole_file(),
             // Esc closes the overview of repositories before anything else.
             Command::ClearSelection if ws.overview.get_untracked() => ws.show_overview(false),
+            // Esc closes what the Machines tab inspects, back to its page.
+            Command::ClearSelection
+                if ws.tab.get_untracked() == Tab::Machines
+                    && ws.machines.inspect.with_untracked(Option::is_some) =>
+            {
+                super::machines::close_inspect(ws)
+            }
             Command::ClearSelection => ws.clear_picks(),
             Command::PickAll => {
                 // In the editor ⌘A selects its text.
@@ -349,7 +367,7 @@ impl Command {
                 match ws.tab.get_untracked() {
                     Tab::Changes => ws.pick_whole_section(),
                     Tab::Files => ws.pick_whole_tree(),
-                    Tab::History | Tab::Search | Tab::Stats | Tab::Worktrees => {}
+                    Tab::History | Tab::Search | Tab::Stats | Tab::Worktrees | Tab::Machines => {}
                 }
             }
             Command::ToggleTerminal => ws.toggle_terminal(),

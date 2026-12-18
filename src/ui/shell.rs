@@ -3,6 +3,7 @@
 //! repositories). Each project's tab has a `Ws` of its own and keeps it
 //! while another tab shows.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use super::kit::confirm;
 use super::state::Ws;
 use crate::app::display_name;
 use crate::discover::discover_home;
+use crate::machine::Machine;
 use crate::store::{Appearance, Store};
 
 /// A tab: a project, or the New Tab page.
@@ -55,6 +57,12 @@ pub struct Shell {
     pub active: Signal<u64>,
     /// The repositories found under the home folder, once searched.
     pub found: Signal<Option<Vec<PathBuf>>>,
+    /// The other machines the user added, as the store keeps them.
+    pub machines: Signal<Vec<Machine>>,
+    /// When each machine (by id) last answered, in Unix seconds.
+    pub machine_seen: Signal<HashMap<String, i64>>,
+    /// The window has the keyboard's focus: the user is at it.
+    pub focused: Signal<bool>,
 }
 
 impl Shell {
@@ -73,6 +81,9 @@ impl Shell {
         let show = open.clone().or_else(|| store.last_project.clone());
         let shell = Self {
             projects: signal(store.projects.clone()),
+            machines: signal(store.machines.clone()),
+            machine_seen: signal(store.machine_seen.clone()),
+            focused: signal(true),
             appearance: signal(store.appearance),
             soft_wrap: signal(store.soft_wrap),
             line_age: signal(store.line_age),
@@ -139,6 +150,16 @@ impl Shell {
         }
         self.projects
             .set(self.store.with(|store| store.projects.clone()));
+        // Only when they changed: rows of machines read them.
+        let (machines, seen) = self
+            .store
+            .with(|store| (store.machines.clone(), store.machine_seen.clone()));
+        if self.machines.with_untracked(|known| *known != machines) {
+            self.machines.set(machines);
+        }
+        if self.machine_seen.with_untracked(|known| *known != seen) {
+            self.machine_seen.set(seen);
+        }
     }
 
     /// The tab that shows.

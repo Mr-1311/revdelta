@@ -1196,7 +1196,15 @@ fn merge_menu(ws: Ws, repo: &crate::app::Repo) -> Option<Entry> {
 pub fn sync_buttons(ws: Ws) -> Option<View> {
     let repo = ws.active()?;
     if repo.remotes.is_empty() {
-        return None;
+        // Pulling from another machine needs no remote, and says so here.
+        let path = repo.path.clone();
+        return Some(
+            view()
+                .flex_row()
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .child(dynamic(move || sync_status(ws, &path))),
+        );
     }
     let status = repo.status.clone();
     let branch = status.branch.clone().unwrap_or_default();
@@ -1378,11 +1386,14 @@ pub fn sync_buttons(ws: Ws) -> Option<View> {
 pub fn sync_status(ws: Ws, repo: &std::path::Path) -> Option<View> {
     let kind = ws.sync_state(repo)?;
     let step = ws.sync_step(repo);
-    let verb = match kind {
-        SyncKind::Fetch => "Fetching…",
-        SyncKind::Pull => "Pulling…",
-        SyncKind::Push => "Pushing…",
-    };
+    let verb: SharedString = ws.sync_verb(repo).unwrap_or_else(|| {
+        match kind {
+            SyncKind::Fetch => "Fetching…",
+            SyncKind::Pull => "Pulling…",
+            SyncKind::Push => "Pushing…",
+        }
+        .into()
+    });
     let (doing, detail, share) = match &step {
         None => ("Connecting".to_string(), None, None),
         Some(step) => (

@@ -66,6 +66,53 @@ fn step_once(shell: Shell, step: &str) {
             ws.worktrees.picked.set(picked);
             super::worktrees::load_unmerged(ws);
         }
+        "machines" => ws.set_tab(Tab::Machines),
+        // `pick-machine 1`: the second machine shows in the Machines tab.
+        "pick-machine" => {
+            let index = argument.parse().unwrap_or(0);
+            let id = shell
+                .machines
+                .with_untracked(|all| all.get(index).map(|machine| machine.id.clone()));
+            ws.machines.picked.set(id);
+            super::machines::close_inspect(ws);
+        }
+        // `inspect-commit 0`, `inspect-change 1`: the picked machine's
+        // commit or uncommitted file opens over its page.
+        "inspect-commit" | "inspect-change" => {
+            let index = argument.parse().unwrap_or(0);
+            let (Some(repo), Some(machine)) = (ws.active(), super::machines::picked(ws)) else {
+                return;
+            };
+            let known = super::machines::known(ws, &repo.path, &machine.id);
+            let inspect = if name == "inspect-commit" {
+                known
+                    .theirs
+                    .get(index)
+                    .map(|commit| super::machines::Inspect::Commit {
+                        machine: machine.id.clone(),
+                        repo: repo.path.clone(),
+                        hash: commit.hash.clone(),
+                        subject: commit.subject.clone(),
+                        file: None,
+                    })
+            } else {
+                known
+                    .changes()
+                    .get(index)
+                    .zip(known.copy.clone())
+                    .map(|(entry, copy)| super::machines::Inspect::Change {
+                        machine: machine.id.clone(),
+                        copy,
+                        entry: entry.clone(),
+                    })
+            };
+            if let Some(inspect) = inspect {
+                super::machines::open_inspect(ws, inspect);
+            }
+        }
+        "machine-ours" => ws.machines.ours_open.set(true),
+        "machine-details" => ws.machines.details.set(true),
+        "add-machine" => super::machines::add_machine(ws, String::new(), String::new()),
         "change" => {
             let index = argument.parse().unwrap_or(0);
             if let Some(selection) = ws.change_selections().into_iter().nth(index) {

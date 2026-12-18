@@ -137,6 +137,13 @@ fn head(repo: &Path) -> Option<String> {
 
 /// Merges `other` into the current branch, fast-forwarding when it can.
 pub fn merge(repo: &Path, other: &str) -> Result<Outcome> {
+    merge_with_message(repo, other, None)
+}
+
+/// [`merge`], a merge commit (if one is made) saying `message` instead of
+/// what git would write: "Merge commit 'refs/machines/…'" says nothing to
+/// a person.
+pub fn merge_with_message(repo: &Path, other: &str, message: Option<&str>) -> Result<Outcome> {
     if incoming(repo, other)? == 0 {
         return Ok(Outcome::UpToDate);
     }
@@ -152,7 +159,12 @@ pub fn merge(repo: &Path, other: &str) -> Result<Outcome> {
     )
     .ok()
     .map(|out| out.trim().to_string());
-    match run(repo, &["merge", "--no-edit", other]) {
+    let mut args = vec!["merge", "--no-edit"];
+    if let Some(message) = message {
+        args.extend(["-m", message]);
+    }
+    args.push(other);
+    match run(repo, &args) {
         Ok(_) => {
             // A merge commit is new, so HEAD landing on `other` itself is a
             // fast-forward, even when `other` is a merge commit.

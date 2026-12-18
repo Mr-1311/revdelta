@@ -1,0 +1,1852 @@
+//! The user's other machines and their copies of the selected repository:
+//! what each copy is up to, read over ssh ([`crate::machine`]), and what
+//! can be done with it: pull its commits here, have it push to its own
+//! remote and pull from there, or only fetch. The Machines tab draws it
+//! ([`super::machines_page`]); the bar's button and the rail's badge sum
+//! it up.
+//!
+//! Machines are never asked per file-watcher event: they are asked when
+//! the tab or the window comes into view, when the selected repository
+//! changes, when the user asks, after an action, and on a slow timer while
+//! the window has the focus. One read runs per machine and repository at a
+//! time; one asked for meanwhile runs once it is done. A machine that
+//! cannot be reached keeps what was known of it, dimmed.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nsh_core::prelude::*;
+
+use super::icons::Icon;
+use super::kit::{Entry, c, choose, confirm, dropdown, icon, item, sub, tell, tip_live, tok};
+use super::shell::Shell;
+use super::shortcuts::Command;
+use super::state::{Dialog, SyncKind, Tab, Ws};
+use crate::app::relative_time;
+use crate::git;
+use crate::git::log::{Commit, CommitFile};
+use crate::git::status::{ChangeKind, FileEntry};
+use crate::machine::discover::Candidate;
+use crate::machine::fetch::{self, PullOutcome};
+use crate::machine::remote::{self, RemoteStatus};
+use crate::machine::{self, ErrorKind, Machine, MachineError, RemoteOs};
+
+/// How many commits each list shows.
+pub const LISTED: usize = 50;
+/// How often "seen 12s ago" moves on, and the timer that asks again ticks.
+const CLOCK: Duration = Duration::from_secs(30);
+/// Machines are asked again every this many ticks while the window has
+/// the focus: two and a half minutes.
+const PROBE_TICKS: u32 = 5;
+/// A machine asked less than this long ago (seconds) is not asked again
+/// unless the user asks.
+const FRESH: i64 = 20;
+
+/// Whether a machine answered the last call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    Online,
+    /// It could not be reached: asleep, off, or off the network. Not an
+    /// error: what was known of it still shows.
+    Offline,
+    /// It answered, but would not let us in, or its host key is not
+    /// trusted, or it has no git: the user has something to do.
+    Failed(MachineError),
+}
+
+/// How a copy's HEAD stands with this repository's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Apart {
+    /// Commits the copy has that this repository lacks.
+    pub theirs: u32,
+    /// Commits this repository has that the copy lacks.
+    pub ours: u32,
+    /// Counted from the commits fetched last, which the copy has moved on
+    /// from since: the fetch that would bring its new ones failed.
+    pub stale: bool,
+}
+
+/// What is known of one machine's copy of one repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Known {
+    /// Where the machine has copies of the repository; `None` before they
+    /// were looked for.
+    pub copies: Option<Vec<String>>,
+    /// The copy shown: the one picked among several, else the main one.
+    pub copy: Option<String>,
+    /// The copy's state, as last read.
+    pub status: Option<RemoteStatus>,
+    /// When it was read (Unix seconds).
+    pub read_at: Option<i64>,
+    /// When the machine was last asked, whatever it answered.
+    pub tried_at: Option<i64>,
+    pub apart: Option<Apart>,
+    /// Up to [`LISTED`] commits the copy has that this repository lacks,
+    /// newest first.
+    pub theirs: Vec<Commit>,
+    /// And those this repository has that the copy lacks.
+    pub ours: Vec<Commit>,
+    /// When its commits were last fetched, in this run of the app.
+    pub fetched_at: Option<i64>,
+    /// Whether its commits were ever fetched into this repository.
+    pub fetched: bool,
+    /// Why the copy could not be read though the machine answered: it is
+    /// gone ([`ErrorKind::NoRepository`]), or git failed there.
+    pub error: Option<MachineError>,
+}
+
+impl Known {
+    /// Commits the copy has that this repository lacks, as counted.
+    pub fn incoming(&self) -> u32 {
+        self.apart.map_or(0, |apart| apart.theirs)
+    }
+
+    /// The copy's uncommitted files.
+    pub fn changes(&self) -> &[FileEntry] {
+        self.status
+            .as_ref()
+            .map(|status| status.status.entries.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The copy's branch, or "detached a1b2c3d".
+    pub fn branch(&self) -> Option<String> {
+        let status = &self.status.as_ref()?.status;
+        match (&status.branch, &status.head) {
+            (Some(branch), _) => Some(branch.clone()),
+            (None, Some(head)) => Some(format!("detached {}", super::short(head))),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the machine was looked through and has no copy.
+    pub fn not_there(&self) -> bool {
+        self.copies.as_ref().is_some_and(Vec::is_empty)
+    }
+}
+
+/// What the Machines tab's page inspects in place of the machine's page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inspect {
+    /// A commit the machine has (fetched here, so read here), with the one
+    /// of its files whose changes show.
+    Commit {
+        machine: String,
+        repo: PathBuf,
+        hash: String,
+        subject: String,
+        file: Option<String>,
+    },
+    /// A file the copy on the machine has uncommitted changes to.
+    Change {
+        machine: String,
+        copy: String,
+        entry: FileEntry,
+    },
+}
+
+/// What one read asks for besides the copy's state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct How {
+    /// Even though the machine was asked a moment ago.
+    pub force: bool,
+    /// Looks through the machine for the repository's copies again.
+    pub find: bool,
+}
+
+impl How {
+    pub const FORCED: How = How {
+        force: true,
+        find: false,
+    };
+
+    fn and(self, other: How) -> How {
+        How {
+            force: self.force || other.force,
+            find: self.find || other.find,
+        }
+    }
+}
+
+type Key = (PathBuf, String);
+
+/// The Machines tab's state and what is known of the machines, part of a
+/// project's [`Ws`].
+#[derive(Clone, Copy)]
+pub struct MachinesState {
+    /// The machine picked in the list, by id; the first when none.
+    pub picked: Signal<Option<String>>,
+    /// By repository and machine id.
+    pub known: Signal<HashMap<Key, Known>>,
+    /// Whether each machine (by id) answered the last call.
+    pub reach: Signal<HashMap<String, Reach>>,
+    /// The reads running.
+    pub probing: Signal<HashSet<Key>>,
+    /// Reads asked for while one ran, to run once it is done.
+    again: Stored<HashMap<Key, How>>,
+    /// What the page inspects in place of the machine's own page.
+    pub inspect: Signal<Option<Inspect>>,
+    /// The inspected patch: `None` while it is read; `Err` says why it
+    /// cannot show.
+    pub inspect_diff: Signal<Option<Result<SharedString, String>>>,
+    /// The inspected commit's files, once read.
+    pub inspect_files: Signal<Option<Vec<CommitFile>>>,
+    inspect_reads: Stored<u64>,
+    /// The raw message under an error's calm words shows.
+    pub details: Signal<bool>,
+    /// The commits here the machine lacks are listed.
+    pub ours_open: Signal<bool>,
+    /// The machines `~/.ssh/config` and Tailscale suggest, once read.
+    pub candidates: Signal<Option<Vec<Candidate>>>,
+    /// Suggestions being connected to, by ssh destination, and why those
+    /// that failed did.
+    pub connecting: Signal<HashSet<String>>,
+    pub connect_errors: Signal<HashMap<String, MachineError>>,
+    /// The git path typed for a machine where git was not found.
+    pub git_path: Signal<String>,
+    /// Now, moved on every [`CLOCK`]: "seen 12s ago" reads it.
+    pub clock: Signal<i64>,
+}
+
+impl MachinesState {
+    pub fn new() -> Self {
+        Self {
+            picked: signal(None),
+            known: signal(HashMap::new()),
+            reach: signal(HashMap::new()),
+            probing: signal(HashSet::new()),
+            again: stored(HashMap::new()),
+            inspect: signal(None),
+            inspect_diff: signal(None),
+            inspect_files: signal(None),
+            inspect_reads: stored(0),
+            details: signal(false),
+            ours_open: signal(false),
+            candidates: signal(None),
+            connecting: signal(HashSet::new()),
+            connect_errors: signal(HashMap::new()),
+            git_path: signal(String::new()),
+            clock: signal(machine::now()),
+        }
+    }
+}
+
+impl Default for MachinesState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// --- What is known --------------------------------------------------------------
+
+/// The machine with id `id`, as the store has it.
+pub fn machine_of(shell: Shell, id: &str) -> Option<Machine> {
+    shell
+        .machines
+        .with_untracked(|all| all.iter().find(|machine| machine.id == id).cloned())
+}
+
+/// What is known of machine `id`'s copy of `repo` (tracked).
+pub fn known(ws: Ws, repo: &Path, id: &str) -> Known {
+    ws.machines.known.with(|known| {
+        known
+            .get(&(repo.to_path_buf(), id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+/// Whether machine `id` answered the last call (tracked); `None` before
+/// it was asked.
+pub fn reach(ws: Ws, id: &str) -> Option<Reach> {
+    ws.machines.reach.with(|reach| reach.get(id).cloned())
+}
+
+/// When machine `id` last answered, in Unix seconds (tracked).
+pub fn seen(ws: Ws, id: &str) -> Option<i64> {
+    ws.shell.machine_seen.with(|seen| seen.get(id).copied())
+}
+
+/// The machine picked in the Machines tab: the one picked, else the first
+/// (tracked).
+pub fn picked(ws: Ws) -> Option<Machine> {
+    let picked = ws.machines.picked.get();
+    ws.shell.machines.with(|all| {
+        picked
+            .and_then(|id| all.iter().find(|machine| machine.id == id))
+            .or(all.first())
+            .cloned()
+    })
+}
+
+/// Each machine with commits the selected repository lacks, and how many
+/// (tracked).
+pub fn incoming(ws: Ws) -> Vec<(Machine, u32)> {
+    let Some(repo) = ws.active().map(|repo| repo.path) else {
+        return Vec::new();
+    };
+    let machines = ws.shell.machines.get();
+    machines
+        .into_iter()
+        .filter_map(|machine| {
+            let count = known(ws, &repo, &machine.id).incoming();
+            (count > 0).then_some((machine, count))
+        })
+        .collect()
+}
+
+/// Whether a machine has commits another repository of the project lacks
+/// than the selected one (tracked).
+pub fn incoming_elsewhere(ws: Ws) -> bool {
+    let chosen = ws.active().map(|repo| repo.path);
+    let repos: Vec<PathBuf> = ws
+        .repos
+        .with(|repos| repos.iter().map(|repo| repo.path.clone()).collect());
+    let ids: Vec<String> = ws
+        .shell
+        .machines
+        .with(|all| all.iter().map(|machine| machine.id.clone()).collect());
+    ws.machines.known.with(|known| {
+        known.iter().any(|((repo, id), known)| {
+            Some(repo) != chosen.as_ref()
+                && repos.contains(repo)
+                && ids.contains(id)
+                && known.incoming() > 0
+        })
+    })
+}
+
+/// The icon a machine's system goes with.
+pub fn os_icon(machine: &Machine) -> Icon {
+    match (machine.os, machine.system.as_deref()) {
+        (Some(RemoteOs::Windows), _) => Icon::Monitor,
+        (_, Some("Darwin")) => Icon::Laptop,
+        (_, Some(_)) => Icon::Server,
+        _ => Icon::Monitor,
+    }
+}
+
+/// "1 commit", "3 commits".
+pub fn commits_words(count: u32) -> String {
+    match count {
+        1 => "1 commit".to_string(),
+        n => format!("{n} commits"),
+    }
+}
+
+/// "12s ago", "3m ago": how long ago `at` was, now being `now`.
+pub fn ago(at: i64, now: i64) -> String {
+    let age = (now - at).max(0);
+    if age < 60 {
+        return format!("{age}s ago");
+    }
+    relative_time(at, now)
+}
+
+/// This machine's name, as the network knows it.
+pub fn this_host() -> String {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let from_env = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok();
+        let from_file = || {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|name| name.trim().to_string())
+        };
+        let from_command = || {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        from_env
+            .or_else(from_file)
+            .or_else(from_command)
+            .filter(|name| !name.is_empty())
+            .map(|name| name.split('.').next().unwrap_or(&name).to_string())
+            .unwrap_or_else(|| "this machine".to_string())
+    })
+    .clone()
+}
+
+/// What to call a machine reached at `target` when the user named it not:
+/// its host, without the user, port or domain (an address stays whole).
+pub fn name_from_target(target: &str) -> String {
+    let target = target.trim();
+    let rest = target.strip_prefix("ssh://").unwrap_or(target);
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    let host = host.split(['/', ':']).next().unwrap_or(host);
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || host.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+    {
+        return host.to_string();
+    }
+    host.split('.').next().unwrap_or(host).to_string()
+}
+
+// --- Reading --------------------------------------------------------------------
+
+/// Starts keeping the tab's machines read: when the tab comes into view,
+/// when another repository is selected, when a machine is added, and on a
+/// slow timer while the window has the focus. Made with the tab.
+pub fn follow(ws: Ws) {
+    effect(move || {
+        let shown = ws.on_screen.get();
+        let repo = ws.active_repo.get();
+        let count = ws.shell.machines.with(Vec::len);
+        if shown && repo.is_some() && count > 0 {
+            untracked(|| probe(ws, How::default()));
+        }
+    });
+    let ticks = stored(0u32);
+    set_interval(CLOCK, move || {
+        ws.machines.clock.set(machine::now());
+        let tick = ticks.with(|ticks| {
+            *ticks += 1;
+            *ticks
+        });
+        if tick.is_multiple_of(PROBE_TICKS)
+            && ws.on_screen.get_untracked()
+            && ws.shell.focused.get_untracked()
+        {
+            probe(ws, How::default());
+        }
+    });
+}
+
+/// Follows the window's focus: coming back to it asks the machines of the
+/// tab that shows again.
+pub fn watch_focus(shell: Shell) {
+    let window = nsh_core::element::desktop::current_window();
+    window.on_focus_change(move |focused| {
+        shell.focused.set(focused);
+        if focused && let Some(ws) = shell.current() {
+            probe(ws, How::default());
+        }
+    });
+}
+
+/// Asks every machine about the selected repository's copies.
+pub fn probe(ws: Ws, how: How) {
+    let ids: Vec<String> = ws
+        .shell
+        .machines
+        .with_untracked(|all| all.iter().map(|machine| machine.id.clone()).collect());
+    for id in ids {
+        probe_machine(ws, &id, how);
+    }
+}
+
+/// Asks machine `id` about its copy of the selected repository: connects
+/// first if it never did, looks for its copies if they are not known, reads
+/// the copy's state, fetches its commits when its HEAD is not here, and
+/// counts the commits each side lacks.
+pub fn probe_machine(ws: Ws, id: &str, how: How) {
+    let state = ws.machines;
+    let Some(repo) = untracked(|| ws.active()) else {
+        return;
+    };
+    let Some(machine) = machine_of(ws.shell, id) else {
+        return;
+    };
+    let key: Key = (repo.path.clone(), id.to_string());
+    if state
+        .probing
+        .with_untracked(|probing| probing.contains(&key))
+    {
+        state.again.with(|again| {
+            let next = again.entry(key).or_default();
+            *next = next.and(how);
+        });
+        return;
+    }
+    let known = state
+        .known
+        .with_untracked(|known| known.get(&key).cloned())
+        .unwrap_or_default();
+    if !how.force && known.tried_at.is_some_and(|at| machine::now() - at < FRESH) {
+        return;
+    }
+    let copies = if how.find {
+        None
+    } else {
+        known.copies.clone().or_else(|| {
+            ws.shell
+                .read_store(|store| store.machine_copies(id, &repo.path).map(<[String]>::to_vec))
+        })
+    };
+    let copy = known.copy.clone();
+    state.probing.update(|probing| {
+        probing.insert(key.clone());
+    });
+    let path = repo.path.clone();
+    ws.task(async move {
+        let (learned, result) = blocking(move || read(&path, machine, copies, copy))
+            .await
+            .expect("background work panicked");
+        apply(ws, &key, learned, result);
+        state.probing.update(|probing| {
+            probing.remove(&key);
+        });
+        // One asked for meanwhile runs now, if its repository still shows.
+        let next = state.again.with(|again| again.remove(&key));
+        if let Some(next) = next
+            && untracked(|| ws.active()).is_some_and(|repo| repo.path == key.0)
+        {
+            probe_machine(ws, &key.1, next.and(How::FORCED));
+        }
+    });
+}
+
+/// What one read of a machine found.
+#[derive(Default)]
+struct Read {
+    copies: Vec<String>,
+    /// The copies were looked for now.
+    searched: bool,
+    copy: Option<String>,
+    status: Option<RemoteStatus>,
+    apart: Option<Apart>,
+    theirs: Vec<Commit>,
+    ours: Vec<Commit>,
+    /// Its commits were fetched now.
+    fetched_now: bool,
+    /// Its commits were ever fetched.
+    fetched: bool,
+}
+
+/// Reads machine `machine`'s copy of `repo`, off the engine's thread. What
+/// connecting learned comes back even when what follows fails.
+fn read(
+    repo: &Path,
+    mut machine: Machine,
+    copies: Option<Vec<String>>,
+    copy: Option<String>,
+) -> (Option<remote::Probe>, machine::Result<Read>) {
+    let mut learned = None;
+    if machine.git.is_none() {
+        match remote::connect(&machine) {
+            Ok(probe) => {
+                machine.learn(&probe);
+                let missing = probe.git.is_none();
+                learned = Some(probe);
+                if missing {
+                    return (learned, Err(git_missing()));
+                }
+            }
+            Err(err) => return (None, Err(err)),
+        }
+    }
+    (learned, read_copy(repo, &machine, copies, copy))
+}
+
+fn git_missing() -> MachineError {
+    MachineError {
+        kind: ErrorKind::GitMissing,
+        message: "git was not found on the machine's PATH or where package managers put it".into(),
+    }
+}
+
+fn read_copy(
+    repo: &Path,
+    machine: &Machine,
+    copies: Option<Vec<String>>,
+    copy: Option<String>,
+) -> machine::Result<Read> {
+    let mut read = Read::default();
+    read.copies = match copies {
+        Some(copies) => copies,
+        None => {
+            read.searched = true;
+            find_copies(repo, machine)?
+        }
+    };
+    read.copy = copy
+        .filter(|copy| read.copies.contains(copy))
+        .or_else(|| read.copies.first().cloned());
+    let Some(copy) = read.copy.clone() else {
+        return Ok(read);
+    };
+    let status = remote::status(machine, &copy)?;
+    let head_ref = fetch::head_ref(&machine.id, &copy);
+    read.fetched = has_commit(repo, &head_ref);
+    // Their HEAD counts as it is when it is here already (fetched before,
+    // or pushed to a remote both share); otherwise it is fetched.
+    let theirs = match status.status.head.clone() {
+        None => None,
+        Some(head) if has_commit(repo, &head) => Some(head),
+        Some(head) => match fetch::fetch(repo, machine, &copy, |_| {}) {
+            Ok(()) => {
+                read.fetched_now = true;
+                read.fetched = true;
+                Some(head)
+            }
+            // What was fetched before still counts, marked as old.
+            Err(_) if read.fetched => {
+                read.apart = Some(Apart {
+                    stale: true,
+                    ..Apart::default()
+                });
+                Some(head_ref)
+            }
+            Err(_) => None,
+        },
+    };
+    if let Some(theirs) = theirs
+        && let Ok(divergence) = fetch::compare(repo, &theirs, "HEAD")
+    {
+        read.apart = Some(Apart {
+            theirs: divergence.theirs,
+            ours: divergence.ours,
+            stale: read.apart.is_some_and(|apart| apart.stale),
+        });
+        read.theirs = fetch::their_commits(repo, &theirs, "HEAD", LISTED).unwrap_or_default();
+        read.ours = fetch::our_commits(repo, &theirs, "HEAD", LISTED).unwrap_or_default();
+    }
+    read.status = Some(status);
+    Ok(read)
+}
+
+/// The copies of `repo` on `machine`, the likeliest main one first: in a
+/// folder of the same name, then the shortest path.
+fn find_copies(repo: &Path, machine: &Machine) -> machine::Result<Vec<String>> {
+    let found = remote::find_repos(machine)?;
+    let identity = remote::identity(repo)?;
+    let name = crate::app::display_name(repo);
+    let mut copies: Vec<String> = remote::matching(&identity, &found)
+        .into_iter()
+        .map(|copy| copy.path.clone())
+        .collect();
+    let base = |path: &str| {
+        path.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    copies.sort_by_key(|path| (base(path) != name, path.len(), path.clone()));
+    Ok(copies)
+}
+
+/// Whether `rev` names a commit this repository has.
+fn has_commit(repo: &Path, rev: &str) -> bool {
+    git::run(
+        repo,
+        &["rev-parse", "-q", "--verify", &format!("{rev}^{{commit}}")],
+    )
+    .is_ok()
+}
+
+/// Takes in what a read found, on the engine's thread.
+fn apply(ws: Ws, key: &Key, learned: Option<remote::Probe>, result: machine::Result<Read>) {
+    let (repo, id) = key;
+    let now = machine::now();
+    let state = ws.machines;
+    let answered = match &result {
+        Ok(_) => true,
+        Err(err) => !matches!(err.kind, ErrorKind::Offline),
+    };
+    let searched = result
+        .as_ref()
+        .ok()
+        .filter(|read| read.searched)
+        .map(|read| read.copies.clone());
+    if learned.is_some() || answered || searched.is_some() {
+        ws.shell.update_store(|store| {
+            if let Some(probe) = &learned
+                && let Some(machine) = store.machine_mut(id)
+            {
+                machine.learn(probe);
+            }
+            if answered && store.machine(id).is_some() {
+                store.saw_machine(id, now);
+            }
+            if let Some(copies) = searched {
+                store.set_machine_copies(id, repo, copies);
+            }
+        });
+    }
+    let reach = match &result {
+        Err(err) if err.kind == ErrorKind::Offline => Reach::Offline,
+        Err(err)
+            if matches!(
+                err.kind,
+                ErrorKind::Auth | ErrorKind::HostKey | ErrorKind::GitMissing
+            ) =>
+        {
+            Reach::Failed(err.clone())
+        }
+        _ => Reach::Online,
+    };
+    if state
+        .reach
+        .with_untracked(|all| all.get(id) != Some(&reach))
+    {
+        state.reach.update(|all| {
+            all.insert(id.clone(), reach);
+        });
+    }
+    state.known.update(|known| {
+        let entry = known.entry(key.clone()).or_default();
+        entry.tried_at = Some(now);
+        match result {
+            Ok(read) => {
+                entry.copies = Some(read.copies);
+                entry.copy = read.copy;
+                entry.status = read.status;
+                entry.apart = read.apart;
+                entry.theirs = read.theirs;
+                entry.ours = read.ours;
+                entry.fetched = read.fetched;
+                if read.fetched_now {
+                    entry.fetched_at = Some(now);
+                }
+                entry.read_at = Some(now);
+                entry.error = None;
+            }
+            Err(err) if answered && !concerns_machine(&err) => {
+                entry.error = Some(err);
+            }
+            Err(_) => {}
+        }
+    });
+}
+
+/// Whether `err` concerns the whole machine, not one copy.
+fn concerns_machine(err: &MachineError) -> bool {
+    matches!(
+        err.kind,
+        ErrorKind::Offline | ErrorKind::Auth | ErrorKind::HostKey | ErrorKind::GitMissing
+    )
+}
+
+/// Shows copy `copy` of machine `id` in place of the one shown, and reads
+/// it.
+pub fn pick_copy(ws: Ws, id: &str, copy: String) {
+    let Some(repo) = untracked(|| ws.active()) else {
+        return;
+    };
+    ws.machines.known.update(|known| {
+        let entry = known
+            .entry((repo.path.clone(), id.to_string()))
+            .or_default();
+        if entry.copy.as_ref() != Some(&copy) {
+            entry.copy = Some(copy);
+            entry.status = None;
+            entry.apart = None;
+            entry.theirs.clear();
+            entry.ours.clear();
+        }
+    });
+    probe_machine(ws, id, How::FORCED);
+}
+
+/// Reads the suggestions for machines to add, once per tab.
+pub fn load_candidates(ws: Ws) {
+    if ws.machines.candidates.with_untracked(Option::is_some) {
+        return;
+    }
+    ws.machines.candidates.set(Some(Vec::new()));
+    ws.task(async move {
+        let found = blocking(crate::machine::discover::candidates)
+            .await
+            .expect("background work panicked");
+        ws.machines.candidates.set(Some(found));
+    });
+}
+
+// --- Acting --------------------------------------------------------------------
+
+/// What a flow on a machine needs, read before it starts.
+struct Target {
+    repo: PathBuf,
+    machine: Machine,
+    copy: String,
+    known: Known,
+    /// This repository's branch.
+    branch: Option<String>,
+}
+
+fn target(ws: Ws, id: &str) -> Option<Target> {
+    let repo = untracked(|| ws.active())?;
+    let machine = machine_of(ws.shell, id)?;
+    let known = untracked(|| known(ws, &repo.path, id));
+    let Some(copy) = known.copy.clone() else {
+        ws.error.set(Some(
+            format!("No copy of {} was found on {}.", repo.name, machine.name).into(),
+        ));
+        return None;
+    };
+    Some(Target {
+        repo: repo.path.clone(),
+        machine,
+        copy,
+        known,
+        branch: repo.status.branch.clone(),
+    })
+}
+
+/// Runs `work` off the engine's thread as `repo`'s sync, said as `verb` in
+/// the bar with git's progress; `None` when the repository is busy.
+async fn as_sync<R: Send + 'static>(
+    ws: Ws,
+    repo: &Path,
+    kind: SyncKind,
+    verb: String,
+    work: impl FnOnce(&dyn Fn(git::Progress)) -> R + Send + 'static,
+) -> Option<R> {
+    if !ws.start_sync(repo, kind, verb) {
+        return None;
+    }
+    let (sender, steps) = async_channel::unbounded::<git::Progress>();
+    let running = blocking(move || {
+        let progress = move |step| {
+            sender.send_blocking(step).ok();
+        };
+        work(&progress)
+    });
+    // The steps end when the work does.
+    while let Ok(step) = steps.recv().await {
+        ws.sync_progressed(repo, step);
+    }
+    let result = running.await.expect("background work panicked");
+    ws.finish_sync(repo);
+    Some(result)
+}
+
+/// Pulls machine `id`'s commits: fetches them and fast-forwards this
+/// branch when it can; asks what to do when the two have both moved on, or
+/// are on different branches. Never merges on its own.
+pub fn pull(ws: Ws, id: String) {
+    let Some(target) = target(ws, &id) else {
+        return;
+    };
+    ws.task(async move {
+        if !ws.settle_unsaved_in(&target.repo).await {
+            return;
+        }
+        let name = target.machine.name.clone();
+        let (repo, machine, copy) = (
+            target.repo.clone(),
+            target.machine.clone(),
+            target.copy.clone(),
+        );
+        let result = as_sync(
+            ws,
+            &target.repo,
+            SyncKind::Pull,
+            format!("Pulling from {name}…"),
+            move |progress| {
+                // The branch it is on now, not as last read.
+                let status = remote::status(&machine, &copy)?;
+                let branch = status.status.branch;
+                fetch::pull(&repo, &machine, &copy, branch.as_deref(), progress)
+            },
+        )
+        .await;
+        let Some(result) = result else {
+            return;
+        };
+        ws.refresh_repo(&target.repo);
+        match result {
+            Ok(outcome) => {
+                ws.error.set(None);
+                after_pull(ws, &target, outcome).await;
+            }
+            Err(err) => show_error(ws, &target.machine, &err),
+        }
+        probe_machine(ws, &id, How::FORCED);
+    });
+}
+
+async fn after_pull(ws: Ws, target: &Target, outcome: PullOutcome) {
+    let name = &target.machine.name;
+    let branch = target.branch.clone().unwrap_or_else(|| "HEAD".into());
+    match outcome {
+        PullOutcome::FastForwarded { commits } => {
+            ws.toasts.push(ws.about(
+                &target.repo,
+                format!("Pulled {} from {name}", commits_words(commits)),
+            ));
+        }
+        PullOutcome::UpToDate { ours: 0 } => {
+            ws.toasts
+                .push(ws.about(&target.repo, format!("Up to date with {name}")));
+        }
+        PullOutcome::UpToDate { ours } => {
+            ws.toasts.push(ws.about(
+                &target.repo,
+                format!(
+                    "{name} has nothing new; {} here aren't on {name}",
+                    commits_words(ours)
+                ),
+            ));
+        }
+        PullOutcome::Diverged { ours, theirs } => {
+            let merge = format!("Merge into {branch}");
+            let title = format!("{branch} here and on {name} have both moved on");
+            let detail = format!(
+                "{name} has {} this branch lacks, and this branch has {} {name} lacks. \
+                 {name}'s commits are fetched; nothing was merged.\n\n\
+                 Merging makes a merge commit here, which {name} gets when it pulls.",
+                commits_words(theirs),
+                commits_words(ours),
+            );
+            let answer = choose(title, detail, &[merge.as_str(), "Keep Them Fetched"]).await;
+            if answer.as_deref() == Some(merge.as_str()) {
+                merge_theirs(ws, target).await;
+            }
+        }
+        PullOutcome::DifferentBranch {
+            ours: Some(ours),
+            theirs: Some(theirs),
+        } => {
+            let check_out = format!("Check Out {theirs} Here");
+            let title = format!("{name} is on {theirs}, not {ours}");
+            let detail = format!(
+                "Its commits are fetched; nothing was merged into {ours}.\n\n\
+                 Check out {theirs} here to take them up, or keep them fetched and \
+                 look at them in Machines."
+            );
+            let answer = choose(title, detail, &[check_out.as_str(), "Keep Them Fetched"]).await;
+            if answer.as_deref() == Some(check_out.as_str()) {
+                check_out_theirs(ws, target, theirs).await;
+            }
+        }
+        PullOutcome::DifferentBranch { ours, theirs } => {
+            let detail = match (ours, theirs) {
+                (_, None) => format!(
+                    "{name}'s copy has a detached HEAD, so there is no branch to pull. \
+                     Its commits are fetched; check out a branch on {name} to pull it."
+                ),
+                _ => "HEAD is detached here: check out a branch to pull into. \
+                      The machine's commits are fetched."
+                    .to_string(),
+            };
+            tell(format!("Nothing was pulled from {name}"), detail).await;
+        }
+    }
+}
+
+/// Merges the copy's branch, fetched, into this branch, with a message
+/// that names the machine.
+async fn merge_theirs(ws: Ws, target: &Target) {
+    let Some(their_branch) = target
+        .known
+        .status
+        .as_ref()
+        .and_then(|status| status.status.branch.clone())
+        .or_else(|| target.branch.clone())
+    else {
+        return;
+    };
+    if !ws.settle_unsaved_in(&target.repo).await {
+        return;
+    }
+    let branch = target.branch.clone().unwrap_or_default();
+    let name = target.machine.name.clone();
+    let their_ref = fetch::branch_ref(&target.machine.id, &target.copy, &their_branch);
+    let message = format!("Merge branch '{their_branch}' of {name}");
+    let repo = target.repo.clone();
+    let result =
+        blocking(move || git::merge::merge_with_message(&repo, &their_ref, Some(&message)))
+            .await
+            .expect("background work panicked");
+    use git::merge::Outcome;
+    match result {
+        Ok(Outcome::Conflicts) => {
+            ws.set_tab(Tab::Changes);
+            ws.error.set(Some(
+                ws.about(
+                    &target.repo,
+                    format!(
+                        "Merging {name}'s {their_branch} into {branch} stopped on conflicts: resolve them in Changes."
+                    ),
+                )
+                .into(),
+            ));
+        }
+        Ok(_) => ws.toasts.push(ws.about(
+            &target.repo,
+            format!("Merged {name}'s {their_branch} into {branch}"),
+        )),
+        Err(err) => ws
+            .error
+            .set(Some(ws.about(&target.repo, err.message).into())),
+    }
+    ws.refresh_repo(&target.repo);
+}
+
+/// Checks out the copy's branch here: made from the fetched commits when
+/// this repository has no such branch, else fast-forwarded to them when
+/// it can be.
+async fn check_out_theirs(ws: Ws, target: &Target, theirs: String) {
+    if !ws.settle_unsaved_in(&target.repo).await {
+        return;
+    }
+    let their_ref = fetch::branch_ref(&target.machine.id, &target.copy, &theirs);
+    let (repo, branch) = (target.repo.clone(), theirs.clone());
+    let result = blocking(move || -> git::Result<bool> {
+        let exists = git::run(
+            &repo,
+            &[
+                "rev-parse",
+                "-q",
+                "--verify",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_ok();
+        if !exists {
+            git::branch::create(&repo, &branch, Some(&their_ref))?;
+            return Ok(true);
+        }
+        git::branch::switch(&repo, &branch)?;
+        Ok(git::run(&repo, &["merge", "--ff-only", "-q", &their_ref]).is_ok())
+    })
+    .await
+    .expect("background work panicked");
+    let name = &target.machine.name;
+    match result {
+        Ok(true) => ws.toasts.push(ws.about(
+            &target.repo,
+            format!("Checked out {theirs} as it is on {name}"),
+        )),
+        Ok(false) => ws.error.set(Some(
+            ws.about(
+                &target.repo,
+                format!(
+                    "Checked out {theirs}. It has commits {name} lacks, so it could not move to {name}'s: pull again to merge."
+                ),
+            )
+            .into(),
+        )),
+        Err(err) => ws
+            .error
+            .set(Some(ws.about(&target.repo, err.message).into())),
+    }
+    ws.refresh();
+}
+
+/// Has machine `id` push its branch to its own remote, then pulls here
+/// from this repository's remote, after asking: it acts on another
+/// machine. When the machine cannot push, offers pulling straight from it.
+pub fn push_then_pull(ws: Ws, id: String) {
+    let Some(target) = target(ws, &id) else {
+        return;
+    };
+    let has_remote = untracked(|| ws.active()).is_some_and(|repo| !repo.remotes.is_empty());
+    if !has_remote {
+        ws.error.set(Some(
+            "This repository has no remote to pull from: pull from the machine directly.".into(),
+        ));
+        return;
+    }
+    ws.task(async move {
+        let name = target.machine.name.clone();
+        let their_branch = target
+            .known
+            .branch()
+            .unwrap_or_else(|| "its branch".to_string());
+        let ours = target
+            .branch
+            .clone()
+            .unwrap_or_else(|| "this branch".to_string());
+        let detail = format!(
+            "{name} pushes {their_branch} to its own remote, signing in as it does there. \
+             Then this repository pulls {ours} from its remote, fast-forward only."
+        );
+        let asked = confirm(
+            format!("Push on {name}, then pull here?"),
+            detail,
+            "Push and Pull",
+            false,
+        )
+        .await;
+        if !asked {
+            return;
+        }
+        let (machine, copy) = (target.machine.clone(), target.copy.clone());
+        let result = as_sync(
+            ws,
+            &target.repo,
+            SyncKind::Push,
+            format!("Pushing on {name}…"),
+            move |_| remote::push(&machine, &copy),
+        )
+        .await;
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                ws.toasts.push(format!("{name} pushed {their_branch}"));
+                ws.sync_repo(&target.repo, SyncKind::Pull);
+                // Read again once the pull here is done.
+                while untracked(|| ws.sync_state(&target.repo)).is_some() {
+                    timer(Duration::from_millis(100)).await;
+                }
+                probe_machine(ws, &id, How::FORCED);
+            }
+            Err(err) => {
+                let (title, detail) = explain(&target.machine, &err, Some(&target.copy));
+                let directly = format!("Pull from {name} Directly");
+                let detail = format!("{detail}\n\n{}", err.message);
+                let answer = choose(
+                    format!("{name} couldn't push: {title}"),
+                    detail,
+                    &[directly.as_str()],
+                )
+                .await;
+                if answer.is_some() {
+                    pull(ws, id.clone());
+                } else {
+                    probe_machine(ws, &id, How::FORCED);
+                }
+            }
+        }
+    });
+}
+
+/// Fetches machine `id`'s commits without touching this branch.
+pub fn fetch_only(ws: Ws, id: String) {
+    let Some(target) = target(ws, &id) else {
+        return;
+    };
+    ws.task(async move {
+        let name = target.machine.name.clone();
+        let (repo, machine, copy) = (
+            target.repo.clone(),
+            target.machine.clone(),
+            target.copy.clone(),
+        );
+        let result = as_sync(
+            ws,
+            &target.repo,
+            SyncKind::Fetch,
+            format!("Fetching from {name}…"),
+            move |progress| fetch::fetch(&repo, &machine, &copy, progress),
+        )
+        .await;
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                ws.machines.known.update(|known| {
+                    let entry = known.entry((target.repo.clone(), id.clone())).or_default();
+                    entry.fetched_at = Some(machine::now());
+                    entry.fetched = true;
+                });
+                ws.toasts
+                    .push(ws.about(&target.repo, format!("Fetched from {name}")));
+            }
+            Err(err) => show_error(ws, &target.machine, &err),
+        }
+        probe_machine(ws, &id, How::FORCED);
+    });
+}
+
+/// Looks through machine `id` for the repository's copies again.
+pub fn look_again(ws: Ws, id: &str) {
+    probe_machine(
+        ws,
+        id,
+        How {
+            force: true,
+            find: true,
+        },
+    );
+}
+
+/// Asks machine `id` again, with `git` as its git when given (none: learn
+/// it by connecting again).
+pub fn retry(ws: Ws, id: &str, git: Option<String>) {
+    let relearn = matches!(
+        untracked(|| reach(ws, id)),
+        Some(Reach::Failed(MachineError {
+            kind: ErrorKind::GitMissing,
+            ..
+        }))
+    );
+    if git.is_some() || relearn {
+        ws.shell.update_store(|store| {
+            if let Some(machine) = store.machine_mut(id) {
+                machine.git = git.clone();
+            }
+        });
+    }
+    probe_machine(ws, id, How::FORCED);
+}
+
+/// Forgets machine `id` once the user confirms, with the commits fetched
+/// from it into the open projects' repositories.
+pub fn remove(ws: Ws, id: String) {
+    let Some(machine) = machine_of(ws.shell, &id) else {
+        return;
+    };
+    let shell = ws.shell;
+    shell.task(async move {
+        let asked = confirm(
+            format!("Remove {}?", machine.name),
+            format!(
+                "RevDelta forgets {} and deletes the commits it fetched from it. Nothing on {} changes.",
+                machine.name, machine.name
+            ),
+            "Remove Machine",
+            true,
+        )
+        .await;
+        if !asked {
+            return;
+        }
+        let mut repos: HashSet<PathBuf> = shell.read_store(|store| {
+            store
+                .machine_repos
+                .get(&id)
+                .map(|copies| copies.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+        for tab in shell.workspaces() {
+            tab.repos.with_untracked(|all| {
+                repos.extend(all.iter().map(|repo| repo.path.clone()));
+            });
+        }
+        shell.update_store(|store| store.remove_machine(&id));
+        let gone = id.clone();
+        blocking(move || {
+            for repo in repos.iter().filter(|repo| repo.is_dir()) {
+                let _ = fetch::remove_refs(repo, &gone, None);
+            }
+        })
+        .await
+        .expect("background work panicked");
+        for tab in shell.workspaces() {
+            let state = tab.machines;
+            state.known.update(|known| known.retain(|(_, of), _| *of != id));
+            state.reach.update(|reach| {
+                reach.remove(&id);
+            });
+            if state.picked.get_untracked().as_deref() == Some(id.as_str()) {
+                state.picked.set(None);
+            }
+            if state
+                .inspect
+                .with_untracked(|inspect| inspect_machine(inspect.as_ref()) == Some(id.as_str()))
+            {
+                state.inspect.set(None);
+            }
+        }
+        ws.toasts.push(format!("Removed {}", machine.name));
+    });
+}
+
+/// The machine `inspect` is of.
+fn inspect_machine(inspect: Option<&Inspect>) -> Option<&str> {
+    match inspect? {
+        Inspect::Commit { machine, .. } | Inspect::Change { machine, .. } => Some(machine),
+    }
+}
+
+/// Opens the Add Machine dialog, its fields filled in with `name` and
+/// `target`.
+pub fn add_machine(ws: Ws, name: String, target: String) {
+    ws.dialog.set(Some(Dialog::AddMachine { name, target }));
+}
+
+/// Connects to the machine at `target`, called `name` (its host when
+/// empty), looking for repositories in `roots` (its home when none), and
+/// adds it once it answers. Its id, or why it could not be added.
+pub async fn connect_and_add(
+    shell: Shell,
+    name: String,
+    target: String,
+    roots: Vec<String>,
+) -> Result<String, MachineError> {
+    let target = target.trim().to_string();
+    let name = match name.trim() {
+        "" => name_from_target(&target),
+        name => name.to_string(),
+    };
+    if shell.machines.with_untracked(|all| {
+        all.iter()
+            .any(|machine| machine.target == target || machine.name == name)
+    }) {
+        return Err(MachineError {
+            kind: ErrorKind::Other,
+            message: format!("A machine called {name}, or reached at {target}, is added already."),
+        });
+    }
+    let mut machine = Machine::new(&name, &target, &[]);
+    machine.roots = roots;
+    let asked = machine.clone();
+    let probe = blocking(move || {
+        crate::machine::ssh::check_target(&asked.target)?;
+        remote::connect(&asked)
+    })
+    .await
+    .expect("background work panicked")?;
+    machine.learn(&probe);
+    let id = shell.read_store(|store| machine::unique_id(&name, &store.machines));
+    machine.id = id.clone();
+    let now = machine::now();
+    shell.update_store(|store| {
+        store.machines.push(machine);
+        store.saw_machine(&id, now);
+    });
+    Ok(id)
+}
+
+/// Connects to a suggested machine and adds it, saying in its card why it
+/// could not be.
+pub fn connect_candidate(ws: Ws, candidate: Candidate) {
+    let state = ws.machines;
+    let target = candidate.target.clone();
+    if state.connecting.with_untracked(|all| all.contains(&target)) {
+        return;
+    }
+    state.connecting.update(|all| {
+        all.insert(target.clone());
+    });
+    state.connect_errors.update(|all| {
+        all.remove(&target);
+    });
+    ws.task(async move {
+        let result =
+            connect_and_add(ws.shell, candidate.name.clone(), target.clone(), Vec::new()).await;
+        state.connecting.update(|all| {
+            all.remove(&target);
+        });
+        match result {
+            Ok(id) => added(ws, &id),
+            Err(err) => state.connect_errors.update(|all| {
+                all.insert(target, err);
+            }),
+        }
+    });
+}
+
+/// Shows a machine just added and reads it in every tab.
+pub fn added(ws: Ws, id: &str) {
+    if let Some(machine) = machine_of(ws.shell, id) {
+        ws.toasts.push(format!("Added {}", machine.name));
+    }
+    ws.machines.picked.set(Some(id.to_string()));
+    for tab in ws.shell.workspaces() {
+        probe_machine(tab, id, How::FORCED);
+    }
+}
+
+/// Shows `err` from machine `machine` in calm words in the error banner,
+/// git's or ssh's own message under them.
+pub fn show_error(ws: Ws, machine: &Machine, err: &MachineError) {
+    let (title, detail) = explain(machine, err, None);
+    let text = if detail.is_empty() {
+        format!("{title}.\n{}", err.message)
+    } else {
+        format!("{title}. {detail}\n\n{}", err.message)
+    };
+    ws.error.set(Some(text.into()));
+    if err.kind == ErrorKind::Offline {
+        ws.machines.reach.update(|reach| {
+            reach.insert(machine.id.clone(), Reach::Offline);
+        });
+    }
+}
+
+/// What `err` from `machine` means, as a title and what to do about it.
+pub fn explain(machine: &Machine, err: &MachineError, copy: Option<&str>) -> (String, String) {
+    let name = &machine.name;
+    let target = &machine.target;
+    match err.kind {
+        ErrorKind::Offline => (
+            format!("{name} is offline"),
+            "It may be asleep, off, or off the network. What was known of it still shows."
+                .to_string(),
+        ),
+        ErrorKind::Auth => (
+            format!("Can't sign in to {name} without a password"),
+            format!(
+                "RevDelta signs in with ssh keys only, never a password. Put your public key in \
+                 {name}'s ~/.ssh/authorized_keys (“ssh-copy-id {target}” does it), or load your \
+                 key into your ssh agent."
+            ),
+        ),
+        ErrorKind::HostKey => (
+            format!("{name}'s host key isn't trusted yet, or it changed"),
+            format!(
+                "Check it with “ssh {target}” in a terminal and accept it there if it is right. \
+                 RevDelta never accepts a host key for you."
+            ),
+        ),
+        ErrorKind::GitMissing => (
+            format!("Connected to {name}, but git wasn't found"),
+            format!("Install git on {name}, or give the full path of its git below."),
+        ),
+        ErrorKind::NoRepository => (
+            format!("Not found on {name}"),
+            match copy {
+                Some(copy) => format!(
+                    "The copy at {copy} is gone, or is no repository any more. Look for it again, or remove the machine."
+                ),
+                None => {
+                    "The copy is gone, or is no repository any more. Look for it again.".to_string()
+                }
+            },
+        ),
+        ErrorKind::RemoteAuth => (
+            format!("{name}'s git couldn't sign in to its remote"),
+            format!(
+                "Pushing runs on {name} with its own credentials, and they were refused or would \
+                 have to be typed there."
+            ),
+        ),
+        ErrorKind::Other => (format!("Something went wrong on {name}"), String::new()),
+    }
+}
+
+// --- Inspecting -----------------------------------------------------------------
+
+/// Opens `inspect` in the Machines tab's page, and reads what it shows.
+pub fn open_inspect(ws: Ws, inspect: Inspect) {
+    let same_commit = match (&inspect, ws.machines.inspect.get_untracked()) {
+        (
+            Inspect::Commit { repo, hash, .. },
+            Some(Inspect::Commit {
+                repo: was_repo,
+                hash: was_hash,
+                ..
+            }),
+        ) => *repo == was_repo && *hash == was_hash,
+        _ => false,
+    };
+    if !same_commit {
+        ws.machines.inspect_files.set(None);
+    }
+    ws.machines.inspect.set(Some(inspect));
+    load_inspected(ws);
+}
+
+/// Back to the machine's page.
+pub fn close_inspect(ws: Ws) {
+    ws.machines.inspect.set(None);
+    ws.machines.inspect_diff.set(None);
+    ws.machines.inspect_files.set(None);
+}
+
+/// Reads what is inspected: a commit's files and the one shown's changes,
+/// or an uncommitted file's changes on the machine. A read for what was
+/// inspected before is dropped.
+pub fn load_inspected(ws: Ws) {
+    let state = ws.machines;
+    let Some(inspect) = state.inspect.get_untracked() else {
+        return;
+    };
+    let read = state.inspect_reads.with(|reads| {
+        *reads += 1;
+        *reads
+    });
+    let context = if ws.whole_file.get_untracked() {
+        git::diff::Context::WholeFile
+    } else {
+        git::diff::Context::Hunks
+    };
+    state.inspect_diff.set(None);
+    let current = move || state.inspect_reads.with(|reads| *reads) == read;
+    match inspect {
+        Inspect::Commit {
+            machine,
+            repo,
+            hash,
+            subject,
+            file,
+        } => {
+            let files = state.inspect_files.get_untracked();
+            ws.task(async move {
+                let files = match files {
+                    Some(files) => files,
+                    None => {
+                        let (at, of) = (repo.clone(), hash.clone());
+                        let read = blocking(move || git::log::commit_files(&at, &of))
+                            .await
+                            .expect("background work panicked");
+                        if !current() {
+                            return;
+                        }
+                        match read {
+                            Ok(files) => {
+                                state.inspect_files.set(Some(files.clone()));
+                                files
+                            }
+                            Err(err) => {
+                                state.inspect_diff.set(Some(Err(err.message)));
+                                return;
+                            }
+                        }
+                    }
+                };
+                let Some(shown) = file
+                    .clone()
+                    .or_else(|| files.first().map(|file| file.path.clone()))
+                else {
+                    state
+                        .inspect_diff
+                        .set(Some(Err("This commit changed no files.".into())));
+                    return;
+                };
+                if file.is_none() {
+                    // The first file shows, as in the History.
+                    state.inspect.set(Some(Inspect::Commit {
+                        machine,
+                        repo: repo.clone(),
+                        hash: hash.clone(),
+                        subject,
+                        file: Some(shown.clone()),
+                    }));
+                }
+                let orig = files
+                    .iter()
+                    .find(|f| f.path == shown)
+                    .and_then(|f| f.orig_path.clone());
+                let patch = blocking(move || {
+                    git::diff::commit_file(&repo, &hash, &shown, orig.as_deref(), context)
+                })
+                .await
+                .expect("background work panicked");
+                if current() {
+                    state
+                        .inspect_diff
+                        .set(Some(patch.map(Into::into).map_err(|err| err.message)));
+                }
+            });
+        }
+        Inspect::Change {
+            machine,
+            copy,
+            entry,
+        } => {
+            let Some(machine) = machine_of(ws.shell, &machine) else {
+                return;
+            };
+            let named = machine.clone();
+            ws.task(async move {
+                let patch = blocking(move || remote_patch(&machine, &copy, &entry, context))
+                    .await
+                    .expect("background work panicked");
+                if current() {
+                    state
+                        .inspect_diff
+                        .set(Some(patch.map(Into::into).map_err(|err| {
+                            let (title, detail) = explain(&named, &err, None);
+                            if err.kind == ErrorKind::Other {
+                                err.message
+                            } else {
+                                format!("{title}. {detail}")
+                            }
+                        })));
+                }
+            });
+        }
+    }
+}
+
+/// The uncommitted changes of `entry` in the copy at `copy` on `machine`:
+/// what is staged, then what is not.
+fn remote_patch(
+    machine: &Machine,
+    copy: &str,
+    entry: &FileEntry,
+    context: git::diff::Context,
+) -> machine::Result<String> {
+    if entry.unstaged == Some(ChangeKind::Untracked) {
+        return remote::diff(
+            machine,
+            copy,
+            &entry.path,
+            remote::Change::Untracked,
+            context,
+        );
+    }
+    let mut patch = String::new();
+    if entry.staged.is_some() {
+        patch.push_str(&remote::diff(
+            machine,
+            copy,
+            &entry.path,
+            remote::Change::Staged {
+                orig_path: entry.orig_path.as_deref(),
+            },
+            context,
+        )?);
+    }
+    if entry.unstaged.is_some() {
+        patch.push_str(&remote::diff(
+            machine,
+            copy,
+            &entry.path,
+            remote::Change::Unstaged,
+            context,
+        )?);
+    }
+    Ok(patch)
+}
+
+// --- The bar and the rail -------------------------------------------------------
+
+/// What machine `id` sums up as in a menu or a hint: "main · ↓3 · 2
+/// changed", "offline · 2h ago", "no copy" (tracked).
+pub fn summary(ws: Ws, repo: &Path, id: &str) -> String {
+    let known = known(ws, repo, id);
+    let now = ws.machines.clock.get();
+    match reach(ws, id) {
+        Some(Reach::Offline) => {
+            return match seen(ws, id) {
+                Some(at) => format!("offline · {}", relative_time(at, now)),
+                None => "offline".to_string(),
+            };
+        }
+        Some(Reach::Failed(err)) => {
+            return match err.kind {
+                ErrorKind::Auth => "can't sign in".to_string(),
+                ErrorKind::HostKey => "host key not trusted".to_string(),
+                ErrorKind::GitMissing => "no git found".to_string(),
+                _ => "can't read".to_string(),
+            };
+        }
+        _ => {}
+    }
+    if known.not_there() {
+        return "no copy".to_string();
+    }
+    if known
+        .error
+        .as_ref()
+        .is_some_and(|err| err.kind == ErrorKind::NoRepository)
+    {
+        return "copy gone".to_string();
+    }
+    let Some(branch) = known.branch() else {
+        return "…".to_string();
+    };
+    let mut parts = vec![branch];
+    if known.incoming() > 0 {
+        parts.push(format!("↓{}", known.incoming()));
+    }
+    match known.changes().len() {
+        0 => {}
+        n => parts.push(format!("{n} changed")),
+    }
+    parts.join(" · ")
+}
+
+/// The bar's Machines button, on its right beside the remote: what the
+/// machines have that this repository lacks, and a menu to pull it. Only
+/// once a machine is added.
+pub fn bar_button(ws: Ws) -> AnyElement {
+    dynamic(move || {
+        if ws.shell.machines.with(Vec::is_empty) {
+            return None;
+        }
+        let incoming = computed(move || incoming(ws));
+        let trigger = view()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(26.0))
+            .px_2()
+            .rounded(px(5.0))
+            .hover(|s| s.bg(c("hover")))
+            .cursor(Cursor::Pointer)
+            .test_id("machines-button")
+            .label("Machines")
+            .child(icon(Icon::Laptop, 15.0, c("muted-foreground")))
+            .child(dynamic(move || {
+                let incoming = incoming.get();
+                match incoming.as_slice() {
+                    [] => None,
+                    [(_, count)] => Some(
+                        text(format!("↓{count}"))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c("primary"))
+                            .test_id("machines-incoming")
+                            .into_element(),
+                    ),
+                    _ => Some(
+                        view()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(c("primary"))
+                            .test_id("machines-incoming")
+                            .into_element(),
+                    ),
+                }
+            }))
+            .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")));
+        let hint = move || -> SharedString {
+            let incoming = incoming.get();
+            if incoming.is_empty() {
+                return "Machines".into();
+            }
+            incoming
+                .iter()
+                .map(|(machine, count)| {
+                    format!(
+                        "{} has {} this repository lacks",
+                        machine.name,
+                        commits_words(*count)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into()
+        };
+        Some(tip_live(
+            view().child(dropdown(trigger, move || menu_entries(ws))),
+            hint,
+            Placement::Bottom,
+        ))
+    })
+    .into_element()
+}
+
+fn menu_entries(ws: Ws) -> Vec<Entry> {
+    let Some(repo) = ws.active() else {
+        return Vec::new();
+    };
+    let heading = match &repo.status.branch {
+        Some(branch) => format!("{} · {branch}", repo.name),
+        None => repo.name.clone(),
+    };
+    let mut entries = vec![Entry::Label(heading.into())];
+    for machine in ws.shell.machines.get() {
+        let id = machine.id.clone();
+        let known = known(ws, &repo.path, &id);
+        let usable = !matches!(reach(ws, &id), Some(Reach::Offline | Reach::Failed(_)))
+            && known.copy.is_some();
+        let name = machine.name.clone();
+        let count = known.incoming();
+        let summary = summary(ws, &repo.path, &id);
+        let (pulled, pushed, shown) = (id.clone(), id.clone(), id.clone());
+        let items = vec![
+            item(
+                if count > 0 {
+                    format!("Pull {count} from {name}")
+                } else {
+                    format!("Pull from {name}")
+                },
+                move || pull(ws, pulled.clone()),
+            )
+            .icon(Icon::ArrowDownToLine)
+            .disabled(!usable)
+            .id(format!("machine-menu-pull-{id}")),
+            item(format!("Push on {name} → Pull Here…"), move || {
+                push_then_pull(ws, pushed.clone())
+            })
+            .icon(Icon::ArrowUpFromLine)
+            .disabled(!usable || repo.remotes.is_empty()),
+            Entry::Separator,
+            item("Inspect in Machines…", move || {
+                ws.machines.picked.set(Some(shown.clone()));
+                ws.machines.inspect.set(None);
+                ws.set_tab(Tab::Machines);
+            })
+            .icon(Icon::Monitor),
+        ];
+        entries.push(
+            sub(name, items)
+                .icon(os_icon(&machine))
+                .id(format!("machine-menu-{id}"))
+                .detail(move || {
+                    text(summary.clone())
+                        .flex_none()
+                        .pl_3()
+                        .text_size(px(12.0))
+                        .text_color(c("muted-foreground"))
+                        .into_element()
+                }),
+        );
+    }
+    entries.extend([
+        Entry::Separator,
+        item("Show Machines", move || ws.set_tab(Tab::Machines))
+            .icon(Icon::Monitor)
+            .keys(Command::ShowMachines.key_label()),
+        item("Refresh All Machines", move || probe(ws, How::FORCED)).icon(Icon::RefreshCw),
+        item("Add Machine…", move || {
+            add_machine(ws, String::new(), String::new())
+        })
+        .icon(Icon::Plus),
+    ]);
+    entries
+}
+
+/// The dot on the Machines icon's corner while a machine has commits the
+/// selected repository lacks; a muted one while one has commits another
+/// repository of the project lacks.
+pub fn rail_dot(ws: Ws) -> AnyElement {
+    let here = computed(move || !incoming(ws).is_empty());
+    let elsewhere = computed(move || incoming_elsewhere(ws));
+    dynamic(move || {
+        let (here, elsewhere) = (here.get(), elsewhere.get());
+        if !here && !elsewhere {
+            return None;
+        }
+        let dot = view()
+            .absolute()
+            .size(px(8.0))
+            .rounded_full()
+            .border(px(1.5))
+            .border_color(c("rail"))
+            .pointer_events(PointerEvents::None);
+        Some(if here {
+            dot.top(px(3.0))
+                .right(px(2.0))
+                .bg(c("primary"))
+                .test_id("machines-dot")
+        } else {
+            dot.bottom(px(3.0))
+                .right(px(2.0))
+                .bg(c("muted-foreground"))
+                .test_id("machines-elsewhere")
+        })
+    })
+    .into_element()
+}
+
+/// What the rail's Machines icon says on hover, past its name.
+pub fn rail_hint(ws: Ws) -> Option<String> {
+    let mut lines: Vec<String> = incoming(ws)
+        .iter()
+        .map(|(machine, count)| {
+            format!(
+                "{} has {} this repository lacks",
+                machine.name,
+                commits_words(*count)
+            )
+        })
+        .collect();
+    if incoming_elsewhere(ws) {
+        lines.push("Machines have commits other repositories lack".to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// A small round mark of how a machine stands: filled green when it
+/// answered, hollow when offline, yellow when it refused us.
+pub fn status_dot(reach: Option<&Reach>, probing: bool) -> View {
+    let dot = view().flex_none().size(px(8.0)).rounded_full();
+    match reach {
+        Some(Reach::Online) => dot.bg(c("green")),
+        Some(Reach::Offline) => dot.border(px(1.5)).border_color(c("muted-foreground")),
+        Some(Reach::Failed(_)) => dot.bg(c("yellow")),
+        None if probing => dot
+            .bg(move || tok("muted-foreground").opacity(0.5))
+            .animate_pulse(),
+        None => dot.bg(move || tok("muted-foreground").opacity(0.5)),
+    }
+}

@@ -113,6 +113,7 @@ fn window_content(
         test_hook::serve(shell, key);
     }
     super::shortcuts::bind(shell);
+    super::machines::watch_focus(shell);
     #[cfg(debug_assertions)]
     super::demo::run(shell);
     super::menu_bar::install(shell);
@@ -258,6 +259,7 @@ fn bar(ws: Ws) -> View {
         ))
         .child(dynamic(move || operation_pill(ws)))
         .child(spacer())
+        .child(super::machines::bar_button(ws))
         .child(dynamic(move || dialogs::remote_menu(ws)))
         .child(dynamic(move || history_panel::sync_buttons(ws)))
         .child(divider())
@@ -396,7 +398,7 @@ pub fn open_externally(path: &Path) {
 const RAIL: f32 = 46.0;
 const RAIL_BUTTON: f32 = 34.0;
 
-const TABS: [(Tab, &str, Command, Icon); 6] = [
+const TABS: [(Tab, &str, Command, Icon); 7] = [
     (
         Tab::Changes,
         "Changes",
@@ -417,6 +419,12 @@ const TABS: [(Tab, &str, Command, Icon); 6] = [
         "Worktrees",
         Command::ShowWorktrees,
         Icon::GitFork,
+    ),
+    (
+        Tab::Machines,
+        "Machines",
+        Command::ShowMachines,
+        Icon::Laptop,
     ),
 ];
 
@@ -464,6 +472,10 @@ fn rail(ws: Ws) -> View {
             .child(when(
                 move || which_tab == Tab::Changes && elsewhere.get(),
                 elsewhere_dot,
+            ))
+            .child(when(
+                move || which_tab == Tab::Machines,
+                move || super::machines::rail_dot(ws),
             ));
         // The tab takes no tooltip of its own: a view around it does.
         let keys = command.key_label().unwrap_or_default();
@@ -473,6 +485,10 @@ fn rail(ws: Ws) -> View {
             move || {
                 if which_tab == Tab::Changes && elsewhere.get() {
                     format!("{hint}\nOther repositories have changes").into()
+                } else if which_tab == Tab::Machines
+                    && let Some(more) = super::machines::rail_hint(ws)
+                {
+                    format!("{hint}\n{more}").into()
                 } else {
                     hint.clone().into()
                 }
@@ -560,6 +576,7 @@ fn sidebar(ws: Ws) -> View {
             Tab::Search => search_panel::panel(ws).into_element(),
             Tab::Stats => stats_panel::panel(ws).into_element(),
             Tab::Worktrees => super::worktrees::panel(ws),
+            Tab::Machines => super::machines_page::panel(ws),
         }))
         .child(when(
             move || ws.tab.get() == Tab::Changes,
@@ -604,7 +621,9 @@ fn main_pane(ws: Ws) -> View {
     let overview = computed(move || ws.overview.get());
     let stats = computed(move || ws.tab.get() == Tab::Stats && !overview.get());
     let worktrees = computed(move || ws.tab.get() == Tab::Worktrees && !overview.get());
-    let covered = computed(move || stats.get() || worktrees.get() || overview.get());
+    let machines = computed(move || ws.tab.get() == Tab::Machines && !overview.get());
+    let covered =
+        computed(move || stats.get() || worktrees.get() || machines.get() || overview.get());
     view()
         .flex_1()
         .bg(c("background"))
@@ -628,6 +647,10 @@ fn main_pane(ws: Ws) -> View {
         .child(when(
             move || worktrees.get(),
             move || super::worktrees::page(ws),
+        ))
+        .child(when(
+            move || machines.get(),
+            move || super::machines_page::page(ws),
         ))
         .child(when(
             move || overview.get(),
@@ -807,6 +830,36 @@ fn diff_pane(ws: Ws) -> AnyElement {
     })
 }
 
+/// A patch read elsewhere than the shown change (another machine's file,
+/// its commit) in the same diff view as the main pane's, following the
+/// same split and wrap switches.
+pub(super) fn patch_view(ws: Ws, patch: SharedString) -> View {
+    let (mut added, mut deleted) = (false, false);
+    for line in patch.lines() {
+        added |= line.starts_with('+') && !line.starts_with("+++");
+        deleted |= line.starts_with('-') && !line.starts_with("---");
+    }
+    let two_sided = added && deleted;
+    view().selectable(true).flex_1().min_h(px(0.0)).child(
+        diff_view()
+            .patch(Some(patch))
+            .layout(move || {
+                if ws.split.get() && two_sided {
+                    DiffLayout::Split
+                } else {
+                    DiffLayout::Unified
+                }
+            })
+            .soft_wrap(move || ws.soft_wrap.get())
+            .font_family(Some(mono()))
+            .font_size(px(12.5))
+            .line_height(px(find_bar::DIFF_LINE_HEIGHT))
+            .styles(diff_styles())
+            .classes(diff_classes())
+            .flex_1(),
+    )
+}
+
 /// Keeps the line numbers, change signs, hunk headers and file headers out
 /// of a text selection, so a copy holds the code alone; lets selected
 /// lines' text show through their tint.
@@ -914,7 +967,7 @@ pub fn path_label(ws: Ws, path: &Path) -> View {
 }
 
 /// The diff and wrap switches, shared by every toolbar that shows text.
-fn view_toggles(ws: Ws, diff: bool) -> View {
+pub(super) fn view_toggles(ws: Ws, diff: bool) -> View {
     let toggle = |which: Icon, hint: &'static str, on: Signal<bool>, press: Box<dyn Fn()>| {
         tip(
             btn(Tone::Ghost, Size::Tiny, Some(which), None, press)
@@ -1476,6 +1529,7 @@ fn placeholder(ws: Ws) -> View {
         // Its own page covers this one.
         Tab::Stats => ("Statistics", ""),
         Tab::Worktrees => ("Worktrees", ""),
+        Tab::Machines => ("Machines", ""),
     };
     let which = match ws.tab.get() {
         Tab::Search => Icon::TextSearch,
@@ -1494,7 +1548,7 @@ fn placeholder(ws: Ws) -> View {
                     format!(
                         "{} – {}",
                         keys(Command::ShowChanges),
-                        keys(Command::ShowWorktrees)
+                        keys(Command::ShowMachines)
                     ),
                     "Sidebar tabs",
                 ))

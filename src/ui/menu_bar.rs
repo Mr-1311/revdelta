@@ -70,6 +70,7 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
                 item(ShowSearch),
                 item(ShowStats),
                 item(ShowWorktrees),
+                item(ShowMachines),
                 sep(),
                 item(ToggleDiffMode),
                 item(ToggleSoftWrap),

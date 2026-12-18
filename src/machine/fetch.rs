@@ -10,6 +10,7 @@
 //! `crate::git::log` and `crate::git::diff` show them as any other.
 
 use std::path::Path;
+use std::time::Duration;
 
 use super::command;
 use super::quote::{ps_quote, sh_quote};
@@ -44,10 +45,12 @@ pub fn head_ref(machine_id: &str, path: &str) -> String {
 
 /// The URL git fetches the copy at `path` on `machine` from. Unix:
 /// `ssh://<target><path>`, git running ssh as [`ssh::git_ssh_command`] and
-/// the machine's git by its path. Windows: git's `ext::` transport running
-/// ssh with a PowerShell command that starts `git upload-pack`, since the
-/// command git would send (`git-upload-pack '<path>'`) is quoted for a
-/// POSIX shell, which a Windows machine has not.
+/// the machine's git by its path; git reads `%` and two hex digits in such
+/// a URL as the byte they encode, so a `%` of the path's own is written
+/// `%25`. Windows: git's `ext::` transport running ssh with a PowerShell
+/// command that starts `git upload-pack`, since the command git would send
+/// (`git-upload-pack '<path>'`) is quoted for a POSIX shell, which a
+/// Windows machine has not.
 pub fn fetch_url(machine: &Machine, path: &str) -> String {
     match machine.os() {
         RemoteOs::Unix => {
@@ -58,7 +61,7 @@ pub fn fetch_url(machine: &Machine, path: &str) -> String {
             } else {
                 format!("/{path}")
             };
-            format!("ssh://{authority}{path}")
+            format!("ssh://{authority}{path}").replace('%', "%25")
         }
         RemoteOs::Windows => {
             let body = format!(
@@ -80,15 +83,31 @@ pub fn fetch_url(machine: &Machine, path: &str) -> String {
     }
 }
 
+/// How long a fetch may go without a word from the machine before it is
+/// stopped: git reports its progress every second while there is any.
+const STALL: Duration = Duration::from_secs(300);
+
 /// Fetches every branch, and HEAD, of the copy at `path` on `machine` into
 /// [`copy_refs`], dropping the refs of branches it no longer has. No tags
 /// come along, `FETCH_HEAD` (the last fetch from the remote, shown in the
-/// repository list) is left alone, and submodules are not fetched.
+/// repository list) is left alone, and submodules are not fetched. One
+/// that hears nothing from the machine for a while is stopped.
 /// Blocking: run on a background thread.
 pub fn fetch(
     repo: &Path,
     machine: &Machine,
     path: &str,
+    progress: impl FnMut(Progress),
+) -> Result<()> {
+    fetch_within(repo, machine, path, STALL, progress)
+}
+
+/// [`fetch`], stopped after `stall` without a word from the machine.
+pub(crate) fn fetch_within(
+    repo: &Path,
+    machine: &Machine,
+    path: &str,
+    stall: Duration,
     mut progress: impl FnMut(Progress),
 ) -> Result<()> {
     ssh::check_target(&machine.target)?;
@@ -100,9 +119,12 @@ pub fn fetch(
         "{} upload-pack",
         sh_quote(machine.git.as_deref().unwrap_or("git"))
     );
+    // git's messages in English, here and (as ssh passes the locale on)
+    // there: they are read to tell what went wrong.
     let env = [
         ("GIT_SSH_COMMAND", ssh::git_ssh_command()),
         ("GIT_SSH_VARIANT", "ssh".to_string()),
+        (command::MESSAGES[0].0, command::MESSAGES[0].1.to_string()),
     ];
     let run = |refspecs: &[&str], progress: &mut dyn FnMut(Progress)| {
         let mut args: Vec<&str> = Vec::new();
@@ -124,7 +146,7 @@ pub fn fetch(
         args.push(&url);
         args.extend(refspecs);
         let _slot = ssh::Slot::take(&machine.target);
-        git::run_progress_with(repo, &args, &env, progress)
+        git::run_progress_with(repo, &args, &env, Some(stall), progress)
     };
     match run(&[&heads, &head], &mut progress) {
         // A copy without a commit has no HEAD to fetch.
@@ -213,9 +235,14 @@ pub enum PullOutcome {
     UpToDate { ours: u32 },
     /// The branch moved forward by `commits`.
     FastForwarded { commits: u32 },
-    /// Both sides have commits the other lacks: fetched, nothing merged.
-    /// Merging is `crate::git::merge::merge` with [`branch_ref`].
-    Diverged { ours: u32, theirs: u32 },
+    /// Both sides have commits the other lacks on `branch`, the branch
+    /// both are on: fetched, nothing merged. Merging is
+    /// `crate::git::merge::merge` with [`branch_ref`] of that branch.
+    Diverged {
+        branch: String,
+        ours: u32,
+        theirs: u32,
+    },
     /// The machine's copy is on another branch than this one (`None`:
     /// HEAD is detached on that side): fetched, nothing merged.
     DifferentBranch {
@@ -237,8 +264,7 @@ pub fn pull(
     their_branch: Option<&str>,
     progress: impl FnMut(Progress),
 ) -> Result<PullOutcome> {
-    let our_branch = git::run_allowing(repo, &["symbolic-ref", "-q", "--short", "HEAD"], &[0, 1])?;
-    let our_branch = Some(our_branch.trim().to_string()).filter(|name| !name.is_empty());
+    let our_branch = current_branch(repo)?;
     fetch(repo, machine, path, progress)?;
     let (Some(ours), Some(theirs)) = (our_branch.as_deref(), their_branch) else {
         return Ok(PullOutcome::DifferentBranch {
@@ -265,14 +291,34 @@ pub fn pull(
     }
     if apart.ours > 0 {
         return Ok(PullOutcome::Diverged {
+            branch: ours.to_string(),
             ours: apart.ours,
             theirs: apart.theirs,
         });
     }
+    // The user may have switched branches here during the fetch.
+    check_branch(repo, ours)?;
     git::run(repo, &["merge", "--ff-only", "-q", &their_ref])?;
     Ok(PullOutcome::FastForwarded {
         commits: apart.theirs,
     })
+}
+
+/// The branch checked out here, `None` when HEAD is detached.
+pub fn current_branch(repo: &Path) -> Result<Option<String>> {
+    let branch = git::run_allowing(repo, &["symbolic-ref", "-q", "--short", "HEAD"], &[0, 1])?;
+    Ok(Some(branch.trim().to_string()).filter(|name| !name.is_empty()))
+}
+
+/// Fails unless `branch` is still the one checked out here: what was
+/// fetched or asked for was for that branch.
+pub fn check_branch(repo: &Path, branch: &str) -> Result<()> {
+    if current_branch(repo)?.as_deref() == Some(branch) {
+        return Ok(());
+    }
+    Err(MachineError::other(format!(
+        "{branch} is no longer checked out here, so nothing was merged into it"
+    )))
 }
 
 /// The PowerShell `fetch_url` runs on a Windows machine, for tests.
@@ -324,6 +370,12 @@ mod tests {
         );
         let port = Machine::new("Box", "ssh://me@box:2222/", &[]);
         assert_eq!(fetch_url(&port, "/srv/app"), "ssh://me@box:2222/srv/app");
+        // git decodes `%41` in such a URL: a percent sign of the path's own
+        // is written so that it reads back as one.
+        assert_eq!(
+            fetch_url(&mac, "/Users/me/100%41"),
+            "ssh://me@mac/Users/me/100%2541"
+        );
 
         let pc = Machine {
             os: Some(RemoteOs::Windows),

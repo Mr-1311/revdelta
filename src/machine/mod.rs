@@ -23,10 +23,11 @@ pub mod discover;
 pub mod fetch;
 pub mod quote;
 pub mod remote;
-#[cfg(test)]
+// The ssh shim is a POSIX `sh` script.
+#[cfg(all(test, unix))]
 mod shim_tests;
 pub mod ssh;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod testing;
 
 use std::fmt;

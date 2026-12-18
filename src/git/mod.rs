@@ -227,26 +227,57 @@ pub(crate) fn run_progress(
     args: &[&str],
     progress: impl FnMut(Progress),
 ) -> Result<()> {
-    run_progress_with(repo, args, &[], progress)
+    run_progress_with(repo, args, &[], None, progress)
 }
 
 /// [`run_progress`] with `env` set for git too (how a fetch from another
-/// machine reaches it over ssh).
+/// machine reaches it over ssh), stopped once git has said nothing for
+/// `stall` when one is given: a command hanging on the other side of an
+/// ssh connection that stays up would hold git forever. git goes with what
+/// it started (ssh), in a process group of its own on Unix.
 pub(crate) fn run_progress_with(
     repo: &Path,
     args: &[&str],
     env: &[(&str, String)],
+    stall: Option<std::time::Duration>,
     mut progress: impl FnMut(Progress),
 ) -> Result<()> {
     use std::io::Read;
 
-    let mut child = command(repo, args)
+    let mut command = command(repo, args);
+    #[cfg(unix)]
+    if stall.is_some() {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = command
         .envs(env.iter().map(|(key, value)| (*key, value)))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(spawn_error)?;
     let mut stderr = child.stderr.take().expect("piped");
+    // Told of each read; stops git when none comes for `stall`. It ends
+    // with the reads, when `heard` is dropped.
+    let (heard, reads) = std::sync::mpsc::channel::<()>();
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(stall) = stall {
+        let (pid, stalled) = (child.id(), stalled.clone());
+        std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError;
+            loop {
+                match reads.recv_timeout(stall) {
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+                        kill_group(pid);
+                        return;
+                    }
+                }
+            }
+        });
+    }
     let mut said: Vec<String> = Vec::new();
     let mut last: Option<Progress> = None;
     let mut line: Vec<u8> = Vec::new();
@@ -277,6 +308,7 @@ pub(crate) fn run_progress_with(
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(spawn_error(err)),
         };
+        let _ = heard.send(());
         for &byte in &buf[..read] {
             if byte == b'\r' || byte == b'\n' {
                 take(&mut line);
@@ -286,7 +318,20 @@ pub(crate) fn run_progress_with(
         }
     }
     take(&mut line);
+    drop(heard);
     let status = child.wait().map_err(spawn_error)?;
+    if stalled.load(std::sync::atomic::Ordering::SeqCst) {
+        let verb = args
+            .iter()
+            .find(|arg| !arg.starts_with('-') && !arg.contains('='))
+            .unwrap_or(&"");
+        return Err(GitError {
+            message: format!(
+                "Nothing came for {}, so git {verb} was stopped",
+                duration_words(stall.unwrap_or_default())
+            ),
+        });
+    }
     if status.success() {
         return Ok(());
     }
@@ -297,6 +342,36 @@ pub(crate) fn run_progress_with(
             said.join("\n")
         },
     })
+}
+
+/// "1 second", "30 seconds", "5 minutes".
+pub(crate) fn duration_words(limit: std::time::Duration) -> String {
+    match limit.as_secs() {
+        1 => "1 second".to_string(),
+        secs if secs < 120 => format!("{secs} seconds"),
+        secs => format!("{} minutes", secs / 60),
+    }
+}
+
+/// Kills the process group `pid` leads (a process and what it started),
+/// or the process alone where there are no groups.
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill` only sends a signal; a group gone already is an
+        // error, ignored.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = crate::app::background_command("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Runs git in `repo` and hands each line of stdout (without its newline)

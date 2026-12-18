@@ -482,6 +482,9 @@ fn blocked(ws: Ws, repo: &Path, machine: &Machine, known: &Known) -> Option<Stri
             format!("{} has not been read yet", machine.name)
         });
     }
+    if known.copy_gone() {
+        return Some(format!("The copy on {} is gone", machine.name));
+    }
     if ws.sync_state(repo).is_some() {
         return Some("Busy syncing".to_string());
     }

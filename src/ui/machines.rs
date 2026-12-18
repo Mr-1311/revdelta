@@ -125,6 +125,14 @@ impl Known {
     pub fn not_there(&self) -> bool {
         self.copies.as_ref().is_some_and(Vec::is_empty)
     }
+
+    /// Whether the copy shown is gone, or is no repository any more, as
+    /// the last read found: nothing can be pulled from it.
+    pub fn copy_gone(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|err| err.kind == ErrorKind::NoRepository)
+    }
 }
 
 /// What the Machines tab's page inspects in place of the machine's page.
@@ -391,14 +399,19 @@ pub fn name_from_target(target: &str) -> String {
 // --- Reading --------------------------------------------------------------------
 
 /// Starts keeping the tab's machines read: when the tab comes into view,
-/// when another repository is selected, when a machine is added, and on a
-/// slow timer while the window has the focus. Made with the tab.
+/// when another repository is selected (or the repositories are first
+/// read, which a selection made before waits for), when a machine is
+/// added, and on a slow timer, while the window has the focus. Made with
+/// the tab.
 pub fn follow(ws: Ws) {
+    // Only a change of the path counts: every refresh reads the
+    // repositories anew.
+    let repo = computed(move || ws.active().map(|repo| repo.path));
     effect(move || {
         let shown = ws.on_screen.get();
-        let repo = ws.active_repo.get();
+        let repo = repo.get();
         let count = ws.shell.machines.with(Vec::len);
-        if shown && repo.is_some() && count > 0 {
+        if shown && repo.is_some() && count > 0 && ws.shell.focused.get_untracked() {
             untracked(|| probe(ws, How::default()));
         }
     });
@@ -446,14 +459,19 @@ pub fn probe(ws: Ws, how: How) {
 /// the copy's state, fetches its commits when its HEAD is not here, and
 /// counts the commits each side lacks.
 pub fn probe_machine(ws: Ws, id: &str, how: How) {
+    if let Some(repo) = untracked(|| ws.active()) {
+        probe_machine_in(ws, &repo.path, id, how);
+    }
+}
+
+/// [`probe_machine`] for the copy of `repo`, one of the tab's repositories
+/// (after an action on it, the selection may have moved on).
+pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
     let state = ws.machines;
-    let Some(repo) = untracked(|| ws.active()) else {
-        return;
-    };
     let Some(machine) = machine_of(ws.shell, id) else {
         return;
     };
-    let key: Key = (repo.path.clone(), id.to_string());
+    let key: Key = (repo.to_path_buf(), id.to_string());
     if state
         .probing
         .with_untracked(|probing| probing.contains(&key))
@@ -476,19 +494,22 @@ pub fn probe_machine(ws: Ws, id: &str, how: How) {
     } else {
         known.copies.clone().or_else(|| {
             ws.shell
-                .read_store(|store| store.machine_copies(id, &repo.path).map(<[String]>::to_vec))
+                .read_store(|store| store.machine_copies(id, repo).map(<[String]>::to_vec))
         })
     };
     let copy = known.copy.clone();
     state.probing.update(|probing| {
         probing.insert(key.clone());
     });
-    let path = repo.path.clone();
+    let path = repo.to_path_buf();
+    let asked = copy.clone();
     ws.task(async move {
-        let (learned, result) = blocking(move || read(&path, machine, copies, copy))
+        let (learned, result) = blocking(move || read(&path, machine, copies, asked))
             .await
             .expect("background work panicked");
-        apply(ws, &key, learned, result);
+        if !forget_if_removed(ws.shell, &key.0, &key.1).await {
+            apply(ws, &key, copy, learned, result);
+        }
         state.probing.update(|probing| {
             probing.remove(&key);
         });
@@ -500,6 +521,22 @@ pub fn probe_machine(ws: Ws, id: &str, how: How) {
             probe_machine(ws, &key.1, next.and(How::FORCED));
         }
     });
+}
+
+/// Whether machine `id` was removed while something ran on it, deleting
+/// then the refs a fetch of that run may have brought into `repo` after
+/// the removal deleted the machine's.
+async fn forget_if_removed(shell: Shell, repo: &Path, id: &str) -> bool {
+    if machine_of(shell, id).is_some() {
+        return false;
+    }
+    let (repo, id) = (repo.to_path_buf(), id.to_string());
+    blocking(move || {
+        let _ = fetch::remove_refs(&repo, &id, None);
+    })
+    .await
+    .expect("background work panicked");
+    true
 }
 
 /// What one read of a machine found.
@@ -579,11 +616,13 @@ fn read_copy(
     let theirs = match status.status.head.clone() {
         None => None,
         Some(head) if has_commit(repo, &head) => Some(head),
-        Some(head) => match fetch::fetch(repo, machine, &copy, |_| {}) {
+        Some(_) => match fetch::fetch(repo, machine, &copy, |_| {}) {
+            // What was fetched, which may be newer than the state read
+            // (the copy committed or amended meanwhile).
             Ok(()) => {
                 read.fetched_now = true;
                 read.fetched = true;
-                Some(head)
+                Some(head_ref)
             }
             // What was fetched before still counts, marked as old.
             Err(_) if read.fetched => {
@@ -641,8 +680,16 @@ fn has_commit(repo: &Path, rev: &str) -> bool {
     .is_ok()
 }
 
-/// Takes in what a read found, on the engine's thread.
-fn apply(ws: Ws, key: &Key, learned: Option<remote::Probe>, result: machine::Result<Read>) {
+/// Takes in what a read found, on the engine's thread. `asked` is the copy
+/// that was shown when the read started: one picked since stays, and is
+/// read next.
+fn apply(
+    ws: Ws,
+    key: &Key,
+    asked: Option<String>,
+    learned: Option<remote::Probe>,
+    result: machine::Result<Read>,
+) {
     let (repo, id) = key;
     let now = machine::now();
     let state = ws.machines;
@@ -715,6 +762,7 @@ fn apply(ws: Ws, key: &Key, learned: Option<remote::Probe>, result: machine::Res
         let entry = known.entry(key.clone()).or_default();
         entry.tried_at = Some(now);
         match result {
+            Ok(read) if entry.copy != asked => entry.copies = Some(read.copies),
             Ok(read) => {
                 entry.copies = Some(read.copies);
                 entry.copy = read.copy;
@@ -730,6 +778,13 @@ fn apply(ws: Ws, key: &Key, learned: Option<remote::Probe>, result: machine::Res
                 entry.error = None;
             }
             Err(err) if answered && !concerns_machine(&err) => {
+                // A copy gone has nothing to pull or count any more.
+                if err.kind == ErrorKind::NoRepository {
+                    entry.status = None;
+                    entry.apart = None;
+                    entry.theirs.clear();
+                    entry.ours.clear();
+                }
                 entry.error = Some(err);
             }
             Err(_) => {}
@@ -743,6 +798,112 @@ fn concerns_machine(err: &MachineError) -> bool {
         err.kind,
         ErrorKind::Offline | ErrorKind::Auth | ErrorKind::HostKey | ErrorKind::GitMissing
     )
+}
+
+/// Counts again how far each machine's copy of `repos` and this repository
+/// are apart, these repositories' HEADs having moved here (a commit, a
+/// pull, another branch checked out). Against the commits fetched already:
+/// no machine is asked, so the counts of one that is offline come right
+/// too. A copy being read is left to that read.
+pub fn recount(ws: Ws, repos: Vec<PathBuf>) {
+    let state = ws.machines;
+    let probing = state.probing.get_untracked();
+    let ids: Vec<String> = ws
+        .shell
+        .machines
+        .with_untracked(|all| all.iter().map(|machine| machine.id.clone()).collect());
+    // Each copy, and where its HEAD may be here: its commit, else the ref
+    // it was fetched into.
+    let jobs: Vec<(Key, String, String)> = state.known.with_untracked(|known| {
+        known
+            .iter()
+            .filter(|(key, known)| {
+                repos.contains(&key.0)
+                    && ids.contains(&key.1)
+                    && !probing.contains(key)
+                    && known.apart.is_some()
+            })
+            .filter_map(|(key, known)| {
+                let head = known.status.as_ref()?.status.head.clone()?;
+                let copy = known.copy.as_deref()?;
+                Some((key.clone(), head, fetch::head_ref(&key.1, copy)))
+            })
+            .collect()
+    });
+    if jobs.is_empty() {
+        return;
+    }
+    ws.task(async move {
+        let counted = blocking(move || {
+            jobs.into_iter()
+                .filter_map(|(key, head, fetched)| {
+                    let theirs = [head.as_str(), fetched.as_str()]
+                        .into_iter()
+                        .find(|rev| has_commit(&key.0, rev))?
+                        .to_string();
+                    let apart = fetch::compare(&key.0, &theirs, "HEAD").ok()?;
+                    let theirs_listed =
+                        fetch::their_commits(&key.0, &theirs, "HEAD", LISTED).unwrap_or_default();
+                    let ours_listed =
+                        fetch::our_commits(&key.0, &theirs, "HEAD", LISTED).unwrap_or_default();
+                    Some((key, head, apart, theirs_listed, ours_listed))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("background work panicked");
+        let probing = state.probing.get_untracked();
+        let mut waiting = Vec::new();
+        state.known.update(|known| {
+            for (key, head, apart, theirs, ours) in counted {
+                let Some(entry) = known.get_mut(&key) else {
+                    continue;
+                };
+                // Read again meanwhile: that read counted.
+                let same = entry
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.status.head.as_ref() == Some(&head));
+                if !same || probing.contains(&key) {
+                    continue;
+                }
+                let stale = entry.apart.is_some_and(|apart| apart.stale);
+                entry.apart = Some(Apart {
+                    theirs: apart.theirs,
+                    ours: apart.ours,
+                    stale,
+                });
+                entry.theirs = theirs;
+                entry.ours = ours;
+                waiting.push((key, apart.theirs, entry.changes().len() as u32));
+            }
+        });
+        if waiting.is_empty() {
+            return;
+        }
+        let now = machine::now();
+        ws.shell.update_store(|store| {
+            for ((repo, id), incoming, changed) in waiting {
+                if store.machine(&id).is_none() {
+                    continue;
+                }
+                let at = store
+                    .machine_waiting
+                    .get(&id)
+                    .and_then(|all| all.get(&repo))
+                    .map_or(now, |waiting| waiting.at);
+                store.set_machine_waiting(
+                    &id,
+                    &repo,
+                    Some(Waiting {
+                        incoming,
+                        changed,
+                        at,
+                    }),
+                );
+            }
+        });
+    });
 }
 
 /// Shows copy `copy` of machine `id` in place of the one shown, and reads
@@ -794,6 +955,14 @@ struct Target {
 
 fn target(ws: Ws, id: &str) -> Option<Target> {
     let repo = untracked(|| ws.active())?;
+    target_in(ws, &repo.path, id)
+}
+
+/// [`target`] for `repo`, one of the tab's repositories.
+fn target_in(ws: Ws, repo: &Path, id: &str) -> Option<Target> {
+    let repo = ws
+        .repos
+        .with_untracked(|repos| repos.iter().find(|r| r.path == repo).cloned())?;
     let machine = machine_of(ws.shell, id)?;
     let known = untracked(|| known(ws, &repo.path, id));
     let Some(copy) = known.copy.clone() else {
@@ -839,11 +1008,19 @@ async fn as_sync<R: Send + 'static>(
     Some(result)
 }
 
-/// Pulls machine `id`'s commits: fetches them and fast-forwards this
-/// branch when it can; asks what to do when the two have both moved on, or
-/// are on different branches. Never merges on its own.
+/// Pulls machine `id`'s commits into the selected repository: fetches them
+/// and fast-forwards this branch when it can; asks what to do when the two
+/// have both moved on, or are on different branches. Never merges on its
+/// own.
 pub fn pull(ws: Ws, id: String) {
-    let Some(target) = target(ws, &id) else {
+    if let Some(repo) = untracked(|| ws.active()) {
+        pull_in(ws, repo.path, id);
+    }
+}
+
+/// [`pull`] into `repo`, one of the tab's repositories.
+pub fn pull_in(ws: Ws, repo: PathBuf, id: String) {
+    let Some(target) = target_in(ws, &repo, &id) else {
         return;
     };
     ws.task(async move {
@@ -872,6 +1049,9 @@ pub fn pull(ws: Ws, id: String) {
         let Some(result) = result else {
             return;
         };
+        if forget_if_removed(ws.shell, &target.repo, &id).await {
+            return;
+        }
         ws.refresh_repo(&target.repo);
         match result {
             Ok(outcome) => {
@@ -880,13 +1060,12 @@ pub fn pull(ws: Ws, id: String) {
             }
             Err(err) => show_error(ws, &target.machine, &err),
         }
-        probe_machine(ws, &id, How::FORCED);
+        probe_machine_in(ws, &target.repo, &id, How::FORCED);
     });
 }
 
 async fn after_pull(ws: Ws, target: &Target, outcome: PullOutcome) {
     let name = &target.machine.name;
-    let branch = target.branch.clone().unwrap_or_else(|| "HEAD".into());
     match outcome {
         PullOutcome::FastForwarded { commits } => {
             ws.toasts.push(ws.about(
@@ -907,7 +1086,11 @@ async fn after_pull(ws: Ws, target: &Target, outcome: PullOutcome) {
                 ),
             ));
         }
-        PullOutcome::Diverged { ours, theirs } => {
+        PullOutcome::Diverged {
+            branch,
+            ours,
+            theirs,
+        } => {
             let merge = format!("Merge into {branch}");
             let title = format!("{branch} here and on {name} have both moved on");
             let detail = format!(
@@ -919,7 +1102,7 @@ async fn after_pull(ws: Ws, target: &Target, outcome: PullOutcome) {
             );
             let answer = choose(title, detail, &[merge.as_str(), "Keep Them Fetched"]).await;
             if answer.as_deref() == Some(merge.as_str()) {
-                merge_theirs(ws, target).await;
+                merge_theirs(ws, target, branch).await;
             }
         }
         PullOutcome::DifferentBranch {
@@ -953,30 +1136,43 @@ async fn after_pull(ws: Ws, target: &Target, outcome: PullOutcome) {
     }
 }
 
-/// Merges the copy's branch, fetched, into this branch, with a message
-/// that names the machine.
-async fn merge_theirs(ws: Ws, target: &Target) {
-    let Some(their_branch) = target
-        .known
-        .status
-        .as_ref()
-        .and_then(|status| status.status.branch.clone())
-        .or_else(|| target.branch.clone())
-    else {
-        return;
-    };
+/// Merges the copy's `branch`, fetched, into the same branch here, with a
+/// message that names the machine: as the repository's sync, and only if
+/// that branch is still the one checked out (the user may have switched
+/// while being asked).
+async fn merge_theirs(ws: Ws, target: &Target, branch: String) {
     if !ws.settle_unsaved_in(&target.repo).await {
         return;
     }
-    let branch = target.branch.clone().unwrap_or_default();
     let name = target.machine.name.clone();
-    let their_ref = fetch::branch_ref(&target.machine.id, &target.copy, &their_branch);
-    let message = format!("Merge branch '{their_branch}' of {name}");
-    let repo = target.repo.clone();
-    let result =
-        blocking(move || git::merge::merge_with_message(&repo, &their_ref, Some(&message)))
-            .await
-            .expect("background work panicked");
+    let their_ref = fetch::branch_ref(&target.machine.id, &target.copy, &branch);
+    let message = format!("Merge branch '{branch}' of {name}");
+    let (repo, ours) = (target.repo.clone(), branch.clone());
+    let result = as_sync(
+        ws,
+        &target.repo,
+        SyncKind::Pull,
+        format!("Merging {name}'s {branch}…"),
+        move |_| -> machine::Result<git::merge::Outcome> {
+            fetch::check_branch(&repo, &ours)?;
+            Ok(git::merge::merge_with_message(
+                &repo,
+                &their_ref,
+                Some(&message),
+            )?)
+        },
+    )
+    .await;
+    let Some(result) = result else {
+        ws.error.set(Some(
+            ws.about(
+                &target.repo,
+                "The repository is busy syncing: nothing was merged.",
+            )
+            .into(),
+        ));
+        return;
+    };
     use git::merge::Outcome;
     match result {
         Ok(Outcome::Conflicts) => {
@@ -985,7 +1181,7 @@ async fn merge_theirs(ws: Ws, target: &Target) {
                 ws.about(
                     &target.repo,
                     format!(
-                        "Merging {name}'s {their_branch} into {branch} stopped on conflicts: resolve them in Changes."
+                        "Merging {name}'s {branch} into {branch} stopped on conflicts: resolve them in Changes."
                     ),
                 )
                 .into(),
@@ -993,7 +1189,7 @@ async fn merge_theirs(ws: Ws, target: &Target) {
         }
         Ok(_) => ws.toasts.push(ws.about(
             &target.repo,
-            format!("Merged {name}'s {their_branch} into {branch}"),
+            format!("Merged {name}'s {branch} into {branch}"),
         )),
         Err(err) => ws
             .error
@@ -1002,42 +1198,77 @@ async fn merge_theirs(ws: Ws, target: &Target) {
     ws.refresh_repo(&target.repo);
 }
 
-/// Checks out the copy's branch here: made from the fetched commits when
-/// this repository has no such branch, else fast-forwarded to them when
-/// it can be.
+/// How checking out a machine's branch here went.
+enum CheckedOut {
+    /// At the machine's commit: made from it, or moved forward to it.
+    AsTheirs,
+    /// The branch here has commits the machine's lacks, so it stayed.
+    Ahead,
+}
+
+/// Checks out the copy's branch here, as the repository's sync: made from
+/// the fetched commits (tracking nothing) when this repository has no such
+/// branch, else fast-forwarded to them when it can be.
 async fn check_out_theirs(ws: Ws, target: &Target, theirs: String) {
     if !ws.settle_unsaved_in(&target.repo).await {
         return;
     }
+    let name = target.machine.name.clone();
     let their_ref = fetch::branch_ref(&target.machine.id, &target.copy, &theirs);
     let (repo, branch) = (target.repo.clone(), theirs.clone());
-    let result = blocking(move || -> git::Result<bool> {
-        let exists = git::run(
-            &repo,
-            &[
-                "rev-parse",
-                "-q",
-                "--verify",
-                &format!("refs/heads/{branch}"),
-            ],
-        )
-        .is_ok();
-        if !exists {
-            git::branch::create(&repo, &branch, Some(&their_ref))?;
-            return Ok(true);
-        }
-        git::branch::switch(&repo, &branch)?;
-        Ok(git::run(&repo, &["merge", "--ff-only", "-q", &their_ref]).is_ok())
-    })
-    .await
-    .expect("background work panicked");
-    let name = &target.machine.name;
+    let result = as_sync(
+        ws,
+        &target.repo,
+        SyncKind::Pull,
+        format!("Checking out {theirs} from {name}…"),
+        move |_| -> git::Result<CheckedOut> {
+            let exists = git::run(
+                &repo,
+                &[
+                    "rev-parse",
+                    "-q",
+                    "--verify",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_ok();
+            if !exists {
+                // Not tracking the machine's ref, whatever
+                // `branch.autoSetupMerge` says.
+                git::run(
+                    &repo,
+                    &["switch", "-q", "--no-track", "-c", &branch, &their_ref],
+                )?;
+                return Ok(CheckedOut::AsTheirs);
+            }
+            git::branch::switch(&repo, &branch)?;
+            let behind = git::run(&repo, &["merge-base", "--is-ancestor", "HEAD", &their_ref]);
+            if behind.is_err() {
+                return Ok(CheckedOut::Ahead);
+            }
+            // What stops it now (a file changed here that it changes too)
+            // is git's to say.
+            git::run(&repo, &["merge", "--ff-only", "-q", &their_ref])?;
+            Ok(CheckedOut::AsTheirs)
+        },
+    )
+    .await;
+    let Some(result) = result else {
+        ws.error.set(Some(
+            ws.about(
+                &target.repo,
+                "The repository is busy syncing: nothing was checked out.",
+            )
+            .into(),
+        ));
+        return;
+    };
     match result {
-        Ok(true) => ws.toasts.push(ws.about(
+        Ok(CheckedOut::AsTheirs) => ws.toasts.push(ws.about(
             &target.repo,
             format!("Checked out {theirs} as it is on {name}"),
         )),
-        Ok(false) => ws.error.set(Some(
+        Ok(CheckedOut::Ahead) => ws.error.set(Some(
             ws.about(
                 &target.repo,
                 format!(
@@ -1103,34 +1334,106 @@ pub fn push_then_pull(ws: Ws, id: String) {
         let Some(result) = result else {
             return;
         };
-        match result {
+        let failed = match result {
             Ok(()) => {
                 ws.toasts.push(format!("{name} pushed {their_branch}"));
-                ws.sync_repo(&target.repo, SyncKind::Pull);
-                // Read again once the pull here is done.
-                while untracked(|| ws.sync_state(&target.repo)).is_some() {
-                    timer(Duration::from_millis(100)).await;
-                }
-                probe_machine(ws, &id, How::FORCED);
+                pull_from_remote(ws, &target).await.err()
             }
             Err(err) => {
                 let (title, detail) = explain(&target.machine, &err, Some(&target.copy));
-                let directly = format!("Pull from {name} Directly");
-                let detail = format!("{detail}\n\n{}", err.message);
-                let answer = choose(
+                Some((
                     format!("{name} couldn't push: {title}"),
-                    detail,
-                    &[directly.as_str()],
-                )
-                .await;
-                if answer.is_some() {
-                    pull(ws, id.clone());
-                } else {
-                    probe_machine(ws, &id, How::FORCED);
-                }
+                    format!("{detail}\n\n{}", err.message),
+                ))
             }
+        };
+        let Some((title, detail)) = failed else {
+            probe_machine_in(ws, &target.repo, &id, How::FORCED);
+            return;
+        };
+        let directly = format!("Pull from {name} Directly");
+        let answer = choose(title, detail, &[directly.as_str()]).await;
+        if answer.is_some() {
+            pull_in(ws, target.repo.clone(), id.clone());
+        } else {
+            probe_machine_in(ws, &target.repo, &id, How::FORCED);
         }
     });
+}
+
+/// Pulls `target`'s repository from its remote, once its machine pushed:
+/// as any pull when the branch tracks one; else (a branch never published
+/// from here) the branch the remote has of that name becomes its upstream
+/// first, the machine having published it. Why it could not, as a title
+/// and a detail for a dialog offering to pull from the machine instead.
+async fn pull_from_remote(ws: Ws, target: &Target) -> Result<(), (String, String)> {
+    let Some(repo) = ws
+        .repos
+        .with_untracked(|repos| repos.iter().find(|r| r.path == target.repo).cloned())
+    else {
+        return Ok(());
+    };
+    let name = target.machine.name.clone();
+    let branch = repo.status.branch.clone();
+    let remote = repo.push_remote().map(|remote| remote.name.clone());
+    let (Some(branch), Some(remote), None) = (branch, remote, &repo.status.upstream) else {
+        ws.sync_repo(&target.repo, SyncKind::Pull);
+        // Done once the pull here is.
+        while untracked(|| ws.sync_state(&target.repo)).is_some() {
+            timer(Duration::from_millis(100)).await;
+        }
+        return Ok(());
+    };
+    let path = target.repo.clone();
+    let (tracked, upstream) = (branch.clone(), format!("{remote}/{branch}"));
+    let result = as_sync(
+        ws,
+        &target.repo,
+        SyncKind::Pull,
+        format!("Pulling {branch} from {remote}…"),
+        move |_| -> Result<bool, git::GitError> {
+            git::run(&path, &["fetch", "-q", "--prune", &remote])?;
+            let there = git::run(
+                &path,
+                &[
+                    "rev-parse",
+                    "-q",
+                    "--verify",
+                    &format!("refs/remotes/{upstream}"),
+                ],
+            );
+            if there.is_err() {
+                return Ok(false);
+            }
+            git::run(
+                &path,
+                &["branch", &format!("--set-upstream-to={upstream}"), &tracked],
+            )?;
+            git::run(&path, &["merge", "--ff-only", "-q", &upstream])?;
+            Ok(true)
+        },
+    )
+    .await;
+    ws.refresh_repo(&target.repo);
+    match result {
+        None => Ok(()),
+        Some(Ok(true)) => {
+            ws.error.set(None);
+            ws.fetched_now(&target.repo);
+            ws.toasts
+                .push(ws.about(&target.repo, format!("Pulled {branch}")));
+            Ok(())
+        }
+        Some(Ok(false)) => Err((
+            format!("{branch} isn't on this repository's remote"),
+            format!(
+                "{branch} was never published from here, and its remote has no {branch} \
+                 for it to follow, so nothing was pulled. {name} pushed a branch of \
+                 another name, or to another remote."
+            ),
+        )),
+        Some(Err(err)) => Err((format!("Couldn't pull {branch} here"), err.message)),
+    }
 }
 
 /// Fetches machine `id`'s commits without touching this branch.
@@ -1156,6 +1459,9 @@ pub fn fetch_only(ws: Ws, id: String) {
         let Some(result) = result else {
             return;
         };
+        if forget_if_removed(ws.shell, &target.repo, &id).await {
+            return;
+        }
         match result {
             Ok(()) => {
                 ws.machines.known.update(|known| {
@@ -1168,7 +1474,7 @@ pub fn fetch_only(ws: Ws, id: String) {
             }
             Err(err) => show_error(ws, &target.machine, &err),
         }
-        probe_machine(ws, &id, How::FORCED);
+        probe_machine_in(ws, &target.repo, &id, How::FORCED);
     });
 }
 
@@ -1260,10 +1566,13 @@ pub fn remove(ws: Ws, id: String) {
                 .inspect
                 .with_untracked(|inspect| inspect_machine(inspect.as_ref()) == Some(id.as_str()))
             {
-                state.inspect.set(None);
+                close_inspect(tab);
             }
         }
-        ws.toasts.push(format!("Removed {}", machine.name));
+        // In the tab that shows now: the one asked from may be closed.
+        if let Some(shown) = shell.current() {
+            shown.toasts.push(format!("Removed {}", machine.name));
+        }
     });
 }
 
@@ -1352,15 +1661,13 @@ pub fn connect_candidate(ws: Ws, candidate: Candidate) {
     });
 }
 
-/// Shows a machine just added and reads it in every tab.
+/// Shows a machine just added. The tab that shows reads it as it follows
+/// the machines ([`follow`]); the others do once they show.
 pub fn added(ws: Ws, id: &str) {
     if let Some(machine) = machine_of(ws.shell, id) {
         ws.toasts.push(format!("Added {}", machine.name));
     }
     ws.machines.picked.set(Some(id.to_string()));
-    for tab in ws.shell.workspaces() {
-        probe_machine(tab, id, How::FORCED);
-    }
 }
 
 /// Shows `err` from machine `machine` in calm words in the error banner,
@@ -1453,8 +1760,10 @@ pub fn open_inspect(ws: Ws, inspect: Inspect) {
     load_inspected(ws);
 }
 
-/// Back to the machine's page.
+/// Back to the machine's page. A read still running for what was
+/// inspected is dropped when it ends.
 pub fn close_inspect(ws: Ws) {
+    ws.machines.inspect_reads.with(|reads| *reads += 1);
     ws.machines.inspect.set(None);
     ws.machines.inspect_diff.set(None);
     ws.machines.inspect_files.set(None);
@@ -1644,11 +1953,7 @@ pub fn summary(ws: Ws, repo: &Path, id: &str) -> String {
     if known.not_there() {
         return "no copy".to_string();
     }
-    if known
-        .error
-        .as_ref()
-        .is_some_and(|err| err.kind == ErrorKind::NoRepository)
-    {
+    if known.copy_gone() {
         return "copy gone".to_string();
     }
     let Some(branch) = known.branch() else {
@@ -1763,7 +2068,8 @@ fn menu_entries(ws: Ws) -> Vec<Entry> {
         let id = machine.id.clone();
         let known = known(ws, &repo.path, &id);
         let usable = !matches!(reach(ws, &id), Some(Reach::Offline | Reach::Failed(_)))
-            && known.copy.is_some();
+            && known.copy.is_some()
+            && !known.copy_gone();
         let name = machine.name.clone();
         let count = known.incoming();
         let summary = summary(ws, &repo.path, &id);

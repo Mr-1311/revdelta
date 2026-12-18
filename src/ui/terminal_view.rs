@@ -117,6 +117,14 @@ impl TerminalState {
     }
 }
 
+/// Takes the keyboard from the terminal, as the drawer hides: keys typed
+/// then must not reach a session nobody sees.
+pub fn release_keyboard(ws: Ws) {
+    if ws.terminal.has_keyboard() {
+        dismiss_keyboard();
+    }
+}
+
 impl Default for TerminalState {
     fn default() -> Self {
         Self::new()
@@ -287,6 +295,11 @@ impl Session {
             return;
         };
         self.title.set(None);
+        // The old program's output stops being read before it is hung up:
+        // its exit is not the new one's, whether that starts or not.
+        if let Some(old) = self.events.with(Option::take) {
+            old.cancel();
+        }
         // The new program starts on a clear screen.
         if self.pty.with(|pty| pty.take()).is_some()
             && let Some(api) = self.api()
@@ -311,9 +324,7 @@ impl Session {
                 self.running.set(true);
                 self.ended.set(false);
                 let task = self.owner.run(|| spawn(self.show_output(events)));
-                if let Some(old) = self.events.with(|slot| slot.replace(task)) {
-                    old.cancel();
-                }
+                self.events.replace(Some(task));
             }
             Err(err) => {
                 self.running.set(false);
@@ -364,6 +375,36 @@ impl Session {
         );
         if refused {
             machines::probe_machine(self.ws, &id, How::FORCED);
+        }
+    }
+
+    /// Whether the session is the one the drawer shows, on screen: keys and
+    /// text typed reach only that one.
+    fn visible(self) -> bool {
+        let state = self.ws.terminal;
+        let key = match self.machine.with(|machine| machine.clone()) {
+            Some(id) => SessionKey::Machine(id),
+            None => SessionKey::Local,
+        };
+        self.ws.terminal_open.get_untracked()
+            && self.ws.on_screen.get_untracked()
+            && state.shown.with_untracked(|shown| *shown == key)
+    }
+
+    /// Sends what the user typed, if they can see where it goes.
+    fn typed(self, bytes: impl Into<Vec<u8>>) {
+        if self.visible() {
+            self.write(bytes);
+        }
+    }
+
+    /// Sends what the terminal gives: what the user typed while it has the
+    /// keyboard (only if they can see where it goes), and its answers to
+    /// the program's queries, which a hidden session's program waits for
+    /// too.
+    fn data(self, bytes: impl Into<Vec<u8>>) {
+        if !self.focused.get_untracked() || self.visible() {
+            self.write(bytes);
         }
     }
 
@@ -602,7 +643,7 @@ fn session_view(ws: Ws, key: SessionKey, cwd: PathBuf) -> View {
                         "border border-foreground/60"
                     }))
                 })
-                .on_data(move |data: &SharedString| session.write(data.as_bytes()))
+                .on_data(move |data: &SharedString| session.data(data.as_bytes()))
                 .on_resize(move |event: &TerminalEvent| {
                     if let TerminalEvent::Resize(columns, lines) = event {
                         let clamp = |n: u32| n.min(u16::MAX.into()) as u16;
@@ -1009,9 +1050,16 @@ fn bind_keys(session: Session) {
         if reserved(keystroke, os, apple) {
             continue;
         }
-        bind(keystroke, Box::new(move || session.write(bytes.as_bytes())));
+        bind(keystroke, Box::new(move || session.typed(bytes.as_bytes())));
     }
-    bind("mod+k", Box::new(move || session.clear()));
+    bind(
+        "mod+k",
+        Box::new(move || {
+            if session.visible() {
+                session.clear();
+            }
+        }),
+    );
 }
 
 #[cfg(test)]

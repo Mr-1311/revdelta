@@ -49,6 +49,11 @@ usvg = { version = "0.46", default-features = false }
 # and video). Since NSH 0.9 the Linux and Windows backends decode WebP
 # only with `webp` (macOS reads it with ImageIO), and since 0.7.1 Linux
 # loads GStreamer when a sound plays, so building needs no GStreamer.
+# Stopping a fetch from another machine that hangs, with the ssh it
+# started: a signal to its process group.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["svg", "shader", "math"] }
 

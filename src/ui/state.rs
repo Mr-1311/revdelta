@@ -824,6 +824,21 @@ impl Ws {
     /// Takes what a refresh read: every repository when `whole`, otherwise
     /// some of them, each in its place.
     fn apply_repos(self, loaded: Vec<Repo>, whole: bool, discovered: bool) {
+        // Repositories whose HEAD moved: what the machines' copies have
+        // that they lack is counted again.
+        let moved: Vec<PathBuf> = self.repos.with_untracked(|repos| {
+            loaded
+                .iter()
+                .filter(|new| {
+                    repos.iter().any(|old| {
+                        old.path == new.path
+                            && (old.status.head != new.status.head
+                                || old.status.branch != new.status.branch)
+                    })
+                })
+                .map(|repo| repo.path.clone())
+                .collect()
+        });
         let active = self.active_repo.get_untracked();
         let touched_active = whole
             || loaded
@@ -891,6 +906,9 @@ impl Ws {
         self.load_shown();
         if touched_active && self.tab.get_untracked() == Tab::History {
             self.load_history(false);
+        }
+        if !moved.is_empty() {
+            super::machines::recount(self, moved);
         }
     }
 
@@ -1322,6 +1340,9 @@ impl Ws {
         let open = !self.terminal_open.get_untracked();
         if open && self.terminal_cwd.get_untracked().is_none() {
             self.terminal_cwd.set(self.terminal_start());
+        }
+        if !open {
+            super::terminal_view::release_keyboard(self);
         }
         self.terminal_open.set(open);
         self.shell.update_store(|store| store.terminal_open = open);
@@ -2120,7 +2141,7 @@ impl Ws {
             super::worktrees::load(self);
         }
         // What the Machines tab inspected was of the repository left.
-        self.machines.inspect.set(None);
+        super::machines::close_inspect(self);
         if self.search.this_repo.get_untracked()
             && self.search.searched.with_untracked(Option::is_some)
         {
@@ -2330,7 +2351,7 @@ impl Ws {
         });
     }
 
-    fn fetched_now(self, repo: &Path) {
+    pub fn fetched_now(self, repo: &Path) {
         self.last_fetch.update(|last| {
             last.insert(repo.to_path_buf(), SystemTime::now());
         });

@@ -11,7 +11,8 @@ use super::Machine;
 /// '/path'"`). A destination starting with `offline`, `denied` or
 /// `changed` fails as ssh does when a machine is unreachable, refuses the
 /// key, or shows another host key; one starting with `chatty` prints a
-/// greeting first, as a `~/.bashrc` may.
+/// greeting first, as a `~/.bashrc` may; one starting with `slow` takes a
+/// second to answer.
 const SHIM: &str = r#"#!/bin/sh
 while [ $# -gt 0 ]; do
   case $1 in
@@ -32,6 +33,7 @@ case $dest in
     echo 'Host key verification failed.' >&2
     exit 255 ;;
   chatty*) echo 'Welcome! You have new mail.' ;;
+  slow*) sleep 1 ;;
 esac
 exec sh -c "$*"
 "#;

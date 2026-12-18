@@ -36,6 +36,10 @@ pub struct Candidate {
 /// Contacts no machine.
 /// Blocking: run on a background thread (it runs `tailscale status`).
 pub fn candidates() -> Vec<Candidate> {
+    // Tests never read the developer's own ssh config or tailnet.
+    if cfg!(test) {
+        return Vec::new();
+    }
     let ssh = dirs::home_dir()
         .map(|home| home.join(".ssh"))
         .map(|dir| ssh_config_hosts(&dir.join("config"), &dir))

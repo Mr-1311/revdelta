@@ -10,8 +10,8 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::{ErrorKind, MachineError, Result};
 
@@ -44,33 +44,66 @@ fn program() -> (OsString, bool) {
     }
 }
 
-/// The folder of the sockets shared connections go through, created on
-/// first use (only the user may enter it). `None` where connections are not
-/// shared: on Windows, whose OpenSSH cannot, and where the path would be too
-/// long for a socket's (about 100 bytes).
-fn control_dir() -> Option<PathBuf> {
-    static DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+/// The longest socket path a system takes, less its closing NUL: macOS has
+/// 104 bytes for one, Linux 108.
+const SOCKET_PATH_MAX: usize = 103;
+/// What OpenSSH adds to a `ControlPath` while it makes the socket: `%C`
+/// (40 hex digits) here, then a dot and 16 random letters for the socket
+/// it renames into place. A path too long for a socket ends every call.
+const SOCKET_PATH_ADDED: usize = 40 + 17;
+
+/// The `ControlPath` of shared connections, `%C` standing for each
+/// machine's socket, in a folder only the user may enter: the app's own in
+/// the cache folder, else (that path too long for a socket, as a Mac's long
+/// user names make it) `~/.ssh`. `None` where connections are not shared:
+/// on Windows, whose OpenSSH cannot, and where both paths are too long.
+fn control_path() -> Option<String> {
+    static PATH: LazyLock<Option<String>> = LazyLock::new(|| {
         if cfg!(windows) {
             return None;
         }
-        let dir = dirs::cache_dir()?.join("revdelta-ssh");
-        // `%C` is 40 hex digits.
-        if dir.as_os_str().len() + 41 > 100 {
-            return None;
-        }
-        std::fs::create_dir_all(&dir).ok()?;
-        #[cfg(unix)]
+        let fits = |prefix: &str| {
+            prefix.len() + SOCKET_PATH_ADDED <= SOCKET_PATH_MAX
+                // Written in double quotes, where ssh ends a word at one.
+                && !prefix.contains('"')
+        };
+        if let Some(dir) = dirs::cache_dir().map(|dir| dir.join("revdelta-ssh"))
+            && let Some(prefix) = dir.to_str().map(|dir| format!("{dir}/"))
+            && fits(&prefix)
+            && std::fs::create_dir_all(&dir).is_ok()
+            && private(&dir)
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+            return Some(prefix);
         }
-        Some(dir)
+        let ssh = dirs::home_dir()?.join(".ssh");
+        let prefix = format!("{}/revdelta-", ssh.to_str()?);
+        (fits(&prefix) && ssh.is_dir()).then_some(prefix)
     });
-    DIR.clone()
+    // `%` starts one of ssh's tokens: a folder's own is doubled.
+    PATH.as_ref()
+        .map(|prefix| format!("\"{}%C\"", prefix.replace('%', "%%")))
+}
+
+/// Makes `dir` the user's alone; whether it is.
+fn private(dir: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
 }
 
 /// The options every ssh call gets. `batch`: fail rather than ask for a
-/// password (off only for a terminal the user types in). Host keys are
+/// password, and share one connection per machine; off only for a terminal
+/// the user types in, which may sign in with a password: a connection it
+/// left behind would let the calls in batch mode in without a key, so that
+/// the machine seems set up when it is not. A terminal also bears a longer
+/// silence of the network (a minute) before it hangs up. Host keys are
 /// checked as the user's ssh config says: never loosened here.
 fn options(real: bool, batch: bool) -> Vec<String> {
     let mut options: Vec<String> = Vec::new();
@@ -80,14 +113,19 @@ fn options(real: bool, batch: bool) -> Vec<String> {
     };
     if batch {
         option("BatchMode=yes".into());
-    }
-    option("ConnectTimeout=5".into());
-    option("ServerAliveInterval=5".into());
-    option("ServerAliveCountMax=2".into());
-    if let Some(dir) = real.then(control_dir).flatten() {
-        option("ControlMaster=auto".into());
-        option(format!("ControlPath={}/%C", dir.display()));
-        option("ControlPersist=60".into());
+        option("ConnectTimeout=5".into());
+        option("ServerAliveInterval=5".into());
+        option("ServerAliveCountMax=2".into());
+        if let Some(path) = real.then(control_path).flatten() {
+            option("ControlMaster=auto".into());
+            option(format!("ControlPath={path}"));
+            option("ControlPersist=60".into());
+        }
+    } else {
+        option("ConnectTimeout=10".into());
+        option("ServerAliveInterval=15".into());
+        option("ServerAliveCountMax=4".into());
+        option("ControlMaster=no".into());
     }
     options
 }
@@ -111,7 +149,9 @@ pub(crate) fn command_words() -> Vec<String> {
 }
 
 /// The program and arguments of an interactive shell on `machine`, in
-/// `dir` when given, for a terminal: the user may type a password there.
+/// `dir` when given, for a terminal: the user may type a password there. A
+/// folder gone since lands the shell in the home folder, after `cd` said
+/// why, rather than ending the session.
 pub fn terminal_command(machine: &super::Machine, dir: Option<&str>) -> (OsString, Vec<String>) {
     let (program, real) = program();
     let mut args = options(real, false);
@@ -119,9 +159,15 @@ pub fn terminal_command(machine: &super::Machine, dir: Option<&str>) -> (OsStrin
     args.push(machine.target.clone());
     if let Some(dir) = dir {
         args.push(match machine.os() {
-            super::RemoteOs::Unix => {
-                format!("cd {} && exec \"$SHELL\" -l", super::quote::sh_quote(dir))
-            }
+            // Through `sh`, whatever the login shell is (fish reads no
+            // `${…}`).
+            super::RemoteOs::Unix => super::quote::sh_join(&[
+                "sh",
+                "-c",
+                "cd -- \"$1\"; exec \"${SHELL:-/bin/sh}\" -l",
+                "sh",
+                dir,
+            ]),
             super::RemoteOs::Windows => {
                 let script = format!("Set-Location -LiteralPath {}", super::quote::ps_quote(dir));
                 super::quote::powershell(&script).replacen("-NonInteractive", "-NoExit", 1)
@@ -159,12 +205,22 @@ pub(crate) fn check_target(target: &str) -> Result<()> {
 }
 
 /// Runs `command` on `target` (a command line for its login shell, quoted
-/// already), with `stdin` sent to it. Fails only when ssh could not start;
-/// the exit code is for [`check`] to judge.
+/// already), with `stdin` sent to it. Fails when ssh could not start, or
+/// when it has not finished within `limit`: a command that hangs on the
+/// machine (a folder on a dead network mount, a hook waiting for input)
+/// while the connection lives is stopped then, so that the place it holds
+/// on the machine ([`Slot`]) is given back. Otherwise the exit code is for
+/// [`check`] to judge.
 /// Blocking: run on a background thread.
-pub(crate) fn run(target: &str, command: &str, stdin: Option<&[u8]>) -> Result<Output> {
+pub(crate) fn run(
+    target: &str,
+    command: &str,
+    stdin: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Output> {
     check_target(target)?;
     let _slot = Slot::take(target);
+    let deadline = Instant::now() + limit;
     let (program, real) = program();
     let mut child = crate::app::background_command(&program)
         .args(options(real, true))
@@ -194,35 +250,104 @@ pub(crate) fn run(target: &str, command: &str, stdin: Option<&[u8]>) -> Result<O
             let _ = pipe.write_all(&bytes);
         })
     });
-    let (sender, receiver) = std::sync::mpsc::channel();
-    if let Some(mut stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = stderr.read_to_end(&mut text);
-            let _ = sender.send(text);
-        });
+    let (ended, ends) = std::sync::mpsc::channel();
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| collect(pipe, Pipe::Out, ended.clone()));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| collect(pipe, Pipe::Err, ended));
+    let mut open = [stdout.is_some(), stderr.is_some()];
+    // Until ssh exited and both pipes closed. Something ssh left running (a
+    // shared connection's master, started by this call, lives on in the
+    // background) may hold a pipe open: once ssh is gone, what came within
+    // a moment will do.
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    let mut wait = Duration::from_millis(1);
+    loop {
+        if exited.is_none() {
+            exited = child
+                .try_wait()
+                .map_err(|err| MachineError::other(format!("ssh did not finish: {err}")))?
+                .map(|status| (status, Instant::now()));
+        }
+        let grace = Duration::from_secs(2);
+        match exited {
+            Some(_) if !open[Pipe::Out as usize] && !open[Pipe::Err as usize] => break,
+            Some((_, at)) if !open[Pipe::Out as usize] && at.elapsed() >= grace => break,
+            Some((_, at)) if at.elapsed() >= grace * 2 => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MachineError::other(format!(
+                    "The machine did not finish within {}, so the command was stopped",
+                    crate::git::duration_words(limit)
+                )));
+            }
+            _ => {}
+        }
+        // Checked again at once when a pipe closes, else soon.
+        match ends.recv_timeout(wait) {
+            Ok(closed) => {
+                open[closed as usize] = false;
+                wait = Duration::from_millis(1);
+            }
+            Err(_) => wait = (wait * 2).min(Duration::from_millis(20)),
+        }
     }
-    let mut stdout = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_end(&mut stdout)
-            .map_err(|err| MachineError::other(format!("Could not read from ssh: {err}")))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|err| MachineError::other(format!("ssh did not finish: {err}")))?;
+    let status = exited.map(|(status, _)| status).expect("ssh exited");
     if let Some(writer) = writer {
         let _ = writer.join();
     }
-    // A shared connection's master, started by this call, lives on in the
-    // background; should it hold stderr open, what came so far will do.
-    let stderr = receiver
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap_or_default();
+    let take = |buffer: Option<Arc<Mutex<Vec<u8>>>>| {
+        buffer
+            .map(|buffer| {
+                std::mem::take(&mut *buffer.lock().unwrap_or_else(PoisonError::into_inner))
+            })
+            .unwrap_or_default()
+    };
     Ok(Output {
         code: status.code(),
-        stdout,
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: take(stdout),
+        stderr: String::from_utf8_lossy(&take(stderr)).into_owned(),
     })
+}
+
+/// One of a call's output pipes.
+#[derive(Clone, Copy)]
+enum Pipe {
+    Out = 0,
+    Err = 1,
+}
+
+/// Reads `pipe` on a thread of its own into the buffer returned, as it
+/// comes (what came is there even if the pipe never closes), and says on
+/// `ended` once it closes.
+fn collect(
+    mut pipe: impl Read + Send + 'static,
+    which: Pipe,
+    ended: std::sync::mpsc::Sender<Pipe>,
+) -> Arc<Mutex<Vec<u8>>> {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let filled = buffer.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => filled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&chunk[..read]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = ended.send(which);
+    });
+    buffer
 }
 
 /// `output`'s stdout when its exit code is one of `ok_codes`; otherwise
@@ -299,7 +424,12 @@ pub fn classify(code: Option<i32>, stderr: &str) -> ErrorKind {
             "host is down",
             "timeout, server",
             "connection closed by",
+            "closed by remote host",
+            "shared connection to",
+            "mux_client_request_session",
             "connection reset",
+            "software caused connection abort",
+            "network is down",
             "kex_exchange_identification",
             "broken pipe",
         ]) {
@@ -421,6 +551,27 @@ mod tests {
             ),
             (
                 255,
+                "Connection to mac closed by remote host.",
+                ErrorKind::Offline,
+            ),
+            (255, "Shared connection to mac closed.", ErrorKind::Offline),
+            (
+                255,
+                "mux_client_request_session: read from master failed: Broken pipe",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "client_loop: send disconnect: Software caused connection abort",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
+                "ssh: connect to host mac port 22: Network is down",
+                ErrorKind::Offline,
+            ),
+            (
+                255,
                 "me@mac: Permission denied (publickey,password,keyboard-interactive).",
                 ErrorKind::Auth,
             ),
@@ -524,7 +675,86 @@ mod tests {
             assert!(!options.contains("UserKnownHostsFile"));
         }
         assert!(!options(false, true).join(" ").contains("ControlMaster"));
-        assert!(!options(false, false).join(" ").contains("BatchMode"));
+        for real in [false, true] {
+            // A terminal's password login leaves no connection behind for
+            // the batch calls to sign in through.
+            let terminal = options(real, false).join(" ");
+            assert!(!terminal.contains("BatchMode"), "{terminal}");
+            assert!(terminal.contains("ControlMaster=no"), "{terminal}");
+            assert!(!terminal.contains("ControlPersist"), "{terminal}");
+            assert!(!terminal.contains("ServerAliveInterval=5 "), "{terminal}");
+        }
+    }
+
+    #[test]
+    fn shared_connections_fit_a_socket_and_read_as_one_word() {
+        let Some(path) = control_path() else {
+            return;
+        };
+        let path = path.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+        let path = path.expect("in double quotes");
+        let prefix = path.strip_suffix("%C").expect("ends in %C");
+        assert!(
+            prefix.len() + SOCKET_PATH_ADDED <= SOCKET_PATH_MAX,
+            "{path}"
+        );
+        assert!(!prefix.contains('"'), "{path}");
+    }
+
+    #[test]
+    fn a_terminal_lands_somewhere_even_when_its_folder_is_gone() {
+        let machine = super::super::Machine::new("box", "me@box", &[]);
+        let (_, args) = terminal_command(&machine, Some("/home/me/it's gone"));
+        let line = args.last().unwrap();
+        assert_eq!(
+            line,
+            r#"sh -c 'cd -- "$1"; exec "${SHELL:-/bin/sh}" -l' sh '/home/me/it'\''s gone'"#
+        );
+        #[cfg(unix)]
+        {
+            // Run as the machine's shell would, with `exec` and the shell
+            // stood in for: it carries on after `cd` fails.
+            let line = line.replace("exec \"${SHELL:-/bin/sh}\" -l", "echo landed");
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&line)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "landed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_hangs_is_stopped_and_what_it_said_comes_back() {
+        crate::machine::testing::install_shim();
+        let started = Instant::now();
+        let err = run(
+            "shim-host",
+            "echo started >&2; sleep 30",
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("did not finish within 1 second"),
+            "{err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Something left running holds stderr open after the command ends
+        // (as a shared connection's master may): what it said comes back.
+        let started = Instant::now();
+        let output = run(
+            "shim-host",
+            "echo 'fatal: it broke' >&2; sleep 5 >/dev/null & exit 3",
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(3));
+        assert_eq!(output.stderr.trim(), "fatal: it broke");
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

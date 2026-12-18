@@ -509,7 +509,14 @@ fn pulling_fast_forwards_or_says_why_not() {
     commit_all(&there, "There");
     let before = head(&here);
     let diverged = fetch::pull(&here, &machine, &path, Some("main"), |_| {}).unwrap();
-    assert_eq!(diverged, PullOutcome::Diverged { ours: 1, theirs: 1 });
+    assert_eq!(
+        diverged,
+        PullOutcome::Diverged {
+            branch: "main".into(),
+            ours: 1,
+            theirs: 1
+        }
+    );
     assert_eq!(head(&here), before);
     let theirs = fetch::branch_ref(&machine.id, &path, "main");
     assert_eq!(
@@ -605,4 +612,74 @@ fn pushing_on_a_machine_then_pulling_here() {
     run(&there, &["switch", "-q", "--detach", "HEAD"]).unwrap();
     let detached = remote::push(&machine, &path).unwrap_err();
     assert!(detached.message.contains("detached"), "{detached}");
+}
+
+#[test]
+fn a_fetch_that_hears_nothing_is_stopped() {
+    let Pair {
+        here, there, _dirs, ..
+    } = pair();
+    // A machine whose git hangs, as one waiting on a dead network mount.
+    let bin = tempfile::tempdir().unwrap();
+    let hanging = bin.path().join("git");
+    std::fs::write(&hanging, "#!/bin/sh\nsleep 60\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let machine = Machine {
+        git: Some(text(&hanging)),
+        ..testing::machine(&[])
+    };
+    let started = std::time::Instant::now();
+    let err = fetch::fetch_within(
+        &here,
+        &machine,
+        &text(&there),
+        std::time::Duration::from_secs(1),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.message.contains("Nothing came for 1 second"), "{err}");
+    // Stopped with what it started, which held git's stderr open.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_copy_whose_path_has_a_percent_sign_fetches() {
+    let Pair {
+        here,
+        there,
+        machine,
+        _dirs,
+        ..
+    } = pair();
+    // git would read `%41` in its URL as `A`.
+    let odd = there.parent().unwrap().join("100%41 done");
+    std::fs::rename(&there, &odd).unwrap();
+    write(&odd, "b.txt", "b\n");
+    commit_all(&odd, "Second");
+    let path = text(&odd);
+    fetch::fetch(&here, &machine, &path, |_| {}).unwrap();
+    assert_eq!(
+        run(&here, &["rev-parse", &fetch::head_ref(&machine.id, &path)])
+            .unwrap()
+            .trim(),
+        head(&odd)
+    );
+}
+
+#[test]
+fn merging_waits_for_the_branch_it_was_asked_for() {
+    let Pair { here, _dirs, .. } = pair();
+    assert!(fetch::check_branch(&here, "main").is_ok());
+    run(&here, &["switch", "-q", "-c", "elsewhere"]).unwrap();
+    let err = fetch::check_branch(&here, "main").unwrap_err();
+    assert!(err.message.contains("no longer checked out"), "{err}");
+    run(&here, &["switch", "-q", "--detach", "HEAD"]).unwrap();
+    assert!(fetch::check_branch(&here, "main").is_err());
 }

@@ -4147,6 +4147,7 @@ fn a_worktree_merges_into_main_and_goes_away() {
 /// A project `app` with one commit, and a copy of it cloned into
 /// `<dir>/elsewhere/app`, as another machine would have it: the machine
 /// the ssh shim reaches (this one) finds it there.
+#[cfg(unix)]
 fn machine_and_copy() -> (tempfile::TempDir, PathBuf, PathBuf, crate::machine::Machine) {
     let (dir, root) = nested_repo();
     let elsewhere = dir.path().canonicalize().unwrap().join("elsewhere");
@@ -4171,6 +4172,7 @@ fn machine_and_copy() -> (tempfile::TempDir, PathBuf, PathBuf, crate::machine::M
 }
 
 /// Opens `project` with `machines` added already.
+#[cfg(unix)]
 fn open_with_machines(project: &Path, machines: Vec<crate::machine::Machine>) -> Ui {
     let config = tempfile::tempdir().unwrap();
     let store = Store {
@@ -4184,6 +4186,7 @@ fn open_with_machines(project: &Path, machines: Vec<crate::machine::Machine>) ->
 }
 
 /// What the window knows of machine `id`'s copy of the selected repository.
+#[cfg(unix)]
 fn known_of(ui: &mut Ui, id: &str) -> super::machines::Known {
     let id = id.to_string();
     ui.ws(move |ws| {
@@ -4192,6 +4195,7 @@ fn known_of(ui: &mut Ui, id: &str) -> super::machines::Known {
     })
 }
 
+#[cfg(unix)]
 fn head(repo: &Path) -> String {
     git::run(repo, &["rev-parse", "HEAD"])
         .unwrap()
@@ -4199,6 +4203,7 @@ fn head(repo: &Path) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 #[test]
 fn the_machines_tab_shows_a_copys_commits_and_changes_and_pulls_them() {
     let (_dir, root, copy, machine) = machine_and_copy();
@@ -4284,6 +4289,7 @@ fn the_machines_tab_shows_a_copys_commits_and_changes_and_pulls_them() {
     assert_eq!(read(&root, "a.txt"), "one\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_pull_from_a_machine_that_moved_on_too_asks_before_merging() {
     let (_dir, root, copy, machine) = machine_and_copy();
@@ -4324,6 +4330,7 @@ fn a_pull_from_a_machine_that_moved_on_too_asks_before_merging() {
     assert_eq!(read(&root, "c.txt"), "ours\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn an_offline_machine_is_shown_calmly() {
     let (_dir, root) = nested_repo();
@@ -4344,6 +4351,7 @@ fn an_offline_machine_is_shown_calmly() {
     assert!(!ui.app.screen().enabled("id:machine-pull").unwrap());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_bar_shows_machines_only_once_one_is_added() {
     let (_dir, root, _copy, machine) = machine_and_copy();
@@ -4362,6 +4370,7 @@ fn the_bar_shows_machines_only_once_one_is_added() {
 }
 
 /// Waits until session `key`'s terminal shows `wanted`.
+#[cfg(unix)]
 fn until_terminal_shows(ui: &mut Ui, key: super::terminal_view::SessionKey, wanted: &str) {
     let deadline = Instant::now() + PATIENCE;
     loop {
@@ -4378,13 +4387,17 @@ fn until_terminal_shows(ui: &mut Ui, key: super::terminal_view::SessionKey, want
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_terminal_on_a_machine_opens_beside_the_one_here() {
     use super::terminal_view::SessionKey;
     let (_dir, root, copy, machine) = machine_and_copy();
     let mut ui = open_with_machines(&root, vec![machine]);
-    // The shell here first.
+    // The shell here first, once it runs: what is typed before is lost.
     ui.press("label:Terminal");
+    ui.until("the shell here runs", |ws| {
+        ws.terminal.running(&SessionKey::Local)
+    });
     ui.type_into("label:Terminal input", "echo here$((1+1))");
     ui.key("enter");
     until_terminal_shows(&mut ui, SessionKey::Local, "here2");
@@ -4402,10 +4415,22 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
         SessionKey::Machine("shim".into())
     );
     let remote = SessionKey::Machine("shim".into());
-    ui.type_into("label:Terminal input on Shim", "pwd; echo there$((2+3))");
+    let running = remote.clone();
+    ui.until("its session runs", move |ws| ws.terminal.running(&running));
+    // In the copy's folder: said in a few letters, where a long path could
+    // wrap.
+    ui.type_into(
+        "label:Terminal input on Shim",
+        &format!(
+            "test \"$(pwd -P)\" = '{}' && echo in-$((2+3))-copy",
+            copy.display()
+        ),
+    );
+    ui.key("enter");
+    until_terminal_shows(&mut ui, remote.clone(), "in-5-copy");
+    ui.type_into("label:Terminal input on Shim", "echo there$((2+3))");
     ui.key("enter");
     until_terminal_shows(&mut ui, remote.clone(), "there5");
-    until_terminal_shows(&mut ui, remote.clone(), &copy.display().to_string());
     // The shell here kept running, with what it showed.
     assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::Local)));
     until_terminal_shows(&mut ui, SessionKey::Local, "here2");
@@ -4462,6 +4487,7 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
     ui.app.wait_for("id:terminal-tab-shim").unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_machine_that_refuses_the_key_offers_ssh_in_a_terminal() {
     let (_dir, root) = nested_repo();
@@ -4485,6 +4511,7 @@ fn a_machine_that_refuses_the_key_offers_ssh_in_a_terminal() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_offline_machine_has_no_terminal() {
     let (_dir, root) = nested_repo();
@@ -4497,6 +4524,7 @@ fn an_offline_machine_has_no_terminal() {
     assert!(!ui.app.screen().enabled("id:machine-terminal").unwrap());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_new_tab_badge_shows_what_a_machine_has_waiting_and_opens_it() {
     let (_dir, root, copy, machine) = machine_and_copy();
@@ -4537,4 +4565,114 @@ fn a_new_tab_badge_shows_what_a_machine_has_waiting_and_opens_it() {
         Some("shim".to_string())
     );
     ui.app.wait_for("id:machine-row-shim").unwrap();
+    // The repository selected before it was read is read once it is, not
+    // at the next tick of the slow timer.
+    ui.until("the machine is read", |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, "shim").read_at.is_some()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn counts_follow_commits_here_without_asking_the_machine() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "b.txt", "two\n");
+    commit_all(&copy, "second");
+    let id = machine.id.clone();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    let counted = id.clone();
+    ui.until("its commit is counted", move |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, &counted).incoming() == 1
+    });
+    ui.until("no machine is being read", |ws| {
+        ws.machines.probing.with(|probing| probing.is_empty())
+    });
+    // The machine goes offline; its commit is taken up here all the same
+    // (fetched already), as a pull from elsewhere would.
+    let gone = id.clone();
+    ui.shell(move |shell| {
+        shell.update_store(|store| {
+            store.machine_mut(&gone).unwrap().target = "offline-shim".into();
+        })
+    });
+    git::run(&root, &["merge", "--ff-only", "-q", &head(&copy)]).unwrap();
+    ui.ws(|ws| ws.refresh());
+    let after = id.clone();
+    ui.until("nothing is counted as waiting any more", move |ws| {
+        let repo = ws.active().unwrap().path;
+        let known = super::machines::known(ws, &repo, &after);
+        known.incoming() == 0 && known.theirs.is_empty()
+    });
+    let store = Store::load(&ui.store);
+    assert!(!store.machine_waiting.contains_key(&id), "{store:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_gone_has_nothing_to_pull() {
+    let (dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "b.txt", "two\n");
+    commit_all(&copy, "second");
+    let id = machine.id.clone();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    let counted = id.clone();
+    ui.until("its commit is counted", move |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, &counted).incoming() == 1
+    });
+    ui.until("no machine is being read", |ws| {
+        ws.machines.probing.with(|probing| probing.is_empty())
+    });
+    std::fs::rename(&copy, dir.path().join("moved-away")).unwrap();
+    let asked = id.clone();
+    ui.ws(move |ws| super::machines::probe_machine(ws, &asked, super::machines::How::FORCED));
+    let after = id.clone();
+    ui.until("the copy is gone", move |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, &after).copy_gone()
+    });
+    let known = known_of(&mut ui, &id);
+    assert_eq!(known.incoming(), 0);
+    assert!(known.status.is_none() && known.theirs.is_empty());
+    ui.app.wait_for("id:machine-pull").unwrap();
+    assert!(!ui.app.screen().enabled("id:machine-pull").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_removed_while_it_is_read_leaves_nothing_behind() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "b.txt", "two\n");
+    commit_all(&copy, "second");
+    // Each call takes a second: the read is still running when it goes.
+    let machine = crate::machine::Machine {
+        target: "slow-shim".into(),
+        ..machine
+    };
+    let id = machine.id.clone();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.until("it is being read", |ws| {
+        ws.machines.probing.with(|probing| !probing.is_empty())
+    });
+    let gone = id.clone();
+    ui.shell(move |shell| shell.update_store(|store| store.remove_machine(&gone)));
+    ui.until("the read is over", |ws| {
+        ws.machines.probing.with(|probing| probing.is_empty())
+    });
+    let store = Store::load(&ui.store);
+    assert!(!store.machine_repos.contains_key(&id), "{store:?}");
+    assert!(!store.machine_seen.contains_key(&id), "{store:?}");
+    let left = ui.ws(|ws| ws.machines.known.with_untracked(|known| known.len()));
+    assert_eq!(left, 0);
+    let refs = git::run(
+        &root,
+        &["for-each-ref", "--format=%(refname)", "refs/machines/"],
+    )
+    .unwrap();
+    assert_eq!(refs.trim(), "");
 }

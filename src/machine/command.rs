@@ -19,6 +19,12 @@ use super::quote::{self, ps_quote, sh_join, win_join};
 use super::{Machine, MachineError, RemoteOs, Result};
 use crate::git::{CONFIG, ENV};
 
+/// What git on a machine gets besides `crate::git::ENV`: its messages in
+/// English whatever the machine's language (ssh may pass on the user's
+/// own), as they are read to tell what went wrong ([`super::ssh::classify`]).
+/// Only for calls to a machine: git here speaks the user's language.
+pub(crate) const MESSAGES: [(&str, &str); 1] = [("LC_ALL", "C")];
+
 /// The line every command prints before its own output.
 pub(crate) const MARK: &str = "@revdelta-output@";
 
@@ -60,6 +66,7 @@ pub(crate) fn git(machine: &Machine, dir: &str, args: &[&str], env: &[(&str, &st
             let mut words = vec!["env".to_string()];
             words.extend(
                 ENV.iter()
+                    .chain(&MESSAGES)
                     .chain(env)
                     .map(|(key, value)| format!("{key}={value}")),
             );
@@ -82,6 +89,7 @@ pub(crate) fn git(machine: &Machine, dir: &str, args: &[&str], env: &[(&str, &st
 fn unix_git_function(env: &[(&str, &str)]) -> String {
     let env: Vec<String> = ENV
         .iter()
+        .chain(&MESSAGES)
         .chain(env)
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
@@ -128,6 +136,7 @@ pub(crate) fn unix_script(
 fn windows_prelude(machine: &Machine, env: &[(&str, &str)]) -> String {
     let env: String = ENV
         .iter()
+        .chain(&MESSAGES)
         .chain(env)
         .map(|(key, value)| {
             format!(
@@ -202,7 +211,7 @@ mod tests {
         assert_eq!(
             line,
             "echo @revdelta-output@; env GIT_LITERAL_PATHSPECS=1 GIT_TERMINAL_PROMPT=0 GIT_EDITOR=true \
-             GIT_OPTIONAL_LOCKS=0 /opt/homebrew/bin/git -c core.quotePath=false \
+             GIT_OPTIONAL_LOCKS=0 LC_ALL=C /opt/homebrew/bin/git -c core.quotePath=false \
              -c diff.mnemonicPrefix=false -c diff.noprefix=false -c diff.srcPrefix=a/ \
              -c diff.dstPrefix=b/ -C '/home/me/my app' status -- 'a[1].log'"
         );
@@ -237,7 +246,11 @@ mod tests {
             script.contains(r"$git='C:\Program Files\Git\cmd\git.exe'"),
             "{script}"
         );
-        for (key, value) in ENV.iter().chain(&[("GCM_INTERACTIVE", "never")]) {
+        for (key, value) in ENV
+            .iter()
+            .chain(&MESSAGES)
+            .chain(&[("GCM_INTERACTIVE", "never")])
+        {
             assert!(
                 script.contains(&format!("$i.EnvironmentVariables['{key}']='{value}';")),
                 "{key}: {script}"

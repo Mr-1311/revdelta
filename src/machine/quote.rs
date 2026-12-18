@@ -14,10 +14,11 @@ use base64::Engine as _;
 /// `word` quoted for a POSIX shell (and for fish, which also reads `\\` and
 /// `\'` inside single quotes): in single quotes, with each `'` and `\`
 /// written outside them, escaped. A word of only safe characters is left
-/// as it is.
+/// as it is, unless it starts with `=`, which zsh reads as the path of the
+/// command named after it (`=notes.txt`).
 pub fn sh_quote(word: &str) -> String {
     let safe = |ch: char| ch.is_ascii_alphanumeric() || "_-./=:@,+".contains(ch);
-    if !word.is_empty() && word.chars().all(safe) {
+    if !word.is_empty() && !word.starts_with('=') && word.chars().all(safe) {
         return word.to_string();
     }
     let mut quoted = String::with_capacity(word.len() + 2);
@@ -147,6 +148,8 @@ mod tests {
         "semi;colon & pipe | more > less",
         "-starts-with-dash",
         "%OS% !bang #hash",
+        "=notes.txt",
+        "~",
     ];
 
     #[cfg(unix)]
@@ -156,6 +159,10 @@ mod tests {
         assert_eq!(sh_words(&line), AWKWARD);
         assert_eq!(sh_quote("refs/heads/main"), "refs/heads/main");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
+        // zsh would read a bare `=notes.txt` as a command's path.
+        assert_eq!(sh_quote("=notes.txt"), "'=notes.txt'");
+        assert_eq!(sh_quote("GIT_EDITOR=true"), "GIT_EDITOR=true");
+        assert_eq!(sh_quote("~/x"), "'~/x'");
         // No backslash inside single quotes, where fish would read it.
         assert_eq!(sh_quote(r"a\b"), r"'a'\\'b'");
     }

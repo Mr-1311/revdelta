@@ -5,6 +5,7 @@
 //! call.
 
 use std::path::Path;
+use std::time::Duration;
 
 use super::command::{self, ps_args, unix_script, windows_script};
 use super::quote::ps_quote;
@@ -13,6 +14,16 @@ use super::{ErrorKind, Machine, MachineError, RemoteOs, Result};
 use crate::git::diff::Context;
 use crate::git::merge::Operation;
 use crate::git::status::RepoStatus;
+
+/// How long a call may take before it is stopped ([`ssh::run`]): a
+/// connection, which may wait for the user's login shell to find git.
+const CONNECTING: Duration = Duration::from_secs(60);
+/// Reading a copy's state, a diff, a git command.
+const READING: Duration = Duration::from_secs(120);
+/// Looking through the machine's folders for repositories.
+const FINDING: Duration = Duration::from_secs(300);
+/// Pushing to the copy's remote, over the machine's own network.
+const PUSHING: Duration = Duration::from_secs(600);
 
 /// What connecting to a machine learned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +81,12 @@ pub fn connect(machine: &Machine) -> Result<Probe> {
     if machine.os == Some(RemoteOs::Windows) {
         return windows_probe(&machine.target);
     }
-    let output = ssh::run(&machine.target, POLYGLOT, Some(UNIX_PROBE.as_bytes()))?;
+    let output = ssh::run(
+        &machine.target,
+        POLYGLOT,
+        Some(UNIX_PROBE.as_bytes()),
+        CONNECTING,
+    )?;
     if output.code == Some(255) {
         return Err(ssh::error(&output));
     }
@@ -112,7 +128,12 @@ fn answered_windows(text: &str) -> bool {
 }
 
 fn windows_probe(target: &str) -> Result<Probe> {
-    let output = ssh::run(target, &super::quote::powershell(WINDOWS_PROBE), None)?;
+    let output = ssh::run(
+        target,
+        &super::quote::powershell(WINDOWS_PROBE),
+        None,
+        CONNECTING,
+    )?;
     let stdout = ssh::check(output, &[0])?;
     parse_probe(&String::from_utf8_lossy(&stdout))
         .ok_or_else(|| MachineError::other("The machine did not say what it is"))
@@ -155,7 +176,9 @@ pub struct RemoteRepo {
 /// as the New Tab page does here: three folders deep, skipping hidden
 /// folders, links and what never holds one, and not inside a repository
 /// found. On a Mac the folders of home the system guards (Documents,
-/// Desktop, …) are skipped too: reading them over ssh fails, or asks.
+/// Desktop, …) are skipped too: reading them over ssh fails, or asks. A
+/// folder given as `~` or `~/…` is in the home folder: it comes quoted, so
+/// the shell would not read the `~` itself.
 const UNIX_FIND: &str = r#"[ $# -gt 0 ] || set -- "$HOME"
 mac=; [ "$(uname -s </dev/null)" = Darwin ] && mac=1
 rep() {
@@ -177,8 +200,9 @@ walk() {
   done
 }
 for r in "$@"; do
+  case $r in "~") r=$HOME ;; "~/"*) r=$HOME/${r#"~/"} ;; esac
   top=
-  if [ -n "$mac" ] && [ "$r" = "$HOME" ]; then
+  if [ -n "$mac" ] && [ "${r%/}" = "${HOME%/}" ]; then
     top='Applications Desktop Documents Downloads Library Movies Music Pictures Public'
   fi
   [ -d "$r" ] && walk "${r%/}" 0
@@ -186,15 +210,20 @@ done
 exit 0
 "#;
 
-/// [`UNIX_FIND`] for Windows: `$roots` is set before it.
+/// [`UNIX_FIND`] for Windows: `$roots` is set before it. A folder that
+/// cannot be read is passed over, not the end of the search (the script
+/// stops at any error otherwise), and the profile's own heavy folders are
+/// skipped only where the search starts there.
 fn windows_find() -> String {
     format!(
         r#"if(-not $roots){{$roots=@($env:USERPROFILE)}}
 $skip=@('node_modules','target','vendor','dist','build')
 $top=@('AppData','Music','Pictures','Videos')
 function R([string]$d){{W "R`t$d`n";foreach($l in ((C {urls} $d) -split "`n")){{$k,$u=$l.Trim().Split(' ',2);if($u){{W "U`t$u`n"}}}};foreach($l in ((C {roots} $d) -split "`n")){{if($l.Trim()){{W "C`t$($l.Trim())`n"}}}}}}
-function F([string]$d,[int]$n){{if(Test-Path -LiteralPath (Join-Path $d '.git')){{R $d;return}};if($n -ge 3){{return}};foreach($c in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue)){{if($c.Name.StartsWith('.') -or $skip -contains $c.Name -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($n -eq 0 -and $top -contains $c.Name)){{continue}};F $c.FullName ($n+1)}}}}
-foreach($r in $roots){{if(Test-Path -LiteralPath $r -PathType Container){{F $r 0}}}}
+function F([string]$d,[int]$n){{if(Test-Path -LiteralPath (Join-Path $d '.git') -ErrorAction SilentlyContinue){{R $d;return}};if($n -ge 3){{return}};foreach($c in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue)){{if($c.Name.StartsWith('.') -or $skip -contains $c.Name -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($n -eq 0 -and $t -contains $c.Name)){{continue}};F $c.FullName ($n+1)}}}}
+foreach($r in $roots){{if($r -eq '~'){{$r=$env:USERPROFILE}}elseif($r.StartsWith('~/') -or $r.StartsWith('~\')){{$r=Join-Path $env:USERPROFILE $r.Substring(2)}}
+$t=if($r.TrimEnd('\','/') -eq $env:USERPROFILE.TrimEnd('\')){{$top}}else{{@()}}
+if(Test-Path -LiteralPath $r -PathType Container -ErrorAction SilentlyContinue){{F $r 0}}}}
 exit 0
 "#,
         urls = ps_args(&["config", "--get-regexp", r"^remote\..*\.url$"]),
@@ -216,7 +245,7 @@ pub fn find_repos(machine: &Machine) -> Result<Vec<RemoteRepo>> {
             windows_script(machine, &[], &body)
         }
     };
-    let output = ssh::run(&machine.target, &line, None)?;
+    let output = ssh::run(&machine.target, &line, None, FINDING)?;
     let out = ssh::check(output, &[0])?;
     Ok(parse_repos(&String::from_utf8_lossy(command::after_mark(
         &out,
@@ -377,7 +406,7 @@ pub fn status(machine: &Machine, path: &str) -> Result<RemoteStatus> {
         RemoteOs::Unix => unix_script(machine, path, &[], UNIX_STATUS, &[]),
         RemoteOs::Windows => windows_script(machine, &[], &windows_status(path)),
     };
-    let output = ssh::run(&machine.target, &line, None)?;
+    let output = ssh::run(&machine.target, &line, None, READING)?;
     parse_status(command::after_mark(&ssh::check(output, &[0])?)?)
 }
 
@@ -442,7 +471,7 @@ $b=(C {branch} $d).Trim();if($global:code -or -not $b){{[Console]::Error.WriteLi
 $rs=@(((C {remotes} $d) -split "`n")|ForEach-Object{{$_.Trim()}}|Where-Object{{$_}})
 $r=if($rs -contains 'origin'){{'origin'}}else{{$rs|Select-Object -First 1}}
 if(-not $r){{[Console]::Error.WriteLine("$b has no remote to push to");exit 2}}
-exit (G ({publish}+' "'+$r+'" HEAD') $d)
+exit (G ({publish}+' "'+$r.Replace('"','\"')+'" HEAD') $d)
 "#,
         dir = ps_quote(dir),
         branch = ps_args(&["symbolic-ref", "-q", "--short", "HEAD"]),
@@ -467,7 +496,7 @@ pub fn push(machine: &Machine, path: &str) -> Result<()> {
         RemoteOs::Unix => unix_script(machine, path, &SIGN_IN_ENV, UNIX_PUSH, &[]),
         RemoteOs::Windows => windows_script(machine, &SIGN_IN_ENV, &windows_push(path)),
     };
-    let output = ssh::run(&machine.target, &line, None)?;
+    let output = ssh::run(&machine.target, &line, None, PUSHING)?;
     ssh::check(output, &[0]).map(drop)
 }
 
@@ -513,7 +542,7 @@ pub fn diff(
     }
     args.push(file);
     let line = command::git(machine, path, &args, &[]);
-    let output = ssh::run(&machine.target, &line, None)?;
+    let output = ssh::run(&machine.target, &line, None, READING)?;
     let out = ssh::check(output, &ok_codes)?;
     Ok(String::from_utf8_lossy(command::after_mark(&out)?).into_owned())
 }
@@ -526,6 +555,7 @@ pub fn git(machine: &Machine, path: &str, args: &[&str]) -> Result<Vec<u8>> {
         &machine.target,
         &command::git(machine, path, args, &[]),
         None,
+        READING,
     )?;
     Ok(command::after_mark(&ssh::check(output, &[0])?)?.to_vec())
 }
@@ -636,6 +666,28 @@ mod tests {
         assert_eq!(status.operation, Some(Operation::Merge));
         assert_eq!(status.status.branch.as_deref(), Some("main"));
         assert_eq!(status.status.entries[0].path, "new file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_given_from_home_are_looked_in() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("code").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        crate::git::run(&app, &["init", "-q"]).unwrap();
+        // `g` as the scripts get it, without the environment.
+        let script = format!("g() {{ git -C \"$D\" \"$@\"; }}\n{UNIX_FIND}");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .args(["sh", "~/code", "~/nowhere"])
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let found = parse_repos(&String::from_utf8_lossy(&out.stdout));
+        let paths: Vec<&str> = found.iter().map(|repo| repo.path.as_str()).collect();
+        assert_eq!(paths, [app.to_str().unwrap()]);
     }
 
     #[test]

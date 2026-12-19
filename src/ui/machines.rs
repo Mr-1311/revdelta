@@ -357,6 +357,23 @@ pub fn ago(at: i64, now: i64) -> String {
 pub fn this_host() -> String {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
+        // A Mac's `hostname` is often only its address on the network
+        // (192.168.1.6); the name its user gave it is in ComputerName.
+        let from_mac = || {
+            if !cfg!(target_os = "macos") {
+                return None;
+            }
+            std::process::Command::new("scutil")
+                .args(["--get", "ComputerName"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .filter(|name| !name.is_empty())
+        };
+        if let Some(name) = from_mac() {
+            return name;
+        }
         let from_env = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .ok();
@@ -375,7 +392,7 @@ pub fn this_host() -> String {
             .or_else(from_file)
             .or_else(from_command)
             .filter(|name| !name.is_empty())
-            .map(|name| name.split('.').next().unwrap_or(&name).to_string())
+            .map(|name| name_from_target(&name))
             .unwrap_or_else(|| "this machine".to_string())
     })
     .clone()
@@ -1700,9 +1717,10 @@ pub fn explain(machine: &Machine, err: &MachineError, copy: Option<&str>) -> (St
         ErrorKind::Auth => (
             format!("Can't sign in to {name} without a password"),
             format!(
-                "RevDelta signs in with ssh keys only, never a password. Put your public key in \
-                 {name}'s ~/.ssh/authorized_keys (“ssh-copy-id {target}” does it), or load your \
-                 key into your ssh agent."
+                "If your user name on {name} is not the same as here, give it with Edit… \
+                 (user@host). RevDelta signs in with ssh keys only, never a password: put your \
+                 public key in {name}'s ~/.ssh/authorized_keys (“ssh-copy-id {target}” does it), \
+                 or load your key into your ssh agent."
             ),
         ),
         ErrorKind::HostKey => (

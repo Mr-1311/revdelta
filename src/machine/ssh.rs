@@ -407,6 +407,9 @@ pub fn classify(code: Option<i32>, stderr: &str) -> ErrorKind {
             "too many authentication failures",
             "no more authentication methods",
             "authentication failed",
+            // Tailscale SSH refusing the user, before it closes the
+            // connection (so before "connection closed by" below).
+            "does not permit you to ssh",
         ]) {
             ErrorKind::Auth
         } else if says(&[
@@ -573,6 +576,12 @@ mod tests {
             (
                 255,
                 "me@mac: Permission denied (publickey,password,keyboard-interactive).",
+                ErrorKind::Auth,
+            ),
+            (
+                255,
+                "tailscale: tailnet policy does not permit you to SSH as user \"me\"\r\n\
+                 Connection closed by 100.64.0.2 port 22",
                 ErrorKind::Auth,
             ),
             (

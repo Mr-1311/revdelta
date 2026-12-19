@@ -4728,3 +4728,32 @@ fn a_machine_removed_while_it_is_read_leaves_nothing_behind() {
     .unwrap();
     assert_eq!(refs.trim(), "");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_machine_is_added_with_its_user_apart_from_its_host() {
+    let (_dir, root, copy, _machine) = machine_and_copy();
+    let mut ui = open(&root);
+    // A suggestion's destination fills both fields.
+    ui.ws(|ws| super::machines::add_machine(ws, String::new(), "refused@box".into()));
+    ui.app.wait_for("id:machine-user").unwrap();
+    ui.type_into(
+        "id:machine-roots",
+        &copy.parent().unwrap().display().to_string(),
+    );
+    ui.press("role:button[Connect and Add]");
+    // Turned away for its user: said so, not that the machine is offline.
+    ui.app
+        .wait_for("text:/^Can't sign in to box without a password\\. It signs in as “refused”/")
+        .unwrap();
+    assert!(ui.shell(|shell| shell.machines.with_untracked(Vec::is_empty)));
+    // The User field has the keyboard: with the right user, it is added.
+    ui.key("cmd+a");
+    ui.type_into("id:machine-user", "me");
+    ui.press("role:button[Connect and Add]");
+    ui.until("the machine is added", |ws| {
+        ws.shell.machines.with(|all| all.len() == 1)
+    });
+    let target = ui.shell(|shell| shell.machines.with_untracked(|all| all[0].target.clone()));
+    assert_eq!(target, "me@box");
+}

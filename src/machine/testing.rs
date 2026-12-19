@@ -10,7 +10,8 @@ use super::Machine;
 /// ssh. It serves as git's ssh too (`<ssh> [options] host "git-upload-pack
 /// '/path'"`). A destination starting with `offline`, `denied` or
 /// `changed` fails as ssh does when a machine is unreachable, refuses the
-/// key, or shows another host key; one starting with `chatty` prints a
+/// key, or shows another host key; user `refused` is turned away as
+/// Tailscale SSH turns away a user its policy does not allow; one starting with `chatty` prints a
 /// greeting first, as a `~/.bashrc` may; one starting with `slow` takes a
 /// second to answer.
 const SHIM: &str = r#"#!/bin/sh
@@ -27,6 +28,10 @@ shift
 case $dest in
   offline*) echo "ssh: connect to host $dest port 22: Connection refused" >&2; exit 255 ;;
   denied*) echo "$dest: Permission denied (publickey,password)." >&2; exit 255 ;;
+  refused@*)
+    echo 'tailscale: tailnet policy does not permit you to SSH as user "refused"' >&2
+    echo 'Connection closed by 100.64.0.2 port 22' >&2
+    exit 255 ;;
   changed*)
     echo '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2
     echo '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2

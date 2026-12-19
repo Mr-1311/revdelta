@@ -234,8 +234,11 @@ fn row_text(ws: Ws, repo: &Path, id: &str) -> View {
     )
 }
 
-/// This machine, for comparing: its name, branch and changes.
+/// This machine, for comparing: its ssh destination (as the others would
+/// reach it), branch and changes.
 fn footer(ws: Ws) -> View {
+    // Its name on the tailnet comes with the suggestions.
+    machines::load_candidates(ws);
     view()
         .flex_none()
         .flex_row()
@@ -248,7 +251,7 @@ fn footer(ws: Ws) -> View {
         .child(icon(Icon::HardDrive, 13.0, c("muted-foreground")))
         .child(
             line(move || {
-                let host = machines::this_host();
+                let host = machines::this_destination(ws);
                 let Some(repo) = ws.active() else {
                     return format!("This machine: {host}");
                 };

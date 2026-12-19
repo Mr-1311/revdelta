@@ -31,23 +31,34 @@ pub struct Candidate {
     pub last_seen: Option<i64>,
 }
 
+/// What discovery found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The machines that could be added.
+    pub candidates: Vec<Candidate>,
+    /// This machine's name on the tailnet, which the others reach it by.
+    pub here: Option<String>,
+}
+
 /// The machines `~/.ssh/config` names and the tailnet's peers, an ssh host
-/// that is a Tailscale peer listed once with what Tailscale knows of it.
-/// Contacts no machine.
+/// that is a Tailscale peer listed once with what Tailscale knows of it,
+/// and this machine's own name on the tailnet. Contacts no machine.
 /// Blocking: run on a background thread (it runs `tailscale status`).
-pub fn candidates() -> Vec<Candidate> {
+pub fn candidates() -> Found {
     // Tests never read the developer's own ssh config or tailnet.
     if cfg!(test) {
-        return Vec::new();
+        return Found::default();
     }
     let ssh = dirs::home_dir()
         .map(|home| home.join(".ssh"))
         .map(|dir| ssh_config_hosts(&dir.join("config"), &dir))
         .unwrap_or_default();
-    let peers = tailscale_status()
-        .map(|json| tailscale_peers(&json))
-        .unwrap_or_default();
-    merge(ssh, peers)
+    let status = tailscale_status();
+    let peers = status.as_deref().map(tailscale_peers).unwrap_or_default();
+    Found {
+        candidates: merge(ssh, peers),
+        here: status.as_deref().and_then(tailscale_self),
+    }
 }
 
 /// Joins the two lists: a peer an ssh host reaches gives that host its
@@ -253,6 +264,15 @@ fn tailscale_status() -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// This machine's name in `tailscale status --json`: the first label of
+/// its DNS name, which MagicDNS resolves on the other machines.
+pub fn tailscale_self(json: &str) -> Option<String> {
+    let status = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let dns = status.get("Self")?.get("DNSName")?.as_str()?;
+    let name = dns.split('.').next().unwrap_or(dns);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// The peers in `tailscale status --json`, without this machine (`Self`)
 /// and without phones and tablets, which run no ssh server worth listing.
 pub fn tailscale_peers(json: &str) -> Vec<Candidate> {
@@ -406,6 +426,13 @@ mod tests {
         assert_eq!(pc.last_seen, Some(1_797_496_200));
         assert!(tailscale_peers("not json").is_empty());
         assert!(tailscale_peers("{}").is_empty());
+    }
+
+    #[test]
+    fn this_machine_is_named_as_the_tailnet_reaches_it() {
+        assert_eq!(tailscale_self(STATUS).as_deref(), Some("m-linux"));
+        assert_eq!(tailscale_self(r#"{"Self": {"DNSName": ""}}"#), None);
+        assert_eq!(tailscale_self("{}"), None);
     }
 
     #[test]

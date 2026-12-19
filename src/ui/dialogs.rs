@@ -447,24 +447,29 @@ fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View 
 /// repositories are; it is connected to before it is added, so a wrong
 /// destination or a missing key shows here.
 fn machine_form(ws: Ws, name: String, target: String) -> View {
-    use crate::machine::Machine;
+    use super::machines::{join_target, split_target, this_user};
+    use crate::machine::{ErrorKind, Machine};
     let typed_target = !target.is_empty();
+    let (user, host) = split_target(&target);
     let name = signal(name);
-    let target = signal(target);
+    let host = signal(host);
+    let user = signal(user);
     let roots = signal(String::new());
     let error = signal(None::<SharedString>);
     let busy = signal(false);
+    let user_ref = element_ref();
     let submit = std::rc::Rc::new(move || {
         if busy.get_untracked() {
             return;
         }
-        let (named, reached) = (name.get_untracked(), target.get_untracked());
-        if reached.trim().is_empty() {
+        if host.get_untracked().trim().is_empty() {
             error.set(Some(
-                "Give the ssh destination: user@host, or an alias from ~/.ssh/config.".into(),
+                "Give the host: its name or address, or an alias from ~/.ssh/config.".into(),
             ));
             return;
         }
+        let named = name.get_untracked();
+        let reached = join_target(&user.get_untracked(), &host.get_untracked());
         let folders: Vec<String> = roots
             .get_untracked()
             .split([',', '\n'])
@@ -496,36 +501,75 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
                         format!("{title}. {detail}\n{}", err.message)
                     };
                     error.try_set(Some(words.into()));
+                    // A refused sign-in is most often the wrong user.
+                    if open && err.kind == ErrorKind::Auth {
+                        user_ref.focus();
+                    }
                 }
             }
         });
     });
     let first = element_ref();
     set_timeout(std::time::Duration::from_millis(50), move || first.focus());
-    let (on_name, on_target, on_roots, on_button) =
-        (submit.clone(), submit.clone(), submit.clone(), submit);
+    let (on_name, on_host, on_user, on_roots, on_button) = (
+        submit.clone(),
+        submit.clone(),
+        submit.clone(),
+        submit.clone(),
+        submit,
+    );
     let name_field = field(name, "mac")
         .test_id("machine-name")
         .label("Name")
         .on_submit(move |_: &str| on_name());
-    let target_field = field(target, "me@mac.local")
-        .test_id("machine-target")
-        .label("SSH Destination")
-        .on_submit(move |_: &str| on_target());
-    // The field to type in first: the destination, unless a suggestion
-    // gave it.
-    let (name_field, target_field) = if typed_target {
-        (name_field.element_ref(&first), target_field)
+    let host_field = field(host, "mac.local")
+        .test_id("machine-host")
+        .label("Host")
+        .on_submit(move |_: &str| on_host());
+    let here = this_user();
+    let user_field = field(user, "")
+        .placeholder(here.clone())
+        .test_id("machine-user")
+        .label("User")
+        .element_ref(&user_ref)
+        .on_submit(move |_: &str| on_user());
+    // The field to type in first: the host, unless a suggestion gave it.
+    let (name_field, host_field) = if typed_target {
+        (name_field.element_ref(&first), host_field)
     } else {
-        (name_field, target_field.element_ref(&first))
+        (name_field, host_field.element_ref(&first))
+    };
+    let user_hint = if here.is_empty() {
+        "Your user name on that machine; empty for the one ~/.ssh/config gives, or yours here."
+            .to_string()
+    } else {
+        format!(
+            "Your user name on that machine; empty for the one ~/.ssh/config gives, or “{here}” as here."
+        )
     };
     view()
         .gap_3()
-        .child(labeled(
-            "SSH Destination",
-            target_field,
-            Some("user@host, a host, or an alias from ~/.ssh/config. It must let you in with a key, without a password.".into()),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .gap_3()
+                .child(
+                    labeled(
+                        "Host",
+                        host_field,
+                        Some("Its name or address, or an alias from ~/.ssh/config.".into()),
+                    )
+                    .flex_1()
+                    .min_w(px(0.0)),
+                )
+                .child(labeled("User", user_field, None).w(px(150.0)).flex_none()),
+        )
+        .child(text(user_hint).text_xs().text_color(c("muted-foreground")))
+        .child(
+            text("It must let you in with an ssh key, without a password.")
+                .text_xs()
+                .text_color(c("muted-foreground")),
+        )
         .child(labeled(
             "Name",
             name_field,
@@ -537,7 +581,10 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
                 .test_id("machine-roots")
                 .label("Folders")
                 .on_submit(move |_: &str| on_roots()),
-            Some("Where its repositories are, separated by commas; its home folder when empty.".into()),
+            Some(
+                "Where its repositories are, separated by commas; its home folder when empty."
+                    .into(),
+            ),
         ))
         .child(error_line(error))
         .child(buttons(

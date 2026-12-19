@@ -208,6 +208,8 @@ pub struct MachinesState {
     pub ours_open: Signal<bool>,
     /// The machines `~/.ssh/config` and Tailscale suggest, once read.
     pub candidates: Signal<Option<Vec<Candidate>>>,
+    /// This machine's name on the tailnet, once read, when it is on one.
+    pub here: Signal<Option<String>>,
     /// Suggestions being connected to, by ssh destination, and why those
     /// that failed did.
     pub connecting: Signal<HashSet<String>>,
@@ -233,6 +235,7 @@ impl MachinesState {
             details: signal(false),
             ours_open: signal(false),
             candidates: signal(None),
+            here: signal(None),
             connecting: signal(HashSet::new()),
             connect_errors: signal(HashMap::new()),
             git_path: signal(String::new()),
@@ -353,23 +356,26 @@ pub fn ago(at: i64, now: i64) -> String {
     relative_time(at, now)
 }
 
-/// This machine's name, as the network knows it.
+/// This machine's name, as the network knows it: how another machine
+/// would reach it over ssh, without a tailnet.
 pub fn this_host() -> String {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
         // A Mac's `hostname` is often only its address on the network
-        // (192.168.1.6); the name its user gave it is in ComputerName.
+        // (192.168.1.6); the name its local network knows it by is its
+        // LocalHostName, under `.local`.
         let from_mac = || {
             if !cfg!(target_os = "macos") {
                 return None;
             }
             std::process::Command::new("scutil")
-                .args(["--get", "ComputerName"])
+                .args(["--get", "LocalHostName"])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
                 .filter(|name| !name.is_empty())
+                .map(|name| format!("{name}.local"))
         };
         if let Some(name) = from_mac() {
             return name;
@@ -396,6 +402,64 @@ pub fn this_host() -> String {
             .unwrap_or_else(|| "this machine".to_string())
     })
     .clone()
+}
+
+/// The user signed in here, which ssh signs in as on another machine
+/// unless told otherwise.
+pub fn this_user() -> String {
+    static USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    USER.get_or_init(|| {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_default()
+    })
+    .clone()
+}
+
+/// This machine's ssh destination, as another machine would give it: its
+/// user, at its tailnet name when it has one (`me@mac`).
+pub fn this_destination(ws: Ws) -> String {
+    let host = ws.machines.here.get().unwrap_or_else(this_host);
+    join_target(&this_user(), &host)
+}
+
+/// The user and the host of an ssh destination (`me@mac`, `ssh://me@mac:22`),
+/// the user empty when it names none. A URL's scheme stays with the host.
+pub fn split_target(target: &str) -> (String, String) {
+    let target = target.trim();
+    let (scheme, rest) = match target.strip_prefix("ssh://") {
+        Some(rest) => ("ssh://", rest),
+        None => ("", target),
+    };
+    // ssh takes the user up to the last `@` before the host.
+    let end = rest.find('/').unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => (
+            rest[..at].to_string(),
+            format!("{scheme}{}", &rest[at + 1..]),
+        ),
+        None => (String::new(), target.to_string()),
+    }
+}
+
+/// The ssh destination for `user` on `host` (as [`split_target`] splits
+/// it): the host alone when no user is given. A user typed into the host
+/// stays when `user` is empty, and gives way to it otherwise.
+pub fn join_target(user: &str, host: &str) -> String {
+    let (typed, host) = split_target(host);
+    let user = match user.trim() {
+        "" => typed,
+        user => user.to_string(),
+    };
+    if user.is_empty() {
+        return host;
+    }
+    match host.strip_prefix("ssh://") {
+        Some(rest) => format!("ssh://{user}@{rest}"),
+        None => format!("{user}@{host}"),
+    }
 }
 
 /// What to call a machine reached at `target` when the user named it not:
@@ -954,7 +1018,8 @@ pub fn load_candidates(ws: Ws) {
         let found = blocking(crate::machine::discover::candidates)
             .await
             .expect("background work panicked");
-        ws.machines.candidates.set(Some(found));
+        ws.machines.candidates.set(Some(found.candidates));
+        ws.machines.here.set(found.here);
     });
 }
 
@@ -1708,6 +1773,10 @@ pub fn show_error(ws: Ws, machine: &Machine, err: &MachineError) {
 pub fn explain(machine: &Machine, err: &MachineError, copy: Option<&str>) -> (String, String) {
     let name = &machine.name;
     let target = &machine.target;
+    let user = match split_target(target).0 {
+        user if user.is_empty() => this_user(),
+        user => user,
+    };
     match err.kind {
         ErrorKind::Offline => (
             format!("{name} is offline"),
@@ -1717,10 +1786,10 @@ pub fn explain(machine: &Machine, err: &MachineError, copy: Option<&str>) -> (St
         ErrorKind::Auth => (
             format!("Can't sign in to {name} without a password"),
             format!(
-                "If your user name on {name} is not the same as here, give it with Edit… \
-                 (user@host). RevDelta signs in with ssh keys only, never a password: put your \
-                 public key in {name}'s ~/.ssh/authorized_keys (“ssh-copy-id {target}” does it), \
-                 or load your key into your ssh agent."
+                "It signs in as “{user}”: that must be your user name on {name}. RevDelta signs in with \
+                 ssh keys only, never a password: put your public key in {name}'s \
+                 ~/.ssh/authorized_keys (“ssh-copy-id {target}” does it), or load your key into \
+                 your ssh agent."
             ),
         ),
         ErrorKind::HostKey => (
@@ -2214,5 +2283,32 @@ pub fn status_dot(reach: Option<&Reach>, probing: bool) -> View {
             .bg(move || tok("muted-foreground").opacity(0.5))
             .animate_pulse(),
         None => dot.bg(move || tok("muted-foreground").opacity(0.5)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_destination_splits_into_its_user_and_host_and_joins_again() {
+        let split = |target: &str| {
+            let (user, host) = split_target(target);
+            (user, host)
+        };
+        assert_eq!(split("me@mac"), ("me".into(), "mac".into()));
+        assert_eq!(split("mac.local"), (String::new(), "mac.local".into()));
+        assert_eq!(split("a@b@host"), ("a@b".into(), "host".into()));
+        assert_eq!(
+            split("ssh://me@mac:2222/"),
+            ("me".into(), "ssh://mac:2222/".into())
+        );
+        assert_eq!(split(" ssh://mac "), (String::new(), "ssh://mac".into()));
+
+        assert_eq!(join_target("me", "mac"), "me@mac");
+        assert_eq!(join_target("", "mac"), "mac");
+        assert_eq!(join_target(" ", "you@mac"), "you@mac");
+        assert_eq!(join_target("me", "you@mac"), "me@mac");
+        assert_eq!(join_target("me", "ssh://mac:2222"), "ssh://me@mac:2222");
     }
 }

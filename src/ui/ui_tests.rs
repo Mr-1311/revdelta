@@ -3063,8 +3063,12 @@ fn fetch_all_fetches_every_repository_a_few_at_a_time() {
     commit_upstream(remotes.path(), "r2");
     commit_upstream(remotes.path(), "r5");
     let mut ui = open(&root);
-    ui.ws(|ws| ws.fetch_all());
-    assert!(ui.ws(|ws| ws.fetching_all.get_untracked()));
+    // Started, in the same turn: fetches from folders here may all be done
+    // by the next.
+    assert!(ui.ws(|ws| {
+        ws.fetch_all();
+        ws.fetching_all.get_untracked()
+    }));
     ui.until("every fetch is done", |ws| !ws.fetching_all.get_untracked());
     assert!(has_toast(&mut ui, "Fetched 5 repositories"));
     assert_eq!(ui.error(), None);

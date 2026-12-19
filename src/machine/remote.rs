@@ -163,6 +163,15 @@ fn parse_probe(text: &str) -> Option<Probe> {
     })
 }
 
+/// What a look through a machine's folders found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Found {
+    pub repos: Vec<RemoteRepo>,
+    /// The folders looked through, as the machine names them: its home
+    /// expanded, and on Windows the drives found.
+    pub searched: Vec<String>,
+}
+
 /// A repository found on a machine.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteRepo {
@@ -207,27 +216,36 @@ for r in "$@"; do
   if [ -n "$mac" ] && [ "${r%/}" = "${HOME%/}" ]; then
     top='Applications Desktop Documents Downloads Library Movies Music Pictures Public'
   fi
-  [ -d "$r" ] && walk "${r%/}" 0
+  [ -d "$r" ] || continue
+  printf 'S\t%s\n' "${r%/}"
+  walk "${r%/}" 0
 done
 exit 0
 "#;
 
-/// [`UNIX_FIND`] for Windows: `$roots` is set before it. A folder that
-/// cannot be read is passed over, not the end of the search (the script
-/// stops at any error otherwise), and the profile's own heavy folders are
-/// skipped only where the search starts there. A function's name must not
-/// be one of PowerShell's aliases, which come first (`r` runs
-/// `Invoke-History`, `h` `Get-History`).
+/// [`UNIX_FIND`] for Windows: `$roots` is set before it. With none set it
+/// looks through the profile and every fixed drive (repositories are often
+/// kept on `D:\`, or in `C:\dev`), where the system's own folders, the
+/// users' and the profile (looked through already) are skipped. Hidden
+/// folders are passed over (`Get-ChildItem` without `-Force`), and a folder
+/// that cannot be read is too, not the end of the search (the script stops
+/// at any error otherwise); the profile's own heavy folders are skipped
+/// only where the search starts there. It must fit, with the prelude, in
+/// cmd's command line, base64-encoded: short aliases (`gci`, `-ea 0`).
+/// A function's name must not be one of PowerShell's aliases, which come
+/// first (`r` runs `Invoke-History`, `h` `Get-History`).
 fn windows_find() -> String {
     format!(
-        r#"if(-not $roots){{$roots=@($env:USERPROFILE)}}
+        r#"$h=$env:USERPROFILE.TrimEnd('\')
+if(-not $roots){{$roots=@($h)+@([IO.DriveInfo]::GetDrives()|?{{$_.DriveType -eq 'Fixed' -and $_.IsReady}}|%{{$_.Name}})}}
 $skip=@('node_modules','target','vendor','dist','build')
 $top=@('AppData','Music','Pictures','Videos')
+$sys=@('Windows','Program Files','Program Files (x86)','Users','PerfLogs')
 function Found([string]$d){{W "R`t$d`n";foreach($l in ((C {urls} $d) -split "`n")){{$k,$u=$l.Trim().Split(' ',2);if($u){{W "U`t$u`n"}}}};foreach($l in ((C {roots} $d) -split "`n")){{if($l.Trim()){{W "C`t$($l.Trim())`n"}}}}}}
-function F([string]$d,[int]$n){{if(Test-Path -LiteralPath (Join-Path $d '.git') -ErrorAction SilentlyContinue){{Found $d;return}};if($n -ge 3){{return}};foreach($c in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue)){{if($c.Name.StartsWith('.') -or $skip -contains $c.Name -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($n -eq 0 -and $t -contains $c.Name)){{continue}};F $c.FullName ($n+1)}}}}
-foreach($r in $roots){{if($r -eq '~'){{$r=$env:USERPROFILE}}elseif($r.StartsWith('~/') -or $r.StartsWith('~\')){{$r=Join-Path $env:USERPROFILE $r.Substring(2)}}
-$t=if($r.TrimEnd('\','/') -eq $env:USERPROFILE.TrimEnd('\')){{$top}}else{{@()}}
-if(Test-Path -LiteralPath $r -PathType Container -ErrorAction SilentlyContinue){{F $r 0}}}}
+function F([string]$d,[int]$n){{if(Test-Path -Li (Join-Path $d '.git') -ea 0){{Found $d;return}};if($n -ge 3){{return}};foreach($c in @(gci -Li $d -Directory -ea 0)){{if($c.Name -match '^[.$]' -or $skip -contains $c.Name -or $c.Attributes -band 1024 -or ($n -eq 0 -and $t -contains $c.Name) -or $c.FullName.TrimEnd('\') -eq $h){{continue}};F $c.FullName ($n+1)}}}}
+foreach($r in $roots){{if($r -eq '~'){{$r=$h}}elseif($r -match '^~[/\\]'){{$r=Join-Path $h $r.Substring(2)}}
+$t=if($r.TrimEnd('\','/') -eq $h){{$top}}elseif($r -match '^[A-Za-z]:[\\/]?$'){{$sys}}else{{@()}}
+if(Test-Path -Li $r -PathType Container -ea 0){{W "S`t$r`n";F $r 0}}}}
 exit 0
 "#,
         urls = ps_args(&["config", "--get-regexp", r"^remote\..*\.url$"]),
@@ -243,7 +261,7 @@ type FindKey = (String, Vec<String>);
 
 enum FindEntry {
     Running,
-    Done(Instant, Vec<RemoteRepo>),
+    Done(Instant, Found),
 }
 
 struct FindCache {
@@ -261,8 +279,8 @@ static FIND_CACHE: LazyLock<FindCache> = LazyLock::new(|| FindCache {
 /// concurrent scans from multiple open tabs or repositories into one SSH call.
 /// Pass `force = true` to bypass the cache (e.g. "Look Again").
 /// Blocking: run on a background thread.
-pub fn find_repos_cached(machine: &Machine, force: bool) -> Result<Vec<RemoteRepo>> {
-    let key: FindKey = (machine.target.clone(), machine.search_roots());
+pub fn find_repos_cached(machine: &Machine, force: bool) -> Result<Found> {
+    let key: FindKey = (machine.target.clone(), machine.roots.clone());
     if !force {
         let mut guard = FIND_CACHE
             .entries
@@ -305,11 +323,17 @@ pub fn find_repos_cached(machine: &Machine, force: bool) -> Result<Vec<RemoteRep
     result
 }
 
-/// The repositories under `machine`'s search roots ([`Machine::search_roots`]),
-/// each with its remotes' URLs and first commits, for [`matching`].
+/// The repositories under `machine`'s search folders ([`Machine::roots`];
+/// none: its home, and on Windows its drives too), each with its remotes'
+/// URLs and first commits, for [`matching`].
 /// Blocking: run on a background thread.
-pub fn find_repos(machine: &Machine) -> Result<Vec<RemoteRepo>> {
-    let roots = machine.search_roots();
+pub fn find_repos(machine: &Machine) -> Result<Found> {
+    find_repos_in(machine, &machine.roots)
+}
+
+/// [`find_repos`] under `roots` (none: the machine's default places).
+/// Blocking: run on a background thread.
+pub fn find_repos_in(machine: &Machine, roots: &[String]) -> Result<Found> {
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     let line = match machine.os() {
         RemoteOs::Unix => unix_script(machine, "", &[], UNIX_FIND, &roots),
@@ -321,12 +345,13 @@ pub fn find_repos(machine: &Machine) -> Result<Vec<RemoteRepo>> {
     };
     let output = ssh::run(&machine.target, &line, None, FINDING)?;
     let out = ssh::check(output, &[0])?;
-    Ok(parse_repos(&String::from_utf8_lossy(command::after_mark(
+    Ok(parse_found(&String::from_utf8_lossy(command::after_mark(
         &out,
     )?)))
 }
 
-fn parse_repos(text: &str) -> Vec<RemoteRepo> {
+fn parse_found(text: &str) -> Found {
+    let mut searched: Vec<String> = Vec::new();
     let mut repos: Vec<RemoteRepo> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -342,10 +367,13 @@ fn parse_repos(text: &str) -> Vec<RemoteRepo> {
                 repo.urls.push(value.to_string())
             }
             ("C", Some(repo)) => repo.roots.push(value.to_string()),
+            ("S", _) if !searched.iter().any(|known| known == value) => {
+                searched.push(value.to_string())
+            }
             _ => {}
         }
     }
-    repos
+    Found { repos, searched }
 }
 
 /// What tells a repository's copies apart from other repositories: its
@@ -622,8 +650,8 @@ pub fn diff(
 }
 
 pub use super::ops::{
-    DirEntry, count_untracked_lines, delete_paths, in_progress, load_repo, path_exists, read_dir,
-    read_file, read_file_if_exists, read_text, rebase_head_name, search_repo, write_file,
+    DirEntry, count_untracked_lines, delete_paths, drives, in_progress, load_repo, path_exists,
+    read_dir, read_file, read_file_if_exists, read_text, rebase_head_name, search_repo, write_file,
 };
 
 /// Runs git `args` in the copy at `path` on `machine`, returning stdout:
@@ -755,12 +783,14 @@ mod tests {
 
     #[test]
     fn copies_match_by_url_else_by_first_commit() {
-        let found = parse_repos(
-            "R\t/home/me/app\nU\tgit@github.com:me/app.git\nC\taaa\n\
+        let found = parse_found(
+            "S\t/home/me\nR\t/home/me/app\nU\tgit@github.com:me/app.git\nC\taaa\n\
              R\t/home/me/app.worktrees/topic\nU\thttps://github.com/me/app\nC\taaa\n\
              R\t/home/me/fork\nU\tgit@github.com:other/app.git\nC\taaa\n\
              R\t/home/me/notes\nC\tbbb\n",
         );
+        assert_eq!(found.searched, ["/home/me"]);
+        let found = found.repos;
         assert_eq!(found.len(), 4);
         let app = Identity {
             urls: vec!["github.com/me/app".into()],
@@ -817,9 +847,12 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        let found = parse_repos(&String::from_utf8_lossy(&out.stdout));
-        let paths: Vec<&str> = found.iter().map(|repo| repo.path.as_str()).collect();
+        let found = parse_found(&String::from_utf8_lossy(&out.stdout));
+        let paths: Vec<&str> = found.repos.iter().map(|repo| repo.path.as_str()).collect();
         assert_eq!(paths, [app.to_str().unwrap()]);
+        // Where it looked, the home spelled out; not where nothing is.
+        let code = home.path().join("code");
+        assert_eq!(found.searched, [code.to_str().unwrap()]);
     }
 
     #[test]

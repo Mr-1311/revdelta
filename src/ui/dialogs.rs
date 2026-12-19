@@ -36,7 +36,47 @@ pub fn overlay(ws: Ws) -> AnyElement {
                     "Add Machine",
                     DIALOG_WIDTH,
                     close,
-                    machine_form(ws, name, target, error),
+                    machine_form(ws, name, target, error, None),
+                )
+                .into_element(),
+            );
+        }
+        if let Dialog::EditMachine { id, folders_first } = dialog {
+            let machine = super::machines::machine_of(ws.shell, &id)?;
+            let title = format!("Edit {}", machine.name);
+            return Some(
+                modal(
+                    title,
+                    DIALOG_WIDTH,
+                    close,
+                    machine_form(
+                        ws,
+                        machine.name.clone(),
+                        machine.target.clone(),
+                        None,
+                        Some(Editing {
+                            id,
+                            folders: machine.roots.join(", "),
+                            folders_first,
+                        }),
+                    ),
+                )
+                .into_element(),
+            );
+        }
+        if let Dialog::ChooseCopy { id, repo } = dialog {
+            let machine = super::machines::machine_of(ws.shell, &id)?;
+            let title = format!(
+                "Choose {}'s Folder on {}",
+                display_name(&repo),
+                machine.name
+            );
+            return Some(
+                modal(
+                    title,
+                    DIALOG_WIDTH,
+                    close,
+                    super::copy_chooser::form(ws, machine, repo),
                 )
                 .into_element(),
             );
@@ -86,7 +126,10 @@ pub fn overlay(ws: Ws) -> AnyElement {
                 worktree_form(ws, repo, start),
             )
             .into_element(),
-            Dialog::AddMachine { .. } | Dialog::MachineAccess { .. } => return None,
+            Dialog::AddMachine { .. }
+            | Dialog::MachineAccess { .. }
+            | Dialog::EditMachine { .. }
+            | Dialog::ChooseCopy { .. } => return None,
             Dialog::Github => {
                 let taken = ws.active_remote_names();
                 modal(
@@ -483,14 +526,25 @@ fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View 
         ))
 }
 
-/// Adds a machine: what to call it, how ssh reaches it, and where on it
-/// repositories are; it is connected to before it is added, so a wrong
-/// destination or a missing key shows here.
+/// An added machine the machine form edits.
+struct Editing {
+    id: String,
+    /// Its search folders, as the field shows them.
+    folders: String,
+    /// The Folders field takes the keyboard first.
+    folders_first: bool,
+}
+
+/// Adds a machine, or edits one added (`editing`): what to call it, how
+/// ssh reaches it, and where on it repositories are. A new destination is
+/// connected to before it is kept, so a wrong one or a missing key shows
+/// here.
 fn machine_form(
     ws: Ws,
     name: String,
     target: String,
     failed: Option<crate::machine::MachineError>,
+    editing: Option<Editing>,
 ) -> View {
     use super::machine_access;
     use super::machines::{join_target, split_target, this_user};
@@ -500,7 +554,17 @@ fn machine_form(
     let name = signal(name);
     let host = signal(host);
     let user = signal(user);
-    let roots = signal(String::new());
+    let edited = editing.as_ref().map(|editing| editing.id.clone());
+    let is_edit = edited.is_some();
+    let folders_first = editing
+        .as_ref()
+        .is_some_and(|editing| editing.folders_first);
+    let roots = signal(
+        editing
+            .as_ref()
+            .map(|editing| editing.folders.clone())
+            .unwrap_or_default(),
+    );
     let error = signal(None::<SharedString>);
     let busy = signal(false);
     // What the machine asks of the user, when connecting failed for it:
@@ -533,18 +597,37 @@ fn machine_form(
         busy.set(true);
         error.set(None);
         need.set(None);
+        let edited = edited.clone();
         ws.task(async move {
-            let result =
-                super::machines::connect_and_add(ws.shell, named.clone(), reached.clone(), folders)
-                    .await;
+            let result = match edited {
+                Some(id) => super::machines::save_machine(
+                    ws.shell,
+                    id.clone(),
+                    named.clone(),
+                    reached.clone(),
+                    folders,
+                )
+                .await
+                .map(|()| None),
+                None => super::machines::connect_and_add(
+                    ws.shell,
+                    named.clone(),
+                    reached.clone(),
+                    folders,
+                )
+                .await
+                .map(Some),
+            };
             let open = busy.try_set(false);
             match result {
-                Ok(id) => {
+                Ok(added) => {
                     if open {
                         ws.dialog.set(None);
                     }
-                    ws.set_tab(super::state::Tab::Machines);
-                    super::machines::added(ws, &id);
+                    if let Some(id) = added {
+                        ws.set_tab(super::state::Tab::Machines);
+                        super::machines::added(ws, &id);
+                    }
                 }
                 Err(err) if machine_access::offers(&err) => {
                     // The key is there, yet refused: what is left is the
@@ -583,6 +666,7 @@ fn machine_form(
     let first = element_ref();
     set_timeout(std::time::Duration::from_millis(50), move || first.focus());
     let again = submit.clone();
+    let edited_id = editing.as_ref().map(|editing| editing.id.clone());
     let asked = dynamic(move || {
         let (target, err): (String, MachineError) = need.get()?;
         let again = again.clone();
@@ -595,7 +679,7 @@ fn machine_form(
             }
             again();
         });
-        machine_access::panel(ws, target, err, None, done)
+        machine_access::panel(ws, target, err, edited_id.clone(), done)
     });
     let (on_name, on_host, on_user, on_roots, on_button) = (
         submit.clone(),
@@ -618,12 +702,20 @@ fn machine_form(
         .test_id("machine-user")
         .label("User")
         .on_submit(move |_: &str| on_user());
-    // The field to type in first: the host, unless a suggestion gave it.
-    let (name_field, host_field) = if typed_target {
-        (name_field.element_ref(&first), host_field)
+    let folders_field = field(roots, "~/dev, D:\\dev")
+        .test_id("machine-roots")
+        .label("Folders")
+        .on_submit(move |_: &str| on_roots());
+    // The field to type in first: the host, unless a suggestion gave it;
+    // the folders, when they are what the user came to change.
+    let (name_field, host_field, folders_field) = if folders_first {
+        (name_field, host_field, folders_field.element_ref(&first))
+    } else if typed_target {
+        (name_field.element_ref(&first), host_field, folders_field)
     } else {
-        (name_field, host_field.element_ref(&first))
+        (name_field, host_field.element_ref(&first), folders_field)
     };
+    let action = if is_edit { "Save" } else { "Connect and Add" };
     let user_hint = if here.is_empty() {
         "Your user name on that machine; empty for the one ~/.ssh/config gives, or yours here."
             .to_string()
@@ -665,12 +757,11 @@ fn machine_form(
         ))
         .child(labeled(
             "Folders",
-            field(roots, "~/dev, ~/work")
-                .test_id("machine-roots")
-                .label("Folders")
-                .on_submit(move |_: &str| on_roots()),
+            folders_field,
             Some(
-                "Where its repositories are, separated by commas; its home folder when empty."
+                "Where to look for its repositories, separated by commas. Empty: its home \
+                 folder, and on Windows every drive too. A repository elsewhere can also be \
+                 chosen on the Machines tab."
                     .into(),
             ),
         ))
@@ -678,7 +769,7 @@ fn machine_form(
         .child(error_line(error))
         .child(buttons(
             move || ws.dialog.set(None),
-            "Connect and Add",
+            action,
             busy,
             || false,
             move || on_button(),

@@ -76,9 +76,12 @@ pub struct Apart {
 /// What is known of one machine's copy of one repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
-    /// Where the machine has copies of the repository; `None` before they
-    /// were looked for.
+    /// Where the machine has copies of the repository, the one the user
+    /// chose first; `None` before they were looked for.
     pub copies: Option<Vec<String>>,
+    /// The folders the last search in this run of the app looked through,
+    /// as the machine names them.
+    pub searched: Option<Vec<String>>,
     /// The copy shown: the one picked among several, else the main one.
     pub copy: Option<String>,
     /// The copy's state, as last read.
@@ -606,11 +609,14 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
     let copies = if how.find {
         None
     } else {
-        known.copies.clone().or_else(|| {
-            ws.shell
-                .read_store(|store| store.machine_copies(id, repo).map(<[String]>::to_vec))
-        })
+        known
+            .copies
+            .clone()
+            .or_else(|| ws.shell.read_store(|store| store.machine_copies(id, repo)))
     };
+    let chosen = ws
+        .shell
+        .read_store(|store| store.chosen_copy(id, repo).map(str::to_string));
     let copy = known.copy.clone();
     state.probing.update(|probing| {
         probing.insert(key.clone());
@@ -619,9 +625,10 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
     let asked = copy.clone();
     let force_find = how.find;
     ws.task(async move {
-        let (learned, result) = blocking(move || read(&path, machine, copies, asked, force_find))
-            .await
-            .expect("background work panicked");
+        let (learned, result) =
+            blocking(move || read(&path, machine, copies, chosen, asked, force_find))
+                .await
+                .expect("background work panicked");
         if !forget_if_removed(ws.shell, &key.0, &key.1).await {
             apply(ws, &key, copy, learned, result);
         }
@@ -658,8 +665,9 @@ async fn forget_if_removed(shell: Shell, repo: &Path, id: &str) -> bool {
 #[derive(Default)]
 struct Read {
     copies: Vec<String>,
-    /// The copies were looked for now.
-    searched: bool,
+    /// What looking for the copies found, when they were looked for now:
+    /// the copies, and the folders looked through.
+    found: Option<(Vec<String>, Vec<String>)>,
     copy: Option<String>,
     status: Option<RemoteStatus>,
     apart: Option<Apart>,
@@ -677,6 +685,7 @@ fn read(
     repo: &Path,
     mut machine: Machine,
     copies: Option<Vec<String>>,
+    chosen: Option<String>,
     copy: Option<String>,
     force_find: bool,
 ) -> (Option<remote::Probe>, machine::Result<Read>) {
@@ -694,7 +703,10 @@ fn read(
             Err(err) => return (None, Err(err)),
         }
     }
-    (learned, read_copy(repo, &machine, copies, copy, force_find))
+    (
+        learned,
+        read_copy(repo, &machine, copies, chosen, copy, force_find),
+    )
 }
 
 fn git_missing() -> MachineError {
@@ -708,17 +720,14 @@ fn read_copy(
     repo: &Path,
     machine: &Machine,
     copies: Option<Vec<String>>,
+    chosen: Option<String>,
     copy: Option<String>,
     force_find: bool,
 ) -> machine::Result<Read> {
     let mut read = Read::default();
-    read.copies = match copies {
-        Some(copies) => copies,
-        None => {
-            read.searched = true;
-            find_copies(repo, machine, force_find)?
-        }
-    };
+    let located = locate(repo, machine, copies, chosen, force_find)?;
+    read.copies = located.copies;
+    read.found = located.found;
     read.copy = copy
         .filter(|copy| read.copies.contains(copy))
         .or_else(|| read.copies.first().cloned());
@@ -767,17 +776,140 @@ fn read_copy(
     Ok(read)
 }
 
+/// Where a repository's copies on a machine are.
+pub(crate) struct Located {
+    /// The copies, the one the user chose first.
+    pub copies: Vec<String>,
+    /// When they were looked for now: the copies found (the one chosen
+    /// left out unless found too), and the folders looked through.
+    pub found: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// The copies of `repo` on `machine`: `known` (from earlier), else those
+/// found by looking through its folders, which `force` does whatever is
+/// known; `chosen`, the one the user chose, comes first, and is enough
+/// without looking.
+/// Blocking: run on a background thread.
+pub(crate) fn locate(
+    repo: &Path,
+    machine: &Machine,
+    known: Option<Vec<String>>,
+    chosen: Option<String>,
+    force: bool,
+) -> machine::Result<Located> {
+    let first = |mut copies: Vec<String>| {
+        if let Some(chosen) = &chosen {
+            copies.retain(|copy| copy != chosen);
+            copies.insert(0, chosen.clone());
+        }
+        copies
+    };
+    if !force {
+        if let Some(known) = known {
+            return Ok(Located {
+                copies: first(known),
+                found: None,
+            });
+        }
+        if chosen.is_some() {
+            return Ok(Located {
+                copies: first(Vec::new()),
+                found: None,
+            });
+        }
+    }
+    let (found, searched) = find_copies(repo, machine, force)?;
+    Ok(Located {
+        copies: first(found.clone()),
+        found: Some((found, searched)),
+    })
+}
+
+/// What a folder the user chose on a machine holds, for a repository here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// A copy of the repository: the folder, as the machine names it.
+    Same(String),
+    /// A repository, but no copy of this one: no remote or first commit
+    /// in common.
+    Other(String),
+    /// No repository, but copies of the repository are inside it.
+    Inside(Vec<String>),
+    /// No copy of the repository anywhere in it; `others` repositories
+    /// of other projects are.
+    Nothing { others: usize },
+}
+
+/// What `folder` on `machine` holds, for `repo`: itself a copy of it, or
+/// another repository, or copies inside it (three folders deep), or none.
+/// A folder given as `~/…` is in the machine's home.
+/// Blocking: run on a background thread.
+pub fn check_folder(repo: &Path, machine: &Machine, folder: &str) -> machine::Result<Verdict> {
+    // Without a separator at its end, unless it is a top (`/`, `D:\`).
+    let folder = folder.trim();
+    let trimmed = folder.trim_end_matches(['/', '\\']);
+    let folder = if trimmed.is_empty() || trimmed.ends_with(':') {
+        folder.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let found = remote::find_repos_in(machine, std::slice::from_ref(&folder))?;
+    let Some(looked) = found.searched.first().cloned() else {
+        return Err(MachineError::new(
+            ErrorKind::NoRepository,
+            format!("There is no folder at {folder} on {}.", machine.name),
+        ));
+    };
+    let windows = machine.os() == machine::RemoteOs::Windows;
+    let same_path = |a: &str, b: &str| {
+        let (a, b) = (
+            a.trim_end_matches(['/', '\\']),
+            b.trim_end_matches(['/', '\\']),
+        );
+        if windows {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let identity = remote::identity(repo)?;
+    if let Some(itself) = found
+        .repos
+        .iter()
+        .find(|found| same_path(&found.path, &looked))
+    {
+        let same = !remote::matching(&identity, std::slice::from_ref(itself)).is_empty();
+        return Ok(if same {
+            Verdict::Same(itself.path.clone())
+        } else {
+            Verdict::Other(itself.path.clone())
+        });
+    }
+    let inside: Vec<String> = remote::matching(&identity, &found.repos)
+        .into_iter()
+        .map(|copy| copy.path.clone())
+        .collect();
+    Ok(if inside.is_empty() {
+        Verdict::Nothing {
+            others: found.repos.len(),
+        }
+    } else {
+        Verdict::Inside(inside)
+    })
+}
+
 /// The copies of `repo` on `machine`, the likeliest main one first: in a
-/// folder of the same name, then the shortest path.
+/// folder of the same name, then the shortest path; and the folders looked
+/// through.
 pub(crate) fn find_copies(
     repo: &Path,
     machine: &Machine,
     force: bool,
-) -> machine::Result<Vec<String>> {
+) -> machine::Result<(Vec<String>, Vec<String>)> {
     let found = remote::find_repos_cached(machine, force)?;
     let identity = remote::identity(repo)?;
     let name = crate::app::display_name(repo);
-    let mut copies: Vec<String> = remote::matching(&identity, &found)
+    let mut copies: Vec<String> = remote::matching(&identity, &found.repos)
         .into_iter()
         .map(|copy| copy.path.clone())
         .collect();
@@ -789,7 +921,7 @@ pub(crate) fn find_copies(
             .to_string()
     };
     copies.sort_by_key(|path| (base(path) != name, path.len(), path.clone()));
-    Ok(copies)
+    Ok((copies, found.searched))
 }
 
 /// Whether `rev` names a commit this repository has.
@@ -818,11 +950,8 @@ fn apply(
         Ok(_) => true,
         Err(err) => !matches!(err.kind, ErrorKind::Offline),
     };
-    let searched = result
-        .as_ref()
-        .ok()
-        .filter(|read| read.searched)
-        .map(|read| read.copies.clone());
+    let found = result.as_ref().ok().and_then(|read| read.found.clone());
+    let searched = found.as_ref().map(|(copies, _)| copies.clone());
     if learned.is_some() || answered || searched.is_some() {
         ws.shell.update_store(|store| {
             if let Some(probe) = &learned
@@ -891,9 +1020,17 @@ fn apply(
         let entry = known.entry(key.clone()).or_default();
         entry.tried_at = Some(now);
         match result {
-            Ok(read) if entry.copy != asked => entry.copies = Some(read.copies),
+            Ok(read) if entry.copy != asked => {
+                entry.copies = Some(read.copies);
+                if let Some((_, folders)) = read.found {
+                    entry.searched = Some(folders);
+                }
+            }
             Ok(read) => {
                 entry.copies = Some(read.copies);
+                if let Some((_, folders)) = read.found {
+                    entry.searched = Some(folders);
+                }
                 entry.copy = read.copy;
                 entry.status = read.status;
                 entry.apart = read.apart;
@@ -1035,25 +1172,209 @@ pub fn recount(ws: Ws, repos: Vec<PathBuf>) {
     });
 }
 
-/// Shows copy `copy` of machine `id` in place of the one shown, and reads
-/// it.
+/// Shows copy `copy` of machine `id`, one of those found, in place of the
+/// one shown, remembered as the user's choice, and reads it.
 pub fn pick_copy(ws: Ws, id: &str, copy: String) {
     let Some(repo) = untracked(|| ws.local_active()) else {
         return;
     };
-    ws.machines.known.update(|known| {
-        let entry = known
-            .entry((repo.path.clone(), id.to_string()))
-            .or_default();
-        if entry.copy.as_ref() != Some(&copy) {
-            entry.copy = Some(copy);
-            entry.status = None;
-            entry.apart = None;
-            entry.theirs.clear();
-            entry.ours.clear();
+    choose_copy(ws, id, &repo.path, copy);
+}
+
+/// Remembers `copy` as machine `id`'s copy of `repo`, the user's choice,
+/// which no search changes: every tab shows it, and this one reads it.
+pub fn choose_copy(ws: Ws, id: &str, repo: &Path, copy: String) {
+    ws.shell
+        .update_store(|store| store.set_chosen_copy(id, repo, Some(copy.clone())));
+    let key: Key = (repo.to_path_buf(), id.to_string());
+    for tab in ws.shell.workspaces() {
+        tab.machines.known.update(|known| {
+            let Some(entry) = known.get_mut(&key) else {
+                return;
+            };
+            let mut copies = entry.copies.take().unwrap_or_default();
+            copies.retain(|known| *known != copy);
+            copies.insert(0, copy.clone());
+            entry.copies = Some(copies);
+            if entry.copy.as_ref() != Some(&copy) {
+                show_copy(entry, copy.clone());
+            }
+        });
+        if tab.active_machine.get_untracked().as_deref() == Some(id)
+            && untracked(|| tab.local_active()).is_some_and(|local| local.path == repo)
+        {
+            tab.set_remote_copy(copy.clone());
+        }
+    }
+    probe_machine_in(ws, repo, id, How::FORCED);
+}
+
+/// Shows `copy` in `entry` in place of the copy shown, nothing of which
+/// holds for it.
+fn show_copy(entry: &mut Known, copy: String) {
+    entry.copy = Some(copy);
+    entry.status = None;
+    entry.apart = None;
+    entry.theirs.clear();
+    entry.ours.clear();
+    entry.read_at = None;
+    entry.error = None;
+}
+
+/// The copy of `repo` the user chose on machine `id` (tracked: the store
+/// is read again as it changes).
+pub fn chosen_copy(ws: Ws, repo: &Path, id: &str) -> Option<String> {
+    ws.shell
+        .machine_chosen
+        .with(|chosen| chosen.get(id).and_then(|all| all.get(repo)).cloned())
+}
+
+/// Forgets the copy of `repo` the user chose on machine `id`, and looks
+/// for the repository's copies there again.
+pub fn forget_choice(ws: Ws, id: &str, repo: &Path) {
+    ws.shell
+        .update_store(|store| store.set_chosen_copy(id, repo, None));
+    let key: Key = (repo.to_path_buf(), id.to_string());
+    for tab in ws.shell.workspaces() {
+        tab.machines.known.update(|known| {
+            if let Some(entry) = known.get_mut(&key) {
+                entry.copies = None;
+                show_copy(entry, String::new());
+                entry.copy = None;
+            }
+        });
+    }
+    probe_machine_in(
+        ws,
+        repo,
+        id,
+        How {
+            force: true,
+            find: true,
+        },
+    );
+}
+
+/// Opens the dialog that edits machine `id`: its name, where it is
+/// reached, and where its repositories are looked for, the field the
+/// keyboard starts in when `folders_first`.
+pub fn edit_machine(ws: Ws, id: &str, folders_first: bool) {
+    ws.dialog.set(Some(Dialog::EditMachine {
+        id: id.to_string(),
+        folders_first,
+    }));
+}
+
+/// Opens the dialog that chooses the folder of `repo`'s copy on machine
+/// `id`.
+pub fn choose_folder(ws: Ws, id: &str, repo: &Path) {
+    ws.dialog.set(Some(Dialog::ChooseCopy {
+        id: id.to_string(),
+        repo: repo.to_path_buf(),
+    }));
+}
+
+/// Saves machine `id` as edited: called `name` (its host when empty),
+/// reached at `target`, its repositories looked for in `roots` (its
+/// default places when none). A new destination is connected to first, and
+/// kept only once it answers. What was known of the machine stays: its
+/// commits fetched, the copies chosen; those found are looked for again
+/// when the folders changed.
+pub async fn save_machine(
+    shell: Shell,
+    id: String,
+    name: String,
+    target: String,
+    roots: Vec<String>,
+) -> Result<(), MachineError> {
+    let Some(old) = machine_of(shell, &id) else {
+        return Err(MachineError::new(
+            ErrorKind::Other,
+            "This machine was removed.",
+        ));
+    };
+    let target = target.trim().to_string();
+    let name = match name.trim() {
+        "" => name_from_target(&target),
+        name => name.to_string(),
+    };
+    if shell.machines.with_untracked(|all| {
+        all.iter()
+            .any(|machine| machine.id != id && (machine.target == target || machine.name == name))
+    }) {
+        return Err(MachineError::new(
+            ErrorKind::Other,
+            format!("Another machine is called {name}, or reached at {target}."),
+        ));
+    }
+    let moved = target != old.target;
+    let probe = if moved {
+        let mut asked = old.clone();
+        asked.target = target.clone();
+        Some(
+            blocking(move || {
+                crate::machine::ssh::check_target(&asked.target)?;
+                remote::connect(&asked)
+            })
+            .await
+            .expect("background work panicked")?,
+        )
+    } else {
+        None
+    };
+    let refolded = roots != old.roots;
+    shell.update_store(|store| {
+        if let Some(machine) = store.machine_mut(&id) {
+            machine.name = name.clone();
+            machine.target = target.clone();
+            machine.roots = roots.clone();
+            if let Some(probe) = &probe {
+                machine.learn(probe);
+            }
+        }
+        if refolded {
+            store.forget_found_copies(&id);
+        }
+        if moved {
+            store.saw_machine(&id, machine::now());
         }
     });
-    probe_machine(ws, id, How::FORCED);
+    if moved {
+        shell.machine_offline_at.with(|all| {
+            all.remove(&id);
+        });
+        shell.machine_reach.update(|reach| {
+            reach.remove(&id);
+        });
+    }
+    if moved || refolded {
+        for tab in shell.workspaces() {
+            tab.machines.known.update(|known| {
+                for ((_, of), entry) in known.iter_mut() {
+                    if *of != id {
+                        continue;
+                    }
+                    if refolded {
+                        entry.copies = None;
+                        entry.searched = None;
+                    }
+                    entry.tried_at = None;
+                }
+            });
+            probe_machine(
+                tab,
+                &id,
+                How {
+                    force: true,
+                    find: refolded,
+                },
+            );
+            if tab.active_machine.get_untracked().as_deref() == Some(id.as_str()) {
+                tab.refresh_remote(refolded);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads the suggestions for machines to add, once per tab.
@@ -1889,10 +2210,10 @@ pub fn explain(machine: &Machine, err: &MachineError, copy: Option<&str>) -> (St
             format!("Not found on {name}"),
             match copy {
                 Some(copy) => format!(
-                    "The copy at {copy} is gone, or is no repository any more. Look for it again, or remove the machine."
+                    "The copy at {copy} is gone, or is no repository any more. Choose its folder, or look for it again."
                 ),
                 None => {
-                    "The copy is gone, or is no repository any more. Look for it again.".to_string()
+                    "The copy is gone, or is no repository any more. Choose its folder, or look for it again.".to_string()
                 }
             },
         ),

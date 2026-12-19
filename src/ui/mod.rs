@@ -6,6 +6,7 @@
 
 pub mod blame_bar;
 pub mod changes_panel;
+pub mod copy_chooser;
 #[cfg(debug_assertions)]
 mod demo;
 pub mod dialogs;

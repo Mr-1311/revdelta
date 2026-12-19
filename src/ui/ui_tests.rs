@@ -5141,3 +5141,201 @@ fn offline_machine_shows_recovery_banner_to_return_local() {
     ui.app.wait_for_gone("id:remote-banner", PATIENCE).unwrap();
     assert_eq!(ui.ws(|ws| ws.active_machine.get_untracked()), None);
 }
+
+/// Clears field `selector` and types `text` in it.
+#[cfg(unix)]
+fn retype(ui: &mut Ui, selector: &str, text: &str) {
+    // A field that takes the keyboard as its dialog opens does so first.
+    std::thread::sleep(Duration::from_millis(150));
+    ui.type_into(selector, "");
+    ui.key("cmd+a");
+    ui.type_into(selector, text);
+}
+
+/// A machine (this one, through the shim) that looks for repositories only
+/// in an empty folder, so the copy of the project is not found there.
+#[cfg(unix)]
+fn machine_that_misses_the_copy() -> (tempfile::TempDir, PathBuf, PathBuf, crate::machine::Machine)
+{
+    let (dir, root, copy, mut machine) = machine_and_copy();
+    let empty = dir.path().canonicalize().unwrap().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    machine.roots = vec![empty.display().to_string()];
+    (dir, root, copy, machine)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_the_search_misses_is_chosen_by_its_folder_and_remembered() {
+    let (dir, root, copy, machine) = machine_that_misses_the_copy();
+    let elsewhere = copy.parent().unwrap().to_path_buf();
+    let copy_text = copy.display().to_string();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    // Where it looked is said, and what to do.
+    let empty = dir.path().canonicalize().unwrap().join("empty");
+    ui.app
+        .wait_for(&format!(
+            "text:/No copy of .* was found in {}/",
+            empty.display()
+        ))
+        .unwrap();
+
+    // The folder holding it: the copy inside is offered.
+    ui.press("id:machine-choose-folder");
+    ui.app.wait_for("id:copy-folders").unwrap();
+    retype(&mut ui, "id:copy-path", &elsewhere.display().to_string());
+    ui.key("enter");
+    ui.app.wait_for("id:copy-folder-app").unwrap();
+    ui.press("id:copy-use");
+    ui.app.wait_for("id:copy-use-found").unwrap();
+    ui.press("id:copy-use-found");
+    ui.app.wait_for_gone("id:copy-folders", PATIENCE).unwrap();
+    let expected = copy_text.clone();
+    ui.until("the chosen copy shows", move |ws| {
+        let repo = ws.active().unwrap().path;
+        let known = untracked(|| super::machines::known(ws, &repo, "shim"));
+        known.copy.as_deref() == Some(expected.as_str()) && known.status.is_some()
+    });
+    ui.app.wait_for("id:machine-chosen").unwrap();
+    // Kept for the project, whatever a search finds next.
+    let chosen = Store::load(&ui.store).machine_chosen;
+    assert_eq!(
+        chosen["shim"].values().next().map(String::as_str),
+        Some(copy_text.as_str())
+    );
+    ui.ws(|ws| super::machines::look_again(ws, "shim"));
+    let expected = copy_text.clone();
+    ui.until("searched again", move |ws| {
+        let repo = ws.active().unwrap().path;
+        let known = untracked(|| super::machines::known(ws, &repo, "shim"));
+        known.searched.is_some() && known.copy.as_deref() == Some(expected.as_str())
+    });
+
+    // Going into a folder and using it works too: the copy itself.
+    ui.press("id:machine-change-folder");
+    ui.app.wait_for("id:copy-folder-app").unwrap();
+    ui.press("id:copy-folder-app");
+    ui.app
+        .wait_for_gone("id:copy-folder-app", PATIENCE)
+        .unwrap();
+    ui.press("id:copy-use");
+    ui.app.wait_for_gone("id:copy-folders", PATIENCE).unwrap();
+    // Read again (the menu is made anew as a read ends).
+    ui.until("read", |ws| {
+        let repo = ws.active().unwrap().path;
+        !ws.machines
+            .probing
+            .with(|probing| probing.contains(&(repo.clone(), "shim".into())))
+            && untracked(|| super::machines::known(ws, &repo, "shim"))
+                .status
+                .is_some()
+    });
+
+    // Forgotten, the search decides again: not there.
+    ui.press("id:machine-more");
+    ui.press("id:machine-menu-forget-folder");
+    ui.app.wait_for("id:machine-choose-folder").unwrap();
+    assert!(Store::load(&ui.store).machine_chosen.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_no_copy_is_not_used_unasked() {
+    let (dir, root, _copy, machine) = machine_that_misses_the_copy();
+    let base = dir.path().canonicalize().unwrap();
+    // Another project's repository.
+    let other = base.join("other");
+    std::fs::create_dir(&other).unwrap();
+    git::run(&other, &["init", "-q"]).unwrap();
+    let nothing = base.join("nothing");
+    std::fs::create_dir(&nothing).unwrap();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.press("id:machine-choose-folder");
+    ui.app.wait_for("id:copy-folders").unwrap();
+
+    retype(&mut ui, "id:copy-path", &nothing.display().to_string());
+    ui.press("id:copy-use");
+    ui.app
+        .wait_for("text:There's no git repository in this folder.")
+        .unwrap();
+    retype(
+        &mut ui,
+        "id:copy-path",
+        &base.join("gone").display().to_string(),
+    );
+    ui.press("id:copy-use");
+    ui.app.wait_for("text:/There is no folder at/").unwrap();
+
+    retype(&mut ui, "id:copy-path", &other.display().to_string());
+    ui.press("id:copy-use");
+    ui.app.wait_for("id:copy-use-anyway").unwrap();
+    assert!(Store::load(&ui.store).machine_chosen.is_empty());
+    ui.press("id:copy-use-anyway");
+    ui.app.wait_for_gone("id:copy-folders", PATIENCE).unwrap();
+    let other_text = other.display().to_string();
+    ui.until("the folder is used", move |ws| {
+        let repo = ws.active().unwrap().path;
+        untracked(|| super::machines::known(ws, &repo, "shim"))
+            .copy
+            .as_deref()
+            == Some(other_text.as_str())
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_added_machine_is_edited_in_place_and_looks_in_its_new_folders() {
+    let (_dir, root, copy, machine) = machine_that_misses_the_copy();
+    let elsewhere = copy.parent().unwrap().display().to_string();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:tab-machines");
+    ui.app.wait_for("id:machine-search-folders").unwrap();
+    // Fetched commits stay as a machine is edited: nothing is removed.
+    ui.press("id:machine-search-folders");
+    ui.app.wait_for("text:Edit Shim").unwrap();
+    retype(
+        &mut ui,
+        "id:machine-roots",
+        &format!("~/nowhere, {elsewhere}"),
+    );
+    ui.press("role:button[Save]");
+    ui.app.wait_for_gone("text:Edit Shim", PATIENCE).unwrap();
+    let copy_text = copy.display().to_string();
+    ui.until("the copy is found in the new folders", move |ws| {
+        let repo = ws.active().unwrap().path;
+        untracked(|| super::machines::known(ws, &repo, "shim"))
+            .copy
+            .as_deref()
+            == Some(copy_text.as_str())
+    });
+    let saved = Store::load(&ui.store).machines;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, "shim");
+    assert_eq!(saved[0].roots, ["~/nowhere".to_string(), elsewhere.clone()]);
+
+    // Renamed, it is the same machine.
+    ui.press("id:machine-more");
+    ui.press("id:machine-edit");
+    ui.app.wait_for("text:Edit Shim").unwrap();
+    retype(&mut ui, "id:machine-name", "Box");
+    ui.press("role:button[Save]");
+    ui.app.wait_for_gone("text:Edit Shim", PATIENCE).unwrap();
+    let saved = Store::load(&ui.store).machines;
+    assert_eq!(
+        (saved[0].id.as_str(), saved[0].name.as_str()),
+        ("shim", "Box")
+    );
+    // The page says so at once.
+    ui.app.wait_for("text:Terminal on Box").unwrap();
+
+    // A host that doesn't answer is not kept.
+    ui.press("id:machine-more");
+    ui.press("id:machine-edit");
+    ui.app.wait_for("text:Edit Box").unwrap();
+    retype(&mut ui, "id:machine-host", "offline-host");
+    ui.press("role:button[Save]");
+    ui.app.wait_for("text:/offline/").unwrap();
+    assert_eq!(Store::load(&ui.store).machines[0].target, "shim-host");
+}

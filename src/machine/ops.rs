@@ -351,6 +351,30 @@ exit 0"#,
     Ok(entries)
 }
 
+/// The drives of a Windows machine that can be read (`C:\`, `D:\`); `/`
+/// on any other.
+pub fn drives(machine: &Machine) -> Result<Vec<String>> {
+    if machine.os() != RemoteOs::Windows {
+        return Ok(vec!["/".to_string()]);
+    }
+    let body = format!(
+        r#"$o=[Console]::OpenStandardOutput()
+function W([string]$s){{$b=[Text.Encoding]::UTF8.GetBytes($s);$o.Write($b,0,$b.Length);$o.Flush()}}
+W "{mark}`n"
+foreach($d in [IO.DriveInfo]::GetDrives()){{if($d.IsReady){{W "$($d.Name)`n"}}}}
+exit 0"#,
+        mark = command::MARK,
+    );
+    let line = super::quote::powershell(&body);
+    let out = ssh::check(ssh::run(&machine.target, &line, None, READING)?, &[0])?;
+    let text = String::from_utf8_lossy(command::after_mark(&out)?);
+    Ok(text
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
 const UNIX_READ_FILE: &str = r#"p=$1; max=$2
 [ -f "$p" ] || { echo "No such file" >&2; exit 3; }
 sz=$(wc -c < "$p" 2>/dev/null | tr -d ' \t') || { echo "Could not read file" >&2; exit 1; }

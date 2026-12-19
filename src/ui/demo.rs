@@ -168,6 +168,21 @@ fn step_once(shell: Shell, step: &str) {
                 super::terminal_view::open_on_machine(ws, &id);
             }
         }
+        // `edit-machine 0`, `choose-folder 0`: the first machine's Edit
+        // dialog, or the chooser of the selected repository's folder on it.
+        "edit-machine" | "choose-folder" => {
+            let index = argument.parse().unwrap_or(0);
+            let id = shell
+                .machines
+                .with_untracked(|all| all.get(index).map(|machine| machine.id.clone()));
+            if let Some(id) = id {
+                if name == "edit-machine" {
+                    super::machines::edit_machine(ws, &id, false);
+                } else if let Some(repo) = untracked(|| ws.local_active()) {
+                    super::machines::choose_folder(ws, &id, &repo.path);
+                }
+            }
+        }
         // `terminal-tab local`, `terminal-tab mac`: that session shows.
         "terminal-tab" => ws.terminal.shown.set(match argument {
             "local" | "" => super::terminal_view::SessionKey::LOCAL,

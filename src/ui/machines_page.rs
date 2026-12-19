@@ -283,7 +283,8 @@ pub fn page(ws: Ws) -> AnyElement {
         (
             ws.shell.machines.with(Vec::is_empty),
             ws.local_active().map(|repo| repo.path),
-            picked(ws).map(|machine| machine.id),
+            // Edited (renamed, moved), the page is made anew.
+            picked(ws).map(|machine| (machine.id, machine.name, machine.target, machine.roots)),
             ws.machines.inspect.with(Option::is_some),
         )
     });
@@ -293,7 +294,8 @@ pub fn page(ws: Ws) -> AnyElement {
         .bg(c("background"))
         .test_id("machines-page")
         .child(dynamic(move || {
-            let (none, repo, id, inspecting) = shape.get();
+            let (none, repo, picked, inspecting) = shape.get();
+            let id = picked.map(|(id, ..)| id);
             if none {
                 return untracked(|| setup(ws)).into_element();
             }
@@ -376,12 +378,43 @@ fn header(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> View {
             }
         };
     let target = machine.target.clone();
+    let (line_id, line_repo) = (id.clone(), repo.to_path_buf());
     let copy_line = move || {
         let known = known.get();
         let place = match &known.copy {
             Some(copy) => format!("{target}:{copy}"),
             None => target.clone(),
         };
+        let chosen =
+            known.copy.is_some() && machines::chosen_copy(ws, &line_repo, &line_id) == known.copy;
+        // Another folder can be chosen once the copy is known.
+        let change = known.copy.is_some().then(|| {
+            let (id, repo) = (line_id.clone(), line_repo.clone());
+            tip(
+                view()
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(c("hover")))
+                    .cursor(Cursor::Pointer)
+                    .role(AccessibilityRole::Button)
+                    .label("Change Folder")
+                    .test_id("machine-change-folder")
+                    .on_press(move || machines::choose_folder(ws, &id, &repo))
+                    .child(text("Change…").text_size(px(12.0)).text_color(c("primary"))),
+                "Choose another folder for this repository's copy",
+            )
+        });
+        let chosen_chip = chosen.then(|| {
+            tip(
+                text("chosen")
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(c("muted-foreground"))
+                    .test_id("machine-chosen"),
+                "You chose this folder: searches don't change it",
+            )
+        });
         let branch = known.branch().map(|branch| {
             view()
                 .flex_row()
@@ -403,6 +436,8 @@ fn header(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> View {
                     .text_size(px(12.0))
                     .text_color(c("muted-foreground")),
             )
+            .child(chosen_chip)
+            .child(change)
     };
     view()
         .gap_1()
@@ -452,6 +487,7 @@ fn copy_picker(ws: Ws, id: String, known: Memo<Known>) -> AnyElement {
             )
             .child(icon(Icon::ChevronDown, 11.0, c("primary")));
         let id = id.clone();
+        let repo = untracked(|| ws.local_active())?.path;
         Some(tip(
             view().child(dropdown(trigger, move || {
                 let mut entries = vec![Entry::Label("Copies of this repository".into())];
@@ -462,6 +498,23 @@ fn copy_picker(ws: Ws, id: String, known: Memo<Known>) -> AnyElement {
                             machines::pick_copy(ws, &id, picked.clone())
                         })
                         .checked(*copy == shown),
+                    );
+                }
+                entries.push(Entry::Separator);
+                let (chooser, chooser_repo) = (id.clone(), repo.clone());
+                entries.push(
+                    item("Choose Another Folder…", move || {
+                        machines::choose_folder(ws, &chooser, &chooser_repo)
+                    })
+                    .icon(Icon::FolderOpen),
+                );
+                if machines::chosen_copy(ws, &repo, &id).is_some() {
+                    let (forgot, forgot_repo) = (id.clone(), repo.clone());
+                    entries.push(
+                        item("Forget the Chosen Folder", move || {
+                            machines::forget_choice(ws, &forgot, &forgot_repo)
+                        })
+                        .icon(Icon::Undo2),
                     );
                 }
                 entries
@@ -496,7 +549,8 @@ fn blocked(ws: Ws, repo: &Path, machine: &Machine, known: &Known) -> Option<Stri
 
 fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyElement {
     let (repo, machine) = (repo.to_path_buf(), machine.clone());
-    dynamic(move || {
+    let (repo_more, machine_more) = (repo.clone(), machine.clone());
+    let row = dynamic(move || {
         let known = known.get();
         let blocked = blocked(ws, &repo, &machine, &known);
         let name = machine.name.clone();
@@ -590,36 +644,6 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
             machines::probe_machine(ws, &asked, How::FORCED)
         })
         .test_id("machine-refresh");
-        let more_trigger = btn(Tone::Ghost, Size::Small, Some(Icon::Ellipsis), None, || {})
-            .label("More")
-            .test_id("machine-more");
-        let (fetched, looked, removed) = (id.clone(), id.clone(), id.clone());
-        let can_fetch = blocked.is_none();
-        let more = tip(
-            view().child(dropdown(more_trigger, move || {
-                vec![
-                    item("Fetch Only", {
-                        let id = fetched.clone();
-                        move || machines::fetch_only(ws, id.clone())
-                    })
-                    .icon(Icon::RefreshCw)
-                    .disabled(!can_fetch),
-                    item("Look for the Repository Again", {
-                        let id = looked.clone();
-                        move || machines::look_again(ws, &id)
-                    })
-                    .icon(Icon::Search),
-                    Entry::Separator,
-                    item("Remove Machine…", {
-                        let id = removed.clone();
-                        move || machines::remove(ws, id.clone())
-                    })
-                    .icon(Icon::Trash)
-                    .id("machine-remove"),
-                ]
-            })),
-            "More",
-        );
         Some(
             view()
                 .flex_row()
@@ -631,10 +655,83 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
                 .child(push)
                 .child(terminal)
                 .child(view().flex_1())
-                .child(refresh)
-                .child(more),
+                .child(refresh),
         )
-    })
+    });
+    // Made once, not with the row: a read ending while the menu is open
+    // would close it.
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(view().flex_1().child(row))
+        .child(more_menu(ws, repo_more, machine_more))
+        .into_element()
+}
+
+/// The ⋯ menu of the machine's page, its entries made as it opens.
+fn more_menu(ws: Ws, repo: PathBuf, machine: Machine) -> View {
+    let id = machine.id.clone();
+    let more_trigger = btn(Tone::Ghost, Size::Small, Some(Icon::Ellipsis), None, || {})
+        .label("More")
+        .test_id("machine-more");
+    let (fetched, looked, removed) = (id.clone(), id.clone(), id.clone());
+    let (menu_id, menu_repo) = (id.clone(), repo.clone());
+    let repo_name = crate::app::display_name(&repo);
+    tip(
+        view().child(dropdown(more_trigger, move || {
+            let (id, repo) = (menu_id.clone(), menu_repo.clone());
+            let known = untracked(|| machines::known(ws, &repo, &id));
+            let can_fetch = untracked(|| blocked(ws, &repo, &machine, &known)).is_none();
+            let chosen = machines::chosen_copy(ws, &repo, &id).is_some();
+            let mut entries = vec![
+                item("Fetch Only", {
+                    let id = fetched.clone();
+                    move || machines::fetch_only(ws, id.clone())
+                })
+                .icon(Icon::RefreshCw)
+                .disabled(!can_fetch),
+                item("Look for the Repository Again", {
+                    let id = looked.clone();
+                    move || machines::look_again(ws, &id)
+                })
+                .icon(Icon::Search),
+                item(format!("Choose {repo_name}'s Folder…"), {
+                    let (id, repo) = (id.clone(), repo.clone());
+                    move || machines::choose_folder(ws, &id, &repo)
+                })
+                .icon(Icon::FolderOpen)
+                .id("machine-menu-choose-folder"),
+            ];
+            if chosen {
+                entries.push(
+                    item("Forget the Chosen Folder", {
+                        let (id, repo) = (id.clone(), repo.clone());
+                        move || machines::forget_choice(ws, &id, &repo)
+                    })
+                    .icon(Icon::Undo2)
+                    .id("machine-menu-forget-folder"),
+                );
+            }
+            entries.extend([
+                Entry::Separator,
+                item("Edit Machine…", {
+                    let id = id.clone();
+                    move || machines::edit_machine(ws, &id, false)
+                })
+                .icon(Icon::Pencil)
+                .id("machine-edit"),
+                item("Remove Machine…", {
+                    let id = removed.clone();
+                    move || machines::remove(ws, id.clone())
+                })
+                .icon(Icon::Trash)
+                .id("machine-remove"),
+            ]);
+            entries
+        })),
+        "More",
+    )
 }
 
 /// A calm box over the page: the machine is offline, refused us, or has no
@@ -783,36 +880,76 @@ fn banner(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyElem
             }
             _ => {}
         }
+        let choose = {
+            let (id, repo) = (id.clone(), repo.clone());
+            move || {
+                let (id, repo) = (id.clone(), repo.clone());
+                btn(
+                    Tone::Secondary,
+                    Size::Tiny,
+                    Some(Icon::FolderOpen),
+                    Some("Choose Folder…".into()),
+                    move || machines::choose_folder(ws, &id, &repo),
+                )
+                .test_id("machine-choose-folder")
+            }
+        };
         if known.not_there() {
-            let roots = machine.search_roots();
-            let where_ = if roots.is_empty() {
-                "its home folder".to_string()
-            } else {
-                roots.join(", ")
-            };
+            let where_ = searched_words(&machine, known.searched.as_deref());
             let repo_name = crate::app::display_name(&repo);
+            let edited = id.clone();
             return Some(note_box(
                 Icon::SearchX,
                 "muted-foreground",
                 format!("Not on {name}"),
                 Some(format!(
-                    "No copy of {repo_name} was found in {where_} on {name}: none has the same remote or first commit."
+                    "No copy of {repo_name} was found in {where_}: none has the same remote or \
+                     first commit. If it is somewhere else on {name}, choose its folder, or add \
+                     the folder it is in to the folders searched."
                 )),
                 None,
-                view().child(look_again()),
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(choose())
+                    .child(
+                        btn(
+                            Tone::Secondary,
+                            Size::Tiny,
+                            Some(Icon::Search),
+                            Some("Search Other Folders…".into()),
+                            move || machines::edit_machine(ws, &edited, true),
+                        )
+                        .test_id("machine-search-folders"),
+                    )
+                    .child(look_again()),
             ));
         }
         if let Some(err) = known.error.clone() {
             let (title, detail) = machines::explain(&machine, &err, known.copy.as_deref());
-            let removed = id.clone();
             let buttons = if err.kind == ErrorKind::NoRepository {
-                view().flex_row().gap_1p5().child(look_again()).child(btn(
-                    Tone::DangerOutline,
+                // A folder chosen that is gone is forgotten as the
+                // repository is looked for again.
+                let chosen = known.copy.as_ref().is_some_and(|copy| {
+                    machines::chosen_copy(ws, &repo, &id).as_ref() == Some(copy)
+                });
+                let (forgot, forgot_repo) = (id.clone(), repo.clone());
+                let again = btn(
+                    Tone::Secondary,
                     Size::Tiny,
-                    Some(Icon::Trash),
-                    Some("Remove Machine…".into()),
-                    move || machines::remove(ws, removed.clone()),
-                ))
+                    Some(Icon::Search),
+                    Some("Look Again".into()),
+                    move || {
+                        if chosen {
+                            machines::forget_choice(ws, &forgot, &forgot_repo);
+                        } else {
+                            machines::look_again(ws, &forgot);
+                        }
+                    },
+                )
+                .test_id("machine-look-again");
+                view().flex_row().gap_1p5().child(choose()).child(again)
             } else {
                 view().child(retry())
             };
@@ -827,6 +964,29 @@ fn banner(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyElem
         }
         None
     })
+}
+
+/// Where a search looked on `machine`, as words: the folders it named
+/// (`searched`), else the ones it is set to look in.
+fn searched_words(machine: &Machine, searched: Option<&[String]>) -> String {
+    let name = &machine.name;
+    let folders = match searched {
+        Some(folders) if !folders.is_empty() => folders.to_vec(),
+        _ if !machine.roots.is_empty() => machine.roots.clone(),
+        _ => {
+            return if machine.os() == crate::machine::RemoteOs::Windows {
+                format!("{name}'s home folder and drives")
+            } else {
+                format!("{name}'s home folder")
+            };
+        }
+    };
+    let listed = match folders.as_slice() {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    format!("{listed} on {name}")
 }
 
 /// A tinted box with an icon, a title, what to do, the raw message behind

@@ -57,6 +57,9 @@ pub struct Store {
     /// Where each machine (by id) has its copies of each repository here
     /// (by path), as found there, so reopening needs no new search.
     pub machine_repos: HashMap<String, HashMap<PathBuf, Vec<String>>>,
+    /// The copy of each repository here (by path) the user chose on each
+    /// machine (by id): it is the one shown, whatever a search finds.
+    pub machine_chosen: HashMap<String, HashMap<PathBuf, String>>,
     /// What each machine (by id) had waiting for each repository here (by
     /// path), as last read.
     pub machine_waiting: HashMap<String, HashMap<PathBuf, Waiting>>,
@@ -78,6 +81,7 @@ impl Default for Store {
             machines: Vec::new(),
             machine_seen: HashMap::new(),
             machine_repos: HashMap::new(),
+            machine_chosen: HashMap::new(),
             machine_waiting: HashMap::new(),
         }
     }
@@ -148,6 +152,10 @@ impl Store {
         for copies in self.machine_repos.values_mut() {
             copies.retain(|repo, _| !repo.starts_with(project));
         }
+        for chosen in self.machine_chosen.values_mut() {
+            chosen.retain(|repo, _| !repo.starts_with(project));
+        }
+        self.machine_chosen.retain(|_, chosen| !chosen.is_empty());
         for waiting in self.machine_waiting.values_mut() {
             waiting.retain(|repo, _| !repo.starts_with(project));
         }
@@ -181,6 +189,7 @@ impl Store {
         self.machines.retain(|machine| machine.id != id);
         self.machine_seen.remove(id);
         self.machine_repos.remove(id);
+        self.machine_chosen.remove(id);
         self.machine_waiting.remove(id);
     }
 
@@ -189,13 +198,60 @@ impl Store {
         self.machine_seen.insert(id.to_string(), at);
     }
 
-    /// Where machine `id` has its copies of the repository at `repo`, as
-    /// last found; `None` when it was never looked for there.
-    pub fn machine_copies(&self, id: &str, repo: &Path) -> Option<&[String]> {
-        self.machine_repos
+    /// Where machine `id` has its copies of the repository at `repo`: the
+    /// one the user chose first, then those last found; `None` when none
+    /// was chosen and it was never looked for there.
+    pub fn machine_copies(&self, id: &str, repo: &Path) -> Option<Vec<String>> {
+        let found = self
+            .machine_repos
             .get(id)
-            .and_then(|copies| copies.get(repo))
-            .map(Vec::as_slice)
+            .and_then(|copies| copies.get(repo));
+        let chosen = self.chosen_copy(id, repo);
+        if found.is_none() && chosen.is_none() {
+            return None;
+        }
+        let mut copies: Vec<String> = chosen.map(str::to_string).into_iter().collect();
+        for copy in found.into_iter().flatten() {
+            if !copies.contains(copy) {
+                copies.push(copy.clone());
+            }
+        }
+        Some(copies)
+    }
+
+    /// The copy of the repository at `repo` the user chose on machine `id`.
+    pub fn chosen_copy(&self, id: &str, repo: &Path) -> Option<&str> {
+        self.machine_chosen
+            .get(id)
+            .and_then(|chosen| chosen.get(repo))
+            .map(String::as_str)
+    }
+
+    /// Remembers `copy` as the one the user chose on machine `id` for the
+    /// repository at `repo`; `None` forgets the choice.
+    pub fn set_chosen_copy(&mut self, id: &str, repo: &Path, copy: Option<String>) {
+        match copy {
+            Some(copy) => {
+                self.machine_chosen
+                    .entry(id.to_string())
+                    .or_default()
+                    .insert(repo.to_path_buf(), copy);
+            }
+            None => {
+                if let Some(all) = self.machine_chosen.get_mut(id) {
+                    all.remove(repo);
+                    if all.is_empty() {
+                        self.machine_chosen.remove(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forgets the copies found on machine `id`, for every repository (its
+    /// search folders changed); those the user chose stay.
+    pub fn forget_found_copies(&mut self, id: &str) {
+        self.machine_repos.remove(id);
     }
 
     /// Remembers where machine `id` has its copies of the repository at
@@ -344,13 +400,35 @@ mod tests {
         assert_eq!(back, store);
         assert_eq!(
             back.machine_copies(&mac, Path::new("/p/app")),
-            Some(&["/Users/me/app".to_string()][..])
+            Some(vec!["/Users/me/app".to_string()])
         );
         assert_eq!(
             back.machine_copies(&other, Path::new("/q/lib")),
-            Some(&[][..])
+            Some(Vec::new())
         );
         assert_eq!(back.machine_copies(&mac, Path::new("/q/lib")), None);
+
+        // A copy the user chose comes first, found or not, and stays when
+        // the found ones are forgotten.
+        store.set_chosen_copy(&mac, Path::new("/p/app"), Some("/Volumes/D/app".into()));
+        store.set_chosen_copy(&mac, Path::new("/q/lib"), Some("/srv/lib".into()));
+        assert_eq!(
+            store.machine_copies(&mac, Path::new("/p/app")),
+            Some(vec![
+                "/Volumes/D/app".to_string(),
+                "/Users/me/app".to_string()
+            ])
+        );
+        store.forget_found_copies(&mac);
+        assert_eq!(
+            store.machine_copies(&mac, Path::new("/p/app")),
+            Some(vec!["/Volumes/D/app".to_string()])
+        );
+        store.save(&path).unwrap();
+        assert_eq!(Store::load(&path), store);
+        store.set_chosen_copy(&mac, Path::new("/q/lib"), None);
+        assert_eq!(store.chosen_copy(&mac, Path::new("/q/lib")), None);
+        store.set_machine_copies(&mac, Path::new("/p/app"), vec!["/Users/me/app".into()]);
 
         let waiting = Waiting {
             incoming: 3,
@@ -377,6 +455,7 @@ mod tests {
         // and what they had waiting.
         store.forget(Path::new("/p"));
         assert_eq!(store.machine_copies(&mac, Path::new("/p/app")), None);
+        assert!(store.machine_chosen.is_empty());
         assert!(!store.machine_waiting.contains_key(&mac));
         store.remove_machine(&other);
         assert_eq!(store.machines.len(), 1);

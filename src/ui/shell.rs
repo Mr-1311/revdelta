@@ -64,6 +64,9 @@ pub struct Shell {
     /// What each machine (by id) had waiting for each repository, as last
     /// read: the New Tab page's badges.
     pub machine_waiting: Signal<HashMap<String, HashMap<PathBuf, Waiting>>>,
+    /// The copy of each repository the user chose on each machine, as the
+    /// store keeps them.
+    pub machine_chosen: Signal<HashMap<String, HashMap<PathBuf, String>>>,
     /// Window-wide reachability of each machine (by id), shared across all
     /// open project tabs so an offline machine does not time out per tab.
     pub machine_reach: Signal<HashMap<String, super::machines::Reach>>,
@@ -93,6 +96,7 @@ impl Shell {
             machines: signal(store.machines.clone()),
             machine_seen: signal(store.machine_seen.clone()),
             machine_waiting: signal(store.machine_waiting.clone()),
+            machine_chosen: signal(store.machine_chosen.clone()),
             machine_reach: signal(HashMap::new()),
             machine_offline_at: stored(HashMap::new()),
             focused: signal(true),
@@ -178,6 +182,10 @@ impl Shell {
             .with_untracked(|known| *known != waiting)
         {
             self.machine_waiting.set(waiting);
+        }
+        let chosen = self.store.with(|store| store.machine_chosen.clone());
+        if self.machine_chosen.with_untracked(|known| *known != chosen) {
+            self.machine_chosen.set(chosen);
         }
     }
 

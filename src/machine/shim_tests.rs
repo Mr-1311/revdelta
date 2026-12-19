@@ -149,7 +149,7 @@ fn finds_a_repositorys_copies_by_url_or_first_commit() {
     run(&notes, &["commit", "-q", "-m", "notes"]).unwrap();
 
     let machine = testing::machine(&[root]);
-    let found = remote::find_repos(&machine).unwrap();
+    let found = remote::find_repos(&machine).unwrap().repos;
     let mut paths: Vec<String> = found.iter().map(|repo| repo.path.clone()).collect();
     paths.sort();
     let expected = |rel: &str| text(&root.join(rel));

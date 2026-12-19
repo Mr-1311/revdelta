@@ -361,6 +361,17 @@ pub enum Dialog {
     MachineAccess {
         id: String,
     },
+    /// Edits an added machine: its name, user and host, and folders.
+    EditMachine {
+        id: String,
+        /// The Folders field takes the keyboard first.
+        folders_first: bool,
+    },
+    /// Chooses the folder of `repo`'s copy on machine `id`.
+    ChooseCopy {
+        id: String,
+        repo: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1426,13 +1437,15 @@ impl Ws {
         } else {
             untracked(|| super::machines::known(self, &local_repo.path, &machine_id).copies)
                 .or_else(|| {
-                    self.shell.read_store(|store| {
-                        store
-                            .machine_copies(&machine_id, &local_repo.path)
-                            .map(<[String]>::to_vec)
-                    })
+                    self.shell
+                        .read_store(|store| store.machine_copies(&machine_id, &local_repo.path))
                 })
         };
+        let chosen = self.shell.read_store(|store| {
+            store
+                .chosen_copy(&machine_id, &local_repo.path)
+                .map(str::to_string)
+        });
         let has_cached_repo = known_copy.as_ref().is_some_and(|c| {
             self.remote_repos
                 .with_untracked(|m| m.contains_key(&(machine_id.clone(), c.clone())))
@@ -1471,17 +1484,18 @@ impl Ws {
                         Err(err) => return (m, None, None, Err(err)),
                     }
                 }
-                let mut searched_copies = None;
-                let copies = match cached_copies {
-                    Some(c) => c,
-                    None => match super::machines::find_copies(&local_path, &m, force_find) {
-                        Ok(c) => {
-                            searched_copies = Some(c.clone());
-                            c
-                        }
-                        Err(err) => return (m, learned, None, Err(err)),
-                    },
+                let located = match super::machines::locate(
+                    &local_path,
+                    &m,
+                    cached_copies,
+                    chosen,
+                    force_find,
+                ) {
+                    Ok(located) => located,
+                    Err(err) => return (m, learned, None, Err(err)),
                 };
+                let copies = located.copies;
+                let searched_copies = located.found.map(|(found, _)| found);
                 // Pick the explicit copy if present (including a linked worktree),
                 // else the first discovered copy.
                 let copy = known_copy

@@ -1368,7 +1368,7 @@ impl Ws {
                     if self.terminal_open.get_untracked() {
                         self.terminal
                             .shown
-                            .set(super::terminal_view::SessionKey::Local);
+                            .set(super::terminal_view::SessionKey::LOCAL);
                     }
                     if self.tab.get_untracked() == Tab::History {
                         self.load_history(false);

@@ -546,7 +546,7 @@ fn terminal_toggles_and_opens_in_the_project() {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let shown =
-            ui.ws(|ws| super::terminal_view::text_of(ws, &super::terminal_view::SessionKey::Local));
+            ui.ws(|ws| super::terminal_view::text_of(ws, &super::terminal_view::SessionKey::LOCAL));
         if shown.contains("rev42delta") {
             break;
         }
@@ -565,7 +565,7 @@ fn terminal_toggles_and_opens_in_the_project() {
     // Laid out at no size while hidden, its lines keep their width.
     ui.app.idle(Duration::from_millis(300)).ok();
     let shown =
-        ui.ws(|ws| super::terminal_view::text_of(ws, &super::terminal_view::SessionKey::Local));
+        ui.ws(|ws| super::terminal_view::text_of(ws, &super::terminal_view::SessionKey::LOCAL));
     assert!(shown.contains("rev42delta"), "{shown}");
 }
 
@@ -4480,11 +4480,11 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
     // The shell here first, once it runs: what is typed before is lost.
     ui.press("label:Terminal");
     ui.until("the shell here runs", |ws| {
-        ws.terminal.running(&SessionKey::Local)
+        ws.terminal.running(&SessionKey::LOCAL)
     });
     ui.type_into("label:Terminal input", "echo here$((1+1))");
     ui.key("enter");
-    until_terminal_shows(&mut ui, SessionKey::Local, "here2");
+    until_terminal_shows(&mut ui, SessionKey::LOCAL, "here2");
 
     // Once the machine's copy is found, its terminal opens in it.
     ui.press("id:tab-machines");
@@ -4496,9 +4496,9 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
     ui.app.wait_for("id:terminal-tab-shim").unwrap();
     assert_eq!(
         ui.ws(|ws| ws.terminal.shown.get_untracked()),
-        SessionKey::Machine("shim".into())
+        SessionKey::on("shim")
     );
-    let remote = SessionKey::Machine("shim".into());
+    let remote = SessionKey::on("shim");
     let running = remote.clone();
     ui.until("its session runs", move |ws| ws.terminal.running(&running));
     // In the copy's folder: said in a few letters, where a long path could
@@ -4516,17 +4516,17 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
     ui.key("enter");
     until_terminal_shows(&mut ui, remote.clone(), "there5");
     // The shell here kept running, with what it showed.
-    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::Local)));
-    until_terminal_shows(&mut ui, SessionKey::Local, "here2");
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::LOCAL)));
+    until_terminal_shows(&mut ui, SessionKey::LOCAL, "here2");
 
     // Opened again, the machine's session is the same one.
     ui.press("id:terminal-tab-local");
     assert_eq!(
         ui.ws(|ws| ws.terminal.shown.get_untracked()),
-        SessionKey::Local
+        SessionKey::LOCAL
     );
     ui.press("id:machine-terminal");
-    assert_eq!(ui.ws(|ws| ws.terminal.remotes.with_untracked(Vec::len)), 1);
+    assert_eq!(ui.ws(|ws| ws.terminal.on_machine(Some("shim")).len()), 1);
     assert_eq!(
         ui.ws(|ws| ws.terminal.shown.get_untracked()),
         remote.clone()
@@ -4552,16 +4552,16 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
         .unwrap();
     assert_eq!(
         ui.ws(|ws| ws.terminal.shown.get_untracked()),
-        SessionKey::Local
+        SessionKey::LOCAL
     );
-    assert!(ui.ws(|ws| ws.terminal.remotes.with_untracked(Vec::is_empty)));
-    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::Local)));
+    assert!(ui.ws(|ws| ws.terminal.on_machine(Some("shim")).is_empty()));
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::LOCAL)));
     // The shell here ending offers to start it again, as before.
     ui.type_into("label:Terminal input", "exit");
     ui.key("enter");
     ui.press("id:terminal-restart");
     ui.until("the shell here runs again", |ws| {
-        ws.terminal.running(&SessionKey::Local)
+        ws.terminal.running(&SessionKey::LOCAL)
     });
 
     // Switching to the machine in the top bar and opening its terminal works too.
@@ -4573,6 +4573,130 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
     ui.press("id:machines-button");
     ui.press("id:machine-menu-terminal-shim");
     ui.app.wait_for("id:terminal-tab-shim").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn more_terminals_open_here_beside_the_first() {
+    use super::terminal_view::SessionKey;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut ui = open(&root);
+    ui.press("label:Terminal");
+    ui.until("the shell here runs", |ws| {
+        ws.terminal.running(&SessionKey::LOCAL)
+    });
+    ui.type_into("label:Terminal input", "echo one$((0+1))");
+    ui.key("enter");
+    until_terminal_shows(&mut ui, SessionKey::LOCAL, "one1");
+    // The first has no ×: it is always there.
+    assert!(!ui.app.shows("id:terminal-close-local"));
+
+    // No machine added: + opens another shell here at once.
+    ui.press("id:terminal-new");
+    ui.app.wait_for("id:terminal-tab-local-2").unwrap();
+    let second = SessionKey::LOCAL.nth(2);
+    assert_eq!(ui.ws(|ws| ws.terminal.shown.get_untracked()), second);
+    let running = second.clone();
+    ui.until("the second shell runs", move |ws| {
+        ws.terminal.running(&running)
+    });
+    ui.type_into("label:Terminal input 2", "echo two$((1+1))");
+    ui.key("enter");
+    until_terminal_shows(&mut ui, second.clone(), "two2");
+    // Each its own: what the second ran isn't in the first.
+    let first = ui.ws(|ws| super::terminal_view::text_of(ws, &SessionKey::LOCAL));
+    assert!(!first.contains("two2"), "{first}");
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::LOCAL)));
+
+    // The keys open a third.
+    ui.shell(|shell| super::shortcuts::Command::NewTerminal.run(shell));
+    ui.app.wait_for("id:terminal-tab-local-3").unwrap();
+    assert_eq!(
+        ui.ws(|ws| ws.terminal.shown.get_untracked()),
+        SessionKey::LOCAL.nth(3)
+    );
+
+    // Closing the one shown shows the tab before it.
+    ui.press("id:terminal-close-local-3");
+    ui.app
+        .wait_for_gone("id:terminal-tab-local-3", PATIENCE)
+        .unwrap();
+    assert_eq!(ui.ws(|ws| ws.terminal.shown.get_untracked()), second);
+    ui.press("id:terminal-close-local-2");
+    ui.app
+        .wait_for_gone("id:terminal-tab-local-2", PATIENCE)
+        .unwrap();
+    assert_eq!(
+        ui.ws(|ws| ws.terminal.shown.get_untracked()),
+        SessionKey::LOCAL
+    );
+    until_terminal_shows(&mut ui, SessionKey::LOCAL, "one1");
+    // A new one takes the lowest number free.
+    ui.press("id:terminal-new");
+    ui.app.wait_for("id:terminal-tab-local-2").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn more_terminals_open_on_a_machine_from_the_plus_menu() {
+    use super::terminal_view::SessionKey;
+    let (_dir, root, copy, machine) = machine_and_copy();
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("label:Terminal");
+    ui.until("the shell here runs", |ws| {
+        ws.terminal.running(&SessionKey::LOCAL)
+    });
+    ui.press("id:tab-machines");
+    ui.until("the copy is found", |ws| {
+        let repo = ws.active().unwrap().path;
+        super::machines::known(ws, &repo, "shim").copy.is_some()
+    });
+
+    // With a machine added, + asks where.
+    ui.press("id:terminal-new");
+    ui.app.wait_for("id:terminal-new-local").unwrap();
+    ui.press("id:terminal-new-shim");
+    ui.app.wait_for("id:terminal-tab-shim").unwrap();
+    ui.press("id:terminal-new");
+    ui.press("id:terminal-new-shim");
+    ui.app.wait_for("id:terminal-tab-shim-2").unwrap();
+    let second = SessionKey::on("shim").nth(2);
+    assert_eq!(ui.ws(|ws| ws.terminal.shown.get_untracked()), second);
+    let running = second.clone();
+    ui.until("the second ssh runs", move |ws| {
+        ws.terminal.running(&running)
+    });
+    // In the copy too.
+    ui.type_into(
+        "label:Terminal input on Shim 2",
+        &format!(
+            "test \"$(pwd -P)\" = '{}' && echo in-$((2+3))-copy",
+            copy.display()
+        ),
+    );
+    ui.key("enter");
+    until_terminal_shows(&mut ui, second.clone(), "in-5-copy");
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::on("shim"))));
+
+    // Opening the machine's terminal from the Machines tab shows the one
+    // shown, not a third.
+    ui.press("id:machine-terminal");
+    assert_eq!(ui.ws(|ws| ws.terminal.on_machine(Some("shim")).len()), 2);
+    assert_eq!(ui.ws(|ws| ws.terminal.shown.get_untracked()), second);
+
+    // And + adds one more here as well.
+    ui.press("id:terminal-new");
+    ui.press("id:terminal-new-local");
+    ui.app.wait_for("id:terminal-tab-local-2").unwrap();
+
+    // Closing the machine's sessions, as removing it does, closes them all.
+    ui.ws(|ws| super::terminal_view::close_on_machine(ws, "shim"));
+    ui.app
+        .wait_for_gone("id:terminal-tab-shim-2", PATIENCE)
+        .unwrap();
+    assert!(ui.ws(|ws| ws.terminal.on_machine(Some("shim")).is_empty()));
+    assert!(ui.ws(|ws| ws.terminal.running(&SessionKey::LOCAL.nth(2))));
 }
 
 #[cfg(unix)]
@@ -4594,7 +4718,7 @@ fn a_machine_that_refuses_the_key_offers_ssh_in_a_terminal() {
     ui.app.wait_for("id:terminal-ended").unwrap();
     until_terminal_shows(
         &mut ui,
-        super::terminal_view::SessionKey::Machine("box".into()),
+        super::terminal_view::SessionKey::on("box"),
         "Permission denied",
     );
 }

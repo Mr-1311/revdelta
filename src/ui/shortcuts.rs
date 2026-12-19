@@ -58,13 +58,15 @@ pub enum Command {
     ClearSelection,
     PickAll,
     ToggleTerminal,
+    /// Opens another terminal session, on the machine the top bar shows.
+    NewTerminal,
     UseSystemAppearance,
     UseLightAppearance,
     UseDarkAppearance,
 }
 
 impl Command {
-    pub const ALL: [Command; 53] = [
+    pub const ALL: [Command; 54] = [
         Command::NewTab,
         Command::CloseTab,
         Command::NextTab,
@@ -115,6 +117,7 @@ impl Command {
         Command::ClearSelection,
         Command::PickAll,
         Command::ToggleTerminal,
+        Command::NewTerminal,
         Command::UseSystemAppearance,
         Command::UseLightAppearance,
         Command::UseDarkAppearance,
@@ -189,6 +192,7 @@ impl Command {
             Command::ClearSelection => "escape",
             Command::PickAll => "mod+a",
             Command::ToggleTerminal => "ctrl+`",
+            Command::NewTerminal => "shift+ctrl+`",
             Command::NewTag
             | Command::UseSystemAppearance
             | Command::UseLightAppearance
@@ -279,6 +283,7 @@ impl Command {
             Command::ClearSelection => "Clear Selection",
             Command::PickAll => "Select All Rows",
             Command::ToggleTerminal => "Toggle Terminal",
+            Command::NewTerminal => "New Terminal",
             Command::UseSystemAppearance => "Match System",
             Command::UseLightAppearance => "Light",
             Command::UseDarkAppearance => "Dark",
@@ -371,6 +376,7 @@ impl Command {
                 }
             }
             Command::ToggleTerminal => ws.toggle_terminal(),
+            Command::NewTerminal => super::terminal_view::new_on_active_machine(ws),
             _ => {}
         }
     }

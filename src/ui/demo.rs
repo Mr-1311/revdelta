@@ -170,9 +170,24 @@ fn step_once(shell: Shell, step: &str) {
         }
         // `terminal-tab local`, `terminal-tab mac`: that session shows.
         "terminal-tab" => ws.terminal.shown.set(match argument {
-            "local" | "" => super::terminal_view::SessionKey::Local,
-            id => super::terminal_view::SessionKey::Machine(id.to_string()),
+            "local" | "" => super::terminal_view::SessionKey::LOCAL,
+            id => super::terminal_view::SessionKey::on(id),
         }),
+        // `new-terminal`, `new-terminal 0`: another session here, or on
+        // the first machine.
+        "new-terminal" => {
+            let id = argument.parse::<usize>().ok().and_then(|index| {
+                shell
+                    .machines
+                    .with_untracked(|all| all.get(index).map(|machine| machine.id.clone()))
+            });
+            // This machine's folder: a machine in a demo is this one.
+            let dir = id
+                .as_ref()
+                .and(project.as_ref())
+                .map(|dir| dir.to_string_lossy().into_owned());
+            super::terminal_view::new_session(ws, id.as_deref(), dir);
+        }
         "file" => {
             if let Some(project) = project {
                 ws.open(Shown::File(project.join(argument)));

@@ -1,9 +1,11 @@
 //! The terminal drawer under the main pane: NSH's terminals, each fed by a
-//! pseudo-terminal. One session is a shell here, in the selected
-//! repository's folder; the others are ssh sessions on the user's other
-//! machines, opened from the Machines tab. Each has a tab in the drawer's
-//! strip, a machine's with its name in a pill, so it is always plain which
-//! machine the keys go to; a hidden session keeps running.
+//! pseudo-terminal. The first session is a shell here, in the project's
+//! folder, and is always there; the drawer's + opens more, here or as ssh
+//! sessions on the user's other machines (which the Machines tab and the
+//! top bar open too), as many on each as the user wants. Each has a tab in
+//! the drawer's strip, a machine's with its name in a pill (`Mac`, `Mac 2`),
+//! so it is always plain which machine the keys go to; a hidden session
+//! keeps running.
 //!
 //! NSH's terminal draws the screen and its scrollback (a list, so the wheel
 //! scrolls it), takes the keyboard (text, arrows, Control letters,
@@ -22,8 +24,12 @@ use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
-use super::kit::{Size as BtnSize, Toggled, Tone, btn, c, icon, icon_button, line, tip, tok};
+use super::kit::{
+    Entry, Size as BtnSize, Toggled, Tone, btn, c, dropdown, icon, icon_button, item, line, tip,
+    tok,
+};
 use super::machines::{self, How, Reach};
+use super::shortcuts::Command;
 use super::state::Ws;
 use crate::app::display_name;
 use crate::machine::ErrorKind;
@@ -36,29 +42,69 @@ const LINE_HEIGHT: f32 = 16.0;
 /// How many lines scrolled off the top are kept.
 const SCROLLBACK: u32 = 10_000;
 
-/// Which session: the shell here, or the one on a machine (by id). A
-/// machine has one session at most: opening it again shows that one.
+/// Which session: the machine it runs on (none for this one) and its
+/// number among that machine's sessions, from 1. The shell here numbered 1
+/// is always there; the others open from the drawer's + menu, the Machines
+/// tab and the top bar.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum SessionKey {
-    Local,
-    Machine(String),
+pub struct SessionKey {
+    /// The machine's id; `None` for this machine.
+    pub machine: Option<String>,
+    pub number: u32,
 }
 
-/// A session on another machine, with a tab of its own in the drawer.
+impl SessionKey {
+    /// The first shell here, the one always there.
+    pub const LOCAL: SessionKey = SessionKey {
+        machine: None,
+        number: 1,
+    };
+
+    /// The first session on machine `id`.
+    pub fn on(id: &str) -> Self {
+        Self {
+            machine: Some(id.to_string()),
+            number: 1,
+        }
+    }
+
+    /// The same machine's session numbered `number`.
+    pub fn nth(mut self, number: u32) -> Self {
+        self.number = number;
+        self
+    }
+
+    /// The first shell here, which can't be closed.
+    fn is_first_here(&self) -> bool {
+        *self == Self::LOCAL
+    }
+
+    /// What its test ids end in: `local`, `mac`, then `local-2`, `mac-2`.
+    fn slug(&self) -> String {
+        let base = self.machine.as_deref().unwrap_or("local");
+        match self.number {
+            1 => base.to_string(),
+            n => format!("{base}-{n}"),
+        }
+    }
+}
+
+/// A session with a tab of its own in the drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Remote {
-    /// The machine's id.
-    pub machine: String,
-    /// The folder it opens in: the machine's copy of the repository; `None`
-    /// for the machine's home, when no copy is known.
+pub struct Opened {
+    pub key: SessionKey,
+    /// The folder a machine's session opens in: the machine's copy of the
+    /// repository; `None` for the machine's home, when no copy is known,
+    /// and for a shell here (which starts in the project's folder).
     pub dir: Option<String>,
 }
 
 /// The drawer's sessions, part of a project's [`Ws`]: each tab has its own.
 #[derive(Clone, Copy)]
 pub struct TerminalState {
-    /// The sessions on other machines, in the order they were opened.
-    pub remotes: Signal<Vec<Remote>>,
+    /// The sessions, in the order their tabs show: the first shell here,
+    /// then the others in the order they were opened.
+    pub opened: Signal<Vec<Opened>>,
     /// The session the drawer shows.
     pub shown: Signal<SessionKey>,
     /// The sessions made, so one can be found by its key.
@@ -71,8 +117,11 @@ pub struct TerminalState {
 impl TerminalState {
     pub fn new() -> Self {
         Self {
-            remotes: signal(Vec::new()),
-            shown: signal(SessionKey::Local),
+            opened: signal(vec![Opened {
+                key: SessionKey::LOCAL,
+                dir: None,
+            }]),
+            shown: signal(SessionKey::LOCAL),
             live: stored(Vec::new()),
             made: signal(0),
         }
@@ -98,6 +147,37 @@ impl TerminalState {
     pub fn running(self, key: &SessionKey) -> bool {
         self.session(key)
             .is_some_and(|session| session.running.get_untracked())
+    }
+
+    /// Whether session `key` has a tab.
+    pub fn is_open(self, key: &SessionKey) -> bool {
+        self.opened
+            .with_untracked(|all| all.iter().any(|opened| opened.key == *key))
+    }
+
+    /// The sessions on machine `id` (`None`: here), in tab order.
+    pub fn on_machine(self, id: Option<&str>) -> Vec<SessionKey> {
+        self.opened.with_untracked(|all| {
+            all.iter()
+                .filter(|opened| opened.key.machine.as_deref() == id)
+                .map(|opened| opened.key.clone())
+                .collect()
+        })
+    }
+
+    /// The folder session `key` opens in (tracked).
+    fn dir_of(self, key: &SessionKey) -> Option<String> {
+        self.opened.with(|all| {
+            all.iter()
+                .find(|opened| opened.key == *key)
+                .and_then(|opened| opened.dir.clone())
+        })
+    }
+
+    /// The next free number on machine `id`.
+    fn next_number(self, id: Option<&str>) -> u32 {
+        let taken: Vec<u32> = self.on_machine(id).iter().map(|key| key.number).collect();
+        (1..).find(|n| !taken.contains(n)).unwrap_or(1)
     }
 
     /// Whether one of the sessions has the keyboard.
@@ -136,7 +216,7 @@ impl Default for TerminalState {
 /// beside the shell here, which keeps running. The ssh is interactive: a
 /// password or a new host key is asked in the terminal, for the user to
 /// answer. A machine's session that is open already shows again, started
-/// anew if it had ended.
+/// anew if it had ended: the one shown, else its first.
 pub fn open_on_machine(ws: Ws, id: &str) {
     open_on_machine_in(ws, id, copy_of(ws, id));
 }
@@ -147,24 +227,23 @@ pub fn open_on_machine_in(ws: Ws, id: &str, dir: Option<String>) {
         return;
     }
     let state = ws.terminal;
-    let key = SessionKey::Machine(id.to_string());
-    let opened = state
-        .remotes
-        .with_untracked(|all| all.iter().any(|remote| remote.machine == id));
-    if !opened {
-        state.remotes.update(|all| {
-            all.push(Remote {
-                machine: id.to_string(),
-                dir,
-            })
-        });
-    } else if let Some(session) = state.session(&key)
+    let shown = state.shown.get_untracked();
+    let existing = if shown.machine.as_deref() == Some(id) {
+        Some(shown)
+    } else {
+        state.on_machine(Some(id)).into_iter().next()
+    };
+    let Some(key) = existing else {
+        new_session(ws, Some(id), dir);
+        return;
+    };
+    if let Some(session) = state.session(&key)
         && !session.running.get_untracked()
     {
         // In the copy known now, which may have been found since.
-        state.remotes.update(|all| {
-            if let Some(remote) = all.iter_mut().find(|remote| remote.machine == id) {
-                remote.dir = dir;
+        state.opened.update(|all| {
+            if let Some(opened) = all.iter_mut().find(|opened| opened.key == key) {
+                opened.dir = dir;
             }
         });
         session.start();
@@ -173,12 +252,53 @@ pub fn open_on_machine_in(ws: Ws, id: &str, dir: Option<String>) {
     ws.show_terminal();
 }
 
-/// Closes the session on machine `id`, which hangs its ssh up; the shell
-/// here shows in its place.
-pub fn close_on_machine(ws: Ws, id: &str) {
+/// Opens another session, on machine `id` (`None`: here), beside the
+/// others, and shows it. A machine's opens in `dir`, its home when `None`.
+pub fn new_session(ws: Ws, id: Option<&str>, dir: Option<String>) {
+    if let Some(id) = id
+        && machines::machine_of(ws.shell, id).is_none()
+    {
+        return;
+    }
     let state = ws.terminal;
-    let key = SessionKey::Machine(id.to_string());
-    if let Some(session) = state.session(&key) {
+    let key = SessionKey {
+        machine: id.map(str::to_string),
+        number: state.next_number(id),
+    };
+    state.opened.update(|all| {
+        all.push(Opened {
+            key: key.clone(),
+            dir: if id.is_some() { dir } else { None },
+        })
+    });
+    state.shown.set(key);
+    ws.show_terminal();
+}
+
+/// Another session on the machine the top bar has switched to, else here.
+pub fn new_on_active_machine(ws: Ws) {
+    if ws.project.with_untracked(Option::is_none) {
+        ws.toggle_terminal();
+        return;
+    }
+    match ws.active_machine.get_untracked() {
+        Some(id) => {
+            let dir =
+                untracked(|| ws.active()).map(|repo| repo.path.to_string_lossy().into_owned());
+            new_session(ws, Some(&id), dir);
+        }
+        None => new_session(ws, None, None),
+    }
+}
+
+/// Closes session `key`, which hangs its program up; the tab before it
+/// shows in its place. The first shell here stays.
+pub fn close(ws: Ws, key: &SessionKey) {
+    if key.is_first_here() {
+        return;
+    }
+    let state = ws.terminal;
+    if let Some(session) = state.session(key) {
         // Hung up while the session is whole, and the keyboard taken from
         // it before its view goes.
         session.hang_up();
@@ -186,27 +306,29 @@ pub fn close_on_machine(ws: Ws, id: &str) {
             dismiss_keyboard();
         }
     }
-    if state
-        .shown
-        .with_untracked(|shown| *shown == SessionKey::Machine(id.to_string()))
-    {
-        state.shown.set(SessionKey::Local);
+    if state.shown.with_untracked(|shown| shown == key) {
+        let before = state.opened.with_untracked(|all| {
+            let at = all.iter().position(|opened| opened.key == *key)?;
+            all[..at].last().map(|opened| opened.key.clone())
+        });
+        state.shown.set(before.unwrap_or(SessionKey::LOCAL));
     }
     state
-        .remotes
-        .update(|all| all.retain(|remote| remote.machine != id));
+        .opened
+        .update(|all| all.retain(|opened| opened.key != *key));
+}
+
+/// Closes the sessions on machine `id`, which hangs their ssh up.
+pub fn close_on_machine(ws: Ws, id: &str) {
+    for key in ws.terminal.on_machine(Some(id)) {
+        close(ws, &key);
+    }
 }
 
 /// Shows session `key`, if it is still there.
 fn show(ws: Ws, key: &SessionKey) {
     let state = ws.terminal;
-    let there = match key {
-        SessionKey::Local => true,
-        SessionKey::Machine(id) => state
-            .remotes
-            .with_untracked(|all| all.iter().any(|remote| remote.machine == *id)),
-    };
-    if there && state.shown.with_untracked(|shown| shown != key) {
+    if state.is_open(key) && state.shown.with_untracked(|shown| shown != key) {
         state.shown.set(key.clone());
     }
 }
@@ -264,8 +386,8 @@ struct Session {
     /// The session's owner: the task reading its output lives as long as
     /// the session, not as the Restart button that started it.
     owner: Owner,
-    /// The machine it runs on, by id; none for the shell here.
-    machine: Stored<Option<String>>,
+    /// Which session it is, and so the machine it runs on.
+    key: Stored<SessionKey>,
     /// Where the program starts here: the shell's folder.
     cwd: Stored<PathBuf>,
     pty: Stored<Option<Pty>>,
@@ -286,21 +408,23 @@ impl Session {
         self.view.api::<TerminalApi>()
     }
 
+    /// The machine it runs on, by id; none for a shell here.
+    fn machine(self) -> Option<String> {
+        self.key.with(|key| key.machine.clone())
+    }
+
     /// What the session runs: the shell here, or an interactive ssh to its
     /// machine, in the folder its tab was last opened for.
     fn program(self) -> Result<Program, String> {
-        let Some(id) = self.machine.with(|machine| machine.clone()) else {
+        let Some(id) = self.machine() else {
             return Ok(Program::Shell);
         };
         let Some(machine) = machines::machine_of(self.ws.shell, &id) else {
             return Err("This machine was removed.".to_string());
         };
         crate::machine::ssh::check_target(&machine.target).map_err(|err| err.message)?;
-        let dir = self.ws.terminal.remotes.with_untracked(|all| {
-            all.iter()
-                .find(|remote| remote.machine == id)
-                .and_then(|remote| remote.dir.clone())
-        });
+        let key = self.key.with(|key| key.clone());
+        let dir = untracked(|| self.ws.terminal.dir_of(&key));
         let (program, args) = crate::machine::ssh::terminal_command(&machine, dir.as_deref());
         Ok(Program::Command(program, args))
     }
@@ -331,7 +455,7 @@ impl Session {
         {
             api.reset();
         }
-        let remote = self.machine.with(|machine| machine.is_some());
+        let remote = self.machine().is_some();
         let spawned = self.program().and_then(|program| {
             let cwd = self.cwd.with(|cwd| cwd.clone());
             Pty::spawn(&program, &cwd, columns, lines).map_err(|err| {
@@ -391,7 +515,7 @@ impl Session {
     /// An ssh opened to fix a refused key or an untrusted host key has
     /// ended: the machine is asked again, which may work now.
     fn exited(self) {
-        let Some(id) = self.machine.with(|machine| machine.clone()) else {
+        let Some(id) = self.machine() else {
             return;
         };
         let refused = matches!(
@@ -407,10 +531,7 @@ impl Session {
     /// text typed reach only that one.
     fn visible(self) -> bool {
         let state = self.ws.terminal;
-        let key = match self.machine.with(|machine| machine.clone()) {
-            Some(id) => SessionKey::Machine(id),
-            None => SessionKey::Local,
-        };
+        let key = self.key.with(|key| key.clone());
         self.ws.terminal_open.get_untracked()
             && self.ws.on_screen.get_untracked()
             && state.shown.with_untracked(|shown| *shown == key)
@@ -540,20 +661,11 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
         .min_h(px(0.0))
         .bg(c("terminal-background"))
         .child(strip(ws, &cwd))
-        .child(
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(session_view(ws, SessionKey::Local, cwd))
-                .child(each(
-                    move || state.remotes.get(),
-                    |remote| remote.machine.clone(),
-                    move |remote, _| {
-                        let id = remote.get_untracked().machine;
-                        session_view(ws, SessionKey::Machine(id), here.clone())
-                    },
-                )),
-        )
+        .child(view().flex_1().min_h(px(0.0)).child(each(
+            move || state.opened.get(),
+            |opened| opened.key.clone(),
+            move |opened, _| session_view(ws, opened.get_untracked().key, here.clone()),
+        )))
         .into_element()
 }
 
@@ -562,7 +674,7 @@ pub fn terminal(ws: Ws, cwd: PathBuf) -> AnyElement {
 /// gives it back when it shows again.
 fn follow_focus(ws: Ws) {
     let state = ws.terminal;
-    let was = stored((false, SessionKey::Local));
+    let was = stored((false, SessionKey::LOCAL));
     let had_keyboard = stored(false);
     effect(move || {
         let open = ws.terminal_open.get();
@@ -580,17 +692,19 @@ fn follow_focus(ws: Ws) {
 /// One session's terminal, laid out only while it shows.
 fn session_view(ws: Ws, key: SessionKey, cwd: PathBuf) -> View {
     let state = ws.terminal;
-    let machine = match &key {
-        SessionKey::Local => None,
-        SessionKey::Machine(id) => Some(id.clone()),
-    };
-    let name = machine
-        .as_deref()
-        .map(|id| machines::machine_of(ws.shell, id).map_or_else(|| id.to_string(), |m| m.name));
+    let machine = key.machine.clone();
+    // `Mac`, `Mac 2`: as its tab says.
+    let name = machine.as_deref().map(|id| {
+        let name = machines::machine_of(ws.shell, id).map_or_else(|| id.to_string(), |m| m.name);
+        match key.number {
+            1 => name,
+            n => format!("{name} {n}"),
+        }
+    });
     let session = Session {
         ws,
         owner: Owner::current(),
-        machine: stored(machine.clone()),
+        key: stored(key.clone()),
         cwd: stored(cwd),
         pty: stored(None),
         events: stored(None),
@@ -629,12 +743,15 @@ fn session_view(ws: Ws, key: SessionKey, cwd: PathBuf) -> View {
             .try_with(|live| live.retain(|(made, _)| *made != gone));
         session.hang_up();
     });
-    let (test_id, input_label) = match (&machine, &name) {
-        (Some(id), Some(name)) => (
-            format!("terminal-{id}"),
-            format!("Terminal input on {name}"),
-        ),
-        _ => ("terminal".to_string(), "Terminal input".to_string()),
+    let test_id = if key.is_first_here() {
+        "terminal".to_string()
+    } else {
+        format!("terminal-{}", key.slug())
+    };
+    let input_label = match (&name, key.number) {
+        (Some(name), _) => format!("Terminal input on {name}"),
+        (None, 1) => "Terminal input".to_string(),
+        (None, n) => format!("Terminal input {n}"),
     };
     let shown = key.clone();
     view()
@@ -685,16 +802,12 @@ fn session_view(ws: Ws, key: SessionKey, cwd: PathBuf) -> View {
                 .px_2()
                 .py_1(),
         )
-        .child(
-            machine
-                .zip(name)
-                .map(|(id, name)| ended_bar(session, id, name)),
-        )
+        .child(name.map(|name| ended_bar(session, key.slug(), name)))
 }
 
 /// Under a machine's session once its ssh has exited: that it ended, and
-/// a way to connect again.
-fn ended_bar(session: Session, id: String, name: String) -> AnyElement {
+/// a way to connect again. `slug` ends its Restart's test id.
+fn ended_bar(session: Session, slug: String, name: String) -> AnyElement {
     dynamic(move || {
         session.ended.get().then(|| {
             view()
@@ -726,7 +839,7 @@ fn ended_bar(session: Session, id: String, name: String) -> AnyElement {
                             session.focus();
                         },
                     )
-                    .test_id(&format!("terminal-restart-{id}")),
+                    .test_id(&format!("terminal-restart-{slug}")),
                 )
         })
     })
@@ -743,7 +856,7 @@ fn font_family() -> &'static str {
 }
 
 /// The strip over the sessions: a tab each, the shown one's title, its
-/// Restart once it ended, and Hide.
+/// Restart once a shell here ended, + for another session, and Hide.
 fn strip(ws: Ws, cwd: &std::path::Path) -> View {
     let state = ws.terminal;
     let here = display_name(cwd);
@@ -754,17 +867,12 @@ fn strip(ws: Ws, cwd: &std::path::Path) -> View {
         if let Some(title) = session.and_then(|session| session.title.get()) {
             return title;
         }
-        match shown {
-            SessionKey::Local => title_of_here.clone().into(),
-            SessionKey::Machine(id) => {
-                let target = machines::machine_of(ws.shell, &id)
+        match &shown.machine {
+            None => title_of_here.clone().into(),
+            Some(id) => {
+                let target = machines::machine_of(ws.shell, id)
                     .map_or_else(|| id.clone(), |machine| machine.target);
-                let dir = state.remotes.with(|all| {
-                    all.iter()
-                        .find(|remote| remote.machine == id)
-                        .and_then(|remote| remote.dir.clone())
-                });
-                match dir {
+                match state.dir_of(&shown) {
                     Some(dir) => format!("{target}:{dir}").into(),
                     None => target.into(),
                 }
@@ -790,11 +898,16 @@ fn strip(ws: Ws, cwd: &std::path::Path) -> View {
                 .min_w(px(0.0))
                 .items_center()
                 .gap_1()
-                .child(local_tab(ws, here))
                 .child(each(
-                    move || state.remotes.get(),
-                    |remote| remote.machine.clone(),
-                    move |remote, _| remote_tab(ws, remote.get_untracked().machine),
+                    move || state.opened.get(),
+                    |opened| opened.key.clone(),
+                    move |opened, _| {
+                        let key = opened.get_untracked().key;
+                        match key.machine.clone() {
+                            None => local_tab(ws, key, here.clone()),
+                            Some(id) => remote_tab(ws, key, id),
+                        }
+                    },
                 )),
         )
         .child(
@@ -807,9 +920,10 @@ fn strip(ws: Ws, cwd: &std::path::Path) -> View {
         )
         .child(when(
             move || {
-                state.shown.get() == SessionKey::Local
+                let shown = state.shown.get();
+                shown.machine.is_none()
                     && state
-                        .tracked(&SessionKey::Local)
+                        .tracked(&shown)
                         .is_some_and(|session| !session.running.get())
             },
             move || {
@@ -819,7 +933,7 @@ fn strip(ws: Ws, cwd: &std::path::Path) -> View {
                     Some(Icon::RotateCcw),
                     Some("Restart".into()),
                     move || {
-                        if let Some(session) = state.session(&SessionKey::Local) {
+                        if let Some(session) = state.session(&state.shown.get_untracked()) {
                             session.start();
                             session.focus();
                         }
@@ -828,6 +942,7 @@ fn strip(ws: Ws, cwd: &std::path::Path) -> View {
                 .test_id("terminal-restart")
             },
         ))
+        .child(new_button(ws))
         .child(
             icon_button(
                 Icon::X,
@@ -836,6 +951,81 @@ fn strip(ws: Ws, cwd: &std::path::Path) -> View {
             )
             .test_id("terminal-hide"),
         )
+}
+
+/// The + button for another session: one more shell here, or, once
+/// machines are added, a menu of here and each machine.
+fn new_button(ws: Ws) -> AnyElement {
+    let hint = Command::NewTerminal.hint("New Terminal");
+    dynamic(move || {
+        let machines = ws.shell.machines.get();
+        if machines.is_empty() {
+            return icon_button(Icon::Plus, hint.clone(), move || {
+                new_session(ws, None, None)
+            })
+            .test_id("terminal-new")
+            .into_element();
+        }
+        let trigger = tip(
+            btn(Tone::Ghost, BtnSize::Tiny, Some(Icon::Plus), None, || {})
+                .label("New Terminal")
+                .test_id("terminal-new"),
+            hint.clone(),
+        );
+        view()
+            .flex_none()
+            .child(
+                dropdown(trigger, move || new_entries(ws))
+                    .placement(Placement::Top)
+                    .align(Align::End),
+            )
+            .into_element()
+    })
+    .into_element()
+}
+
+/// The + menu: a new session here, or on each machine, in its copy of
+/// the selected repository (its home when none is known).
+fn new_entries(ws: Ws) -> Vec<Entry> {
+    let here = untracked(|| ws.local_active())
+        .map(|repo| display_name(&repo.path))
+        .or_else(|| ws.project.get_untracked().map(|dir| display_name(&dir)))
+        .unwrap_or_default();
+    let mut entries = vec![
+        Entry::Label("New Terminal".into()),
+        item("This Machine", move || new_session(ws, None, None))
+            .icon(Icon::HardDrive)
+            .id("terminal-new-local")
+            .detail(move || detail(here.clone())),
+        Entry::Separator,
+    ];
+    for machine in ws.shell.machines.get_untracked() {
+        let id = machine.id.clone();
+        let dir = copy_of(ws, &id);
+        let place = dir.as_deref().map_or_else(|| "~".to_string(), folder_name);
+        let open_dir = dir.clone();
+        let open_id = id.clone();
+        entries.push(
+            item(machine.name.clone(), move || {
+                new_session(ws, Some(&open_id), open_dir.clone())
+            })
+            .icon(machines::os_icon(&machine))
+            .keywords(machine.target.clone())
+            .id(format!("terminal-new-{id}"))
+            .detail(move || detail(place.clone())),
+        );
+    }
+    entries
+}
+
+/// A menu row's quiet text at its end.
+fn detail(label: String) -> AnyElement {
+    text(label)
+        .flex_none()
+        .pl_3()
+        .text_size(px(12.0))
+        .text_color(c("muted-foreground"))
+        .into_element()
 }
 
 /// A session's tab: raised, as the terminal under it, while it shows.
@@ -880,76 +1070,10 @@ fn tab(ws: Ws, key: SessionKey) -> View {
         })
 }
 
-/// The tab of the shell here: `local · <repository>`.
-fn local_tab(ws: Ws, here: String) -> View {
-    tab(ws, SessionKey::Local)
-        .pr_2()
-        .label(format!("Terminal here, in {here}"))
-        .test_id("terminal-tab-local")
-        .child(icon(Icon::SquareTerminal, 13.0, c("muted-foreground")))
-        .child(
-            text("local")
-                .flex_none()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c("muted-foreground")),
-        )
-        .child(dot())
-        .child(line(here).text_xs().text_color(c("foreground")))
-}
-
-/// The tab of machine `id`'s session: its system's icon and its name in a
-/// pill, the folder, and × to close it. Dimmed once its ssh ended.
-fn remote_tab(ws: Ws, id: String) -> AnyElement {
-    let state = ws.terminal;
-    let machine = machines::machine_of(ws.shell, &id);
-    let name = machine
-        .as_ref()
-        .map_or_else(|| id.clone(), |machine| machine.name.clone());
-    let which = machine.as_ref().map_or(Icon::Monitor, machines::os_icon);
-    let target = machine
-        .as_ref()
-        .map_or_else(String::new, |machine| machine.target.clone());
-    let key = SessionKey::Machine(id.clone());
-    let ended = {
-        let key = key.clone();
-        move || {
-            state
-                .tracked(&key)
-                .is_some_and(|session| session.ended.get())
-        }
-    };
-    let folder = {
-        let id = id.clone();
-        move || -> SharedString {
-            state
-                .remotes
-                .with(|all| {
-                    all.iter()
-                        .find(|remote| remote.machine == id)
-                        .and_then(|remote| remote.dir.as_deref().map(folder_name))
-                })
-                .unwrap_or_else(|| "~".to_string())
-                .into()
-        }
-    };
-    let hint = {
-        let (id, name) = (id.clone(), name.clone());
-        move || -> SharedString {
-            let dir = state.remotes.with(|all| {
-                all.iter()
-                    .find(|remote| remote.machine == id)
-                    .and_then(|remote| remote.dir.clone())
-            });
-            let place = match dir {
-                Some(dir) => format!("{target}:{dir}"),
-                None => format!("{target}, in its home folder"),
-            };
-            format!("ssh on {name}: {place}").into()
-        }
-    };
-    let closed = id.clone();
-    let close = tip(
+/// × at a tab's end, which closes its session.
+fn close_button(ws: Ws, key: SessionKey, what: String) -> View {
+    let slug = key.slug();
+    tip(
         view()
             .flex_none()
             .size(px(18.0))
@@ -959,35 +1083,129 @@ fn remote_tab(ws: Ws, id: String) -> AnyElement {
             .hover(|s| s.bg(c("hover")))
             .cursor(Cursor::Pointer)
             .role(AccessibilityRole::Button)
-            .label(format!("Close the Session on {name}"))
-            .test_id(&format!("terminal-close-{id}"))
-            .on_press(move || close_on_machine(ws, &closed))
+            .label(format!("Close the {what}"))
+            .test_id(&format!("terminal-close-{slug}"))
+            .on_press(move || close(ws, &key))
             .child(icon(Icon::X, 11.0, c("muted-foreground"))),
-        format!("Close the session on {name}"),
-    );
+        format!("Close the {what}"),
+    )
+}
+
+/// A shell here's tab: `local · <repository>`, `local 2 · <repository>`
+/// with × for each but the first.
+fn local_tab(ws: Ws, key: SessionKey, here: String) -> AnyElement {
+    let state = ws.terminal;
+    let number = key.number;
+    let first = key.is_first_here();
+    let name = if first {
+        "local".to_string()
+    } else {
+        format!("local {number}")
+    };
+    let ended = {
+        let key = key.clone();
+        move || {
+            state
+                .tracked(&key)
+                .is_some_and(|session| !session.running.get())
+        }
+    };
+    let label = if first {
+        format!("Terminal here, in {here}")
+    } else {
+        format!("Terminal {number} here, in {here}")
+    };
+    tab(ws, key.clone())
+        .pr(px(if first { 8.0 } else { 3.0 }))
+        .label(label)
+        .test_id(&format!("terminal-tab-{}", key.slug()))
+        .style_when(move || !first && ended(), |s| s.opacity(0.6))
+        .child(icon(Icon::SquareTerminal, 13.0, c("muted-foreground")))
+        .child(
+            text(name)
+                .flex_none()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c("muted-foreground")),
+        )
+        .child(dot())
+        .child(line(here).text_xs().text_color(c("foreground")))
+        .child((!first).then(|| close_button(ws, key, format!("terminal {number} here"))))
+        .into_element()
+}
+
+/// The tab of a session on machine `id`: its system's icon and its name
+/// in a pill (`mac`, `mac 2`), the folder, and × to close it. Dimmed once
+/// its ssh ended.
+fn remote_tab(ws: Ws, key: SessionKey, id: String) -> AnyElement {
+    let state = ws.terminal;
+    let machine = machines::machine_of(ws.shell, &id);
+    let name = machine
+        .as_ref()
+        .map_or_else(|| id.clone(), |machine| machine.name.clone());
+    let which = machine.as_ref().map_or(Icon::Monitor, machines::os_icon);
+    let target = machine
+        .as_ref()
+        .map_or_else(String::new, |machine| machine.target.clone());
+    let numbered = match key.number {
+        1 => name.clone(),
+        n => format!("{name} {n}"),
+    };
+    let ended = {
+        let key = key.clone();
+        move || {
+            state
+                .tracked(&key)
+                .is_some_and(|session| session.ended.get())
+        }
+    };
+    let folder = {
+        let key = key.clone();
+        move || -> SharedString {
+            state
+                .dir_of(&key)
+                .as_deref()
+                .map_or_else(|| "~".to_string(), folder_name)
+                .into()
+        }
+    };
+    let hint = {
+        let (key, name) = (key.clone(), name.clone());
+        move || -> SharedString {
+            let place = match state.dir_of(&key) {
+                Some(dir) => format!("{target}:{dir}"),
+                None => format!("{target}, in its home folder"),
+            };
+            format!("ssh on {name}: {place}").into()
+        }
+    };
+    let what = match key.number {
+        1 => format!("session on {name}"),
+        n => format!("session {n} on {name}"),
+    };
     let pill = view()
         .flex_none()
         .px_1p5()
         .rounded(px(4.0))
         .bg(move || tok("primary").opacity(0.14))
         .child(
-            text(name.clone())
+            text(numbered.clone())
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c("primary"))
                 .number_of_lines(1),
         );
     super::kit::tip_live(
-        tab(ws, key)
+        tab(ws, key.clone())
             .pr(px(3.0))
-            .label(format!("Terminal on {name}"))
-            .test_id(&format!("terminal-tab-{id}"))
+            .label(format!("Terminal on {numbered}"))
+            .test_id(&format!("terminal-tab-{}", key.slug()))
             .style_when(ended, |s| s.opacity(0.6))
             .child(icon(which, 13.0, c("primary")))
             .child(pill)
             .child(dot())
             .child(line(folder).text_xs().text_color(c("foreground")))
-            .child(close),
+            .child(close_button(ws, key, what)),
         hint,
         Placement::Top,
     )

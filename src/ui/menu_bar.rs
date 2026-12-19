@@ -79,6 +79,7 @@ pub(crate) fn menus(shell: Shell, appearance: Appearance) -> Vec<MenuItem> {
                 item(ToggleWholeFile),
                 sep(),
                 item(ToggleTerminal),
+                item(NewTerminal),
                 sep(),
                 MenuItem::submenu(
                     "Appearance",

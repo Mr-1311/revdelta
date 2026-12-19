@@ -628,14 +628,66 @@ pub(crate) fn error(output: &Output) -> MachineError {
 /// `stderr` without the warnings OpenSSH prints that say nothing of what
 /// went wrong (`** WARNING: connection is not using a post-quantum key
 /// exchange algorithm`).
+/// PowerShell's errors, which it writes as CLIXML when its stderr is a
+/// pipe, come out as the text it would print.
 fn message(stderr: &str) -> String {
-    stderr
-        .lines()
-        .filter(|line| !line.starts_with("** "))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    let mut lines: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        if line.starts_with("** ") || line.trim() == "#< CLIXML" {
+            continue;
+        }
+        if line.trim_start().starts_with("<Objs ") {
+            lines.extend(clixml_errors(line).lines().map(str::to_string));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// The error text in a line of PowerShell's CLIXML (`<S S="Error">…</S>`
+/// records), its escapes undone; progress records are left out.
+fn clixml_errors(xml: &str) -> String {
+    const OPEN: &str = "<S S=\"Error\">";
+    let mut text = String::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len()..];
+        let Some(end) = after.find("</S>") else {
+            break;
+        };
+        text.push_str(&after[..end]);
+        rest = &after[end + 4..];
+    }
+    // `_xHHHH_` stands for a character XML could not hold (line breaks).
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("_x") {
+        out.push_str(&rest[..at]);
+        let code = rest.get(at + 2..at + 6);
+        let decoded = code
+            .filter(|_| rest.get(at + 6..at + 7) == Some("_"))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        match decoded {
+            Some(ch) => {
+                if ch != '\r' {
+                    out.push(ch);
+                }
+                rest = &rest[at + 7..];
+            }
+            None => {
+                out.push_str("_x");
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// What kind of failure an exit code and stderr tell of. ssh itself
@@ -769,6 +821,16 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_errors_read_as_text() {
+        let stderr = "#< CLIXML\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Preparing modules for first use.</AV></PR></MS></Obj><S S=\"Error\">R : Cannot locate the history_x000D__x000A_</S><S S=\"Error\">At line:18 char:111 &amp; more_x000D__x000A_</S></Objs>";
+        assert_eq!(
+            message(stderr),
+            "R : Cannot locate the history\nAt line:18 char:111 & more"
+        );
+        assert_eq!(message("plain\n** WARNING: x\nerror"), "plain\nerror");
+    }
 
     #[test]
     fn failures_are_told_apart_by_ssh_and_git_messages() {

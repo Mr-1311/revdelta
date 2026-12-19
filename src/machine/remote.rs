@@ -215,14 +215,16 @@ exit 0
 /// [`UNIX_FIND`] for Windows: `$roots` is set before it. A folder that
 /// cannot be read is passed over, not the end of the search (the script
 /// stops at any error otherwise), and the profile's own heavy folders are
-/// skipped only where the search starts there.
+/// skipped only where the search starts there. A function's name must not
+/// be one of PowerShell's aliases, which come first (`r` runs
+/// `Invoke-History`, `h` `Get-History`).
 fn windows_find() -> String {
     format!(
         r#"if(-not $roots){{$roots=@($env:USERPROFILE)}}
 $skip=@('node_modules','target','vendor','dist','build')
 $top=@('AppData','Music','Pictures','Videos')
-function R([string]$d){{W "R`t$d`n";foreach($l in ((C {urls} $d) -split "`n")){{$k,$u=$l.Trim().Split(' ',2);if($u){{W "U`t$u`n"}}}};foreach($l in ((C {roots} $d) -split "`n")){{if($l.Trim()){{W "C`t$($l.Trim())`n"}}}}}}
-function F([string]$d,[int]$n){{if(Test-Path -LiteralPath (Join-Path $d '.git') -ErrorAction SilentlyContinue){{R $d;return}};if($n -ge 3){{return}};foreach($c in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue)){{if($c.Name.StartsWith('.') -or $skip -contains $c.Name -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($n -eq 0 -and $t -contains $c.Name)){{continue}};F $c.FullName ($n+1)}}}}
+function Found([string]$d){{W "R`t$d`n";foreach($l in ((C {urls} $d) -split "`n")){{$k,$u=$l.Trim().Split(' ',2);if($u){{W "U`t$u`n"}}}};foreach($l in ((C {roots} $d) -split "`n")){{if($l.Trim()){{W "C`t$($l.Trim())`n"}}}}}}
+function F([string]$d,[int]$n){{if(Test-Path -LiteralPath (Join-Path $d '.git') -ErrorAction SilentlyContinue){{Found $d;return}};if($n -ge 3){{return}};foreach($c in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue)){{if($c.Name.StartsWith('.') -or $skip -contains $c.Name -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($n -eq 0 -and $t -contains $c.Name)){{continue}};F $c.FullName ($n+1)}}}}
 foreach($r in $roots){{if($r -eq '~'){{$r=$env:USERPROFILE}}elseif($r.StartsWith('~/') -or $r.StartsWith('~\')){{$r=Join-Path $env:USERPROFILE $r.Substring(2)}}
 $t=if($r.TrimEnd('\','/') -eq $env:USERPROFILE.TrimEnd('\')){{$top}}else{{@()}}
 if(Test-Path -LiteralPath $r -PathType Container -ErrorAction SilentlyContinue){{F $r 0}}}}

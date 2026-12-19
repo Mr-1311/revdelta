@@ -2,6 +2,7 @@
 //! colors from the theme, icons, buttons, rows, menus, dialogs and toasts.
 //! `nsh_base` gives their behavior; the look is drawn here.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -828,7 +829,7 @@ pub fn menu_rows(entries: Vec<Entry>) -> Vec<AnyElement> {
     let checks = has_checks(&entries);
     entries
         .into_iter()
-        .map(|entry| menu_row(entry, checks, None))
+        .map(|entry| menu_row(entry, checks))
         .collect()
 }
 
@@ -840,8 +841,20 @@ fn has_checks(entries: &[Entry]) -> bool {
 }
 
 /// An item's row: its check mark's room when `checks`, its icon, label
-/// and detail.
+/// and detail, tinted while the pointer is on it.
 fn item_row(
+    which: Option<Icon>,
+    label: SharedString,
+    checked: bool,
+    checks: bool,
+    disabled: bool,
+    detail: Option<Detail>,
+) -> View {
+    item_look(which, label, checked, checks, disabled, detail).hover(|s| s.bg(c("accent")))
+}
+
+/// [`item_row`] without its tint.
+fn item_look(
     which: Option<Icon>,
     label: SharedString,
     checked: bool,
@@ -857,7 +870,6 @@ fn item_row(
         .px_2()
         .rounded(px(5.0))
         .opacity(if disabled { 0.45 } else { 1.0 })
-        .hover(|s| s.bg(c("accent")))
         .child(checks.then(|| {
             view()
                 .w(px(14.0))
@@ -873,8 +885,54 @@ fn item_row(
         .child(detail.map(|make| make()))
 }
 
-/// The row of `entry`; with `lit`, tinted while the keyboard is on it.
-fn menu_row(entry: Entry, checks: bool, lit: Option<Rc<dyn Fn() -> bool>>) -> AnyElement {
+/// Row `ix` of a filtered menu's items, the item `entry`: tinted while
+/// `lit` is on it, which the pointer moving over it moves (`pointed`
+/// says so). Not an NSH menu item: the pointer moving over one gives it
+/// the keyboard focus, and the focus scrolls it into view, so resting
+/// the pointer on a row the list cuts off scrolled the list (on Linux,
+/// to its end, each row it scrolled under the pointer taking the focus
+/// in turn).
+fn pick_row(
+    entry: Entry,
+    checks: bool,
+    ix: usize,
+    lit: Signal<usize>,
+    pointed: Rc<Cell<bool>>,
+    open: Signal<bool>,
+) -> AnyElement {
+    let Entry::Item {
+        label,
+        icon,
+        checked,
+        run,
+        detail,
+        id,
+        ..
+    } = entry
+    else {
+        return menu_row(entry, checks);
+    };
+    let mut row = item_look(icon, label, checked, checks, false, detail)
+        .style_when(move || lit.get() == ix, |s| s.bg(c("accent")))
+        .role(AccessibilityRole::Menuitem)
+        .on_mouse_move(move |_: &MouseEvent| {
+            pointed.set(true);
+            if lit.get_untracked() != ix {
+                lit.set(ix);
+            }
+        })
+        .on_press(move || {
+            open.set(false);
+            run();
+        });
+    if let Some(id) = id {
+        row = row.test_id(&id);
+    }
+    row.into_element()
+}
+
+/// The row of `entry`.
+fn menu_row(entry: Entry, checks: bool) -> AnyElement {
     match entry {
         Entry::Item {
             label,
@@ -889,9 +947,6 @@ fn menu_row(entry: Entry, checks: bool, lit: Option<Rc<dyn Fn() -> bool>>) -> An
             let mut row = item_row(icon, label, checked, checks, disabled, detail);
             if let Some(id) = id {
                 row = row.test_id(&id);
-            }
-            if let Some(lit) = lit {
-                row = row.style_when(move || lit(), |s| s.bg(c("accent")));
             }
             menu_item()
                 .disabled(disabled)
@@ -1034,6 +1089,10 @@ fn filter_body(
     }
     let query = signal(String::new());
     let lit = signal(start_row(&first));
+    // Whether the pointer, not the keys, moved `lit` last: a row the
+    // pointer is on shows already, and scrolling it would move the list
+    // under the pointer.
+    let pointed = Rc::new(Cell::new(false));
     let matching = {
         let items = items.clone();
         move || -> Vec<Entry> {
@@ -1073,9 +1132,13 @@ fn filter_body(
     let field = input()
         .element_ref(&field_ref)
         .value(move || query.get())
-        .on_change(move |text_: &str| {
-            query.set(text_.to_owned());
-            lit.set(0);
+        .on_change({
+            let pointed = pointed.clone();
+            move |text_: &str| {
+                query.set(text_.to_owned());
+                pointed.set(false);
+                lit.set(0);
+            }
         })
         .on_focus(move |_: &()| focused.set(true))
         .on_blur(move |_: &()| focused.set(false))
@@ -1093,9 +1156,11 @@ fn filter_body(
         .border_color(c("input"))
         .bg(c("background"))
         .focus(|s| s.border_color(c("ring")));
+    let keys_pointed = pointed.clone();
     let keys = dynamic(move || {
         let count_left = count_left.clone();
         let picked = picked.clone();
+        let pointed = keys_pointed.clone();
         focused.get().then(move || {
             let options = KeyOptions {
                 when: When::Always,
@@ -1108,6 +1173,7 @@ fn filter_body(
                     return;
                 }
                 let at = lit.get_untracked().min(count - 1);
+                pointed.set(false);
                 lit.set(if forward {
                     (at + 1) % count
                 } else {
@@ -1141,8 +1207,9 @@ fn filter_body(
                     let ix = at;
                     at += 1;
                     let row_ref = element_ref();
+                    let by_pointer = pointed.clone();
                     effect(move || {
-                        if lit.get() == ix {
+                        if lit.get() == ix && !by_pointer.get() {
                             row_ref.reveal(
                                 nsh_core::RevealOptions::default()
                                     .vertical(nsh_core::ScrollAlignment::Nearest)
@@ -1150,17 +1217,16 @@ fn filter_body(
                             );
                         }
                     });
-                    let lit: Rc<dyn Fn() -> bool> = Rc::new(move || lit.get() == ix);
                     rows.push(
                         view()
                             .element_ref(&row_ref)
-                            .child(menu_row(entry, checks, Some(lit)))
+                            .child(pick_row(entry, checks, ix, lit, pointed.clone(), open))
                             .into_element(),
                     );
                 }
                 // A heading says nothing of a filtered list.
                 Entry::Label(_) if filtering => {}
-                _ => rows.push(menu_row(entry, checks, None)),
+                _ => rows.push(menu_row(entry, checks)),
             }
         }
         if at == 0 {

@@ -3332,6 +3332,38 @@ fn the_branch_menu_filters_too() {
 }
 
 #[test]
+fn the_pointer_moves_a_filtered_menus_light_and_a_click_picks() {
+    let dir = repo();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "a.txt", "one\n");
+    commit_all(&root, "init");
+    for n in 1..=8 {
+        git::run(&root, &["branch", &format!("feature-{n}")]).unwrap();
+    }
+    let mut ui = open(&root);
+    // The keys go on from the row the pointer moved over, the field
+    // keeping the focus.
+    ui.key("shift+mod+b");
+    ui.app.wait_for("id:branch-item-feature-5").unwrap();
+    ui.app.hover("id:branch-item-feature-5").unwrap();
+    ui.key("down");
+    ui.key("enter");
+    ui.until("feature-6 is checked out", |ws| {
+        ws.repos
+            .with(|r| r[0].status.branch.as_deref() == Some("feature-6"))
+    });
+    ui.app.wait_for_gone("id:branch-filter", PATIENCE).unwrap();
+    // A click picks the row and closes the menu.
+    ui.key("shift+mod+b");
+    ui.press("id:branch-item-feature-3");
+    ui.until("feature-3 is checked out", |ws| {
+        ws.repos
+            .with(|r| r[0].status.branch.as_deref() == Some("feature-3"))
+    });
+    ui.app.wait_for_gone("id:branch-filter", PATIENCE).unwrap();
+}
+
+#[test]
 fn keys_step_through_the_repositories() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

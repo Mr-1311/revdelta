@@ -462,6 +462,10 @@ fn search_file(path: &Path, pattern: &Regex) -> Vec<LineMatch> {
 
 /// A line cut to fit a row around its first match, with leading space
 /// dropped, and `ranges` moved to match. `…` marks a cut.
+pub(crate) fn preview_line(line: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    preview(line, ranges)
+}
+
 fn preview(line: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
     let indent = line.len() - line.trim_start().len();
     let first = ranges.first().map_or(indent, |range| range.start);

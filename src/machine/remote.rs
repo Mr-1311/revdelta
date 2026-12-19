@@ -4,8 +4,10 @@
 //! and pushing its branch to its own remote ([`push`]). Each is one ssh
 //! call.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::command::{self, ps_args, unix_script, windows_script};
 use super::quote::ps_quote;
@@ -229,6 +231,76 @@ exit 0
         urls = ps_args(&["config", "--get-regexp", r"^remote\..*\.url$"]),
         roots = ps_args(&["rev-list", "--max-parents=0", "HEAD"]),
     )
+}
+
+/// How long a repository scan of a machine is reused across open tabs and
+/// repositories before walking its home folder again.
+const FIND_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type FindKey = (String, Vec<String>);
+
+enum FindEntry {
+    Running,
+    Done(Instant, Vec<RemoteRepo>),
+}
+
+struct FindCache {
+    entries: Mutex<HashMap<FindKey, FindEntry>>,
+    done: Condvar,
+}
+
+static FIND_CACHE: LazyLock<FindCache> = LazyLock::new(|| FindCache {
+    entries: Mutex::new(HashMap::new()),
+    done: Condvar::new(),
+});
+
+/// The repositories under `machine`'s search roots ([`Machine::search_roots`]),
+/// reusing a recent scan (within [`FIND_CACHE_TTL`]) and coalescing
+/// concurrent scans from multiple open tabs or repositories into one SSH call.
+/// Pass `force = true` to bypass the cache (e.g. "Look Again").
+/// Blocking: run on a background thread.
+pub fn find_repos_cached(machine: &Machine, force: bool) -> Result<Vec<RemoteRepo>> {
+    let key: FindKey = (machine.target.clone(), machine.search_roots());
+    if !force {
+        let mut guard = FIND_CACHE
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match guard.get(&key) {
+                Some(FindEntry::Done(at, repos)) if at.elapsed() < FIND_CACHE_TTL => {
+                    return Ok(repos.clone());
+                }
+                Some(FindEntry::Running) => {
+                    guard = FIND_CACHE
+                        .done
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                _ => {
+                    guard.insert(key.clone(), FindEntry::Running);
+                    break;
+                }
+            }
+        }
+    }
+    let result = find_repos(machine);
+    let mut guard = FIND_CACHE
+        .entries
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match &result {
+        Ok(repos) => {
+            guard.insert(key, FindEntry::Done(Instant::now(), repos.clone()));
+        }
+        Err(_) => {
+            if matches!(guard.get(&key), Some(FindEntry::Running)) {
+                guard.remove(&key);
+            }
+        }
+    }
+    FIND_CACHE.done.notify_all();
+    result
 }
 
 /// The repositories under `machine`'s search roots ([`Machine::search_roots`]),
@@ -547,17 +619,75 @@ pub fn diff(
     Ok(String::from_utf8_lossy(command::after_mark(&out)?).into_owned())
 }
 
+pub use super::ops::{
+    DirEntry, count_untracked_lines, delete_paths, in_progress, load_repo, path_exists, read_dir,
+    read_file, read_file_if_exists, read_text, rebase_head_name, search_repo, write_file,
+};
+
 /// Runs git `args` in the copy at `path` on `machine`, returning stdout:
 /// for what the calls above do not cover.
 /// Blocking: run on a background thread.
 pub fn git(machine: &Machine, path: &str, args: &[&str]) -> Result<Vec<u8>> {
+    git_allowing(machine, path, args, &[0], None)
+}
+
+/// Runs git `args` in `path` on `machine`, allowing any exit code in
+/// `ok_codes` and optionally sending `stdin`.
+pub fn git_allowing(
+    machine: &Machine,
+    path: &str,
+    args: &[&str],
+    ok_codes: &[i32],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let output = ssh::run(
         &machine.target,
         &command::git(machine, path, args, &[]),
-        None,
+        stdin,
         READING,
     )?;
-    Ok(command::after_mark(&ssh::check(output, &[0])?)?.to_vec())
+    Ok(command::after_mark(&ssh::check(output, ok_codes)?)?.to_vec())
+}
+
+/// Runs git `args` in `path` on `machine` and streams stdout lines after
+/// [`command::MARK`] to `on_line` (stopping cleanly if `on_line` returns false).
+pub fn git_lines(
+    machine: &Machine,
+    path: &str,
+    args: &[&str],
+    mut on_line: impl FnMut(&str) -> bool,
+) -> Result<()> {
+    let mut saw_mark = false;
+    ssh::run_lines(
+        &machine.target,
+        &command::git(machine, path, args, &[]),
+        FINDING,
+        |line| {
+            if !saw_mark {
+                if line == command::MARK {
+                    saw_mark = true;
+                }
+                return true;
+            }
+            on_line(line)
+        },
+    )
+}
+
+/// Runs a git sync command (`fetch`/`pull`/`push --progress`) in `path` on
+/// `machine`, streaming progress lines from stderr to `on_progress`.
+pub fn git_progress(
+    machine: &Machine,
+    path: &str,
+    args: &[&str],
+    on_progress: impl FnMut(crate::git::Progress),
+) -> Result<()> {
+    ssh::run_progress(
+        &machine.target,
+        &command::git(machine, path, args, &SIGN_IN_ENV),
+        PUSHING,
+        on_progress,
+    )
 }
 
 /// Whether `err` means the machine could not be reached at all.

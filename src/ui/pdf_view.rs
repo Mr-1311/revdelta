@@ -17,7 +17,7 @@ const KEEP: usize = 4;
 /// Space around each page.
 const MARGIN: f32 = 24.0;
 
-pub fn pdf(path: PathBuf) -> AnyElement {
+pub fn pdf(path: PathBuf, remote: Option<crate::machine::Machine>) -> AnyElement {
     let document = stored(None::<Document>);
     let pages = signal(Vec::<(f32, f32)>::new());
     let error = signal(None::<SharedString>);
@@ -31,8 +31,16 @@ pub fn pdf(path: PathBuf) -> AnyElement {
     spawn(async move {
         let read = path.clone();
         let result = blocking(move || {
-            let bytes = std::fs::read(&read)
-                .map_err(|err| format!("Could not read {}: {err}", read.display()))?;
+            let bytes = match remote {
+                Some(machine) => crate::machine::remote::read_file(
+                    &machine,
+                    &read.to_string_lossy(),
+                    64 * 1024 * 1024,
+                )
+                .map_err(|err| err.message)?,
+                None => std::fs::read(&read)
+                    .map_err(|err| format!("Could not read {}: {err}", read.display()))?,
+            };
             Document::open(bytes)
         })
         .await

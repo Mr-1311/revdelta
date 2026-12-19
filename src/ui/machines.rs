@@ -19,7 +19,9 @@ use std::time::Duration;
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
-use super::kit::{Entry, c, choose, confirm, dropdown, icon, item, sub, tell, tip_live, tok};
+use super::kit::{
+    Entry, c, choose, confirm, dropdown, icon, item, line, row_icon, tell, tip_live, tok,
+};
 use super::shell::Shell;
 use super::shortcuts::Command;
 use super::state::{Dialog, SyncKind, Tab, Ws};
@@ -43,6 +45,9 @@ const PROBE_TICKS: u32 = 5;
 /// A machine asked less than this long ago (seconds) is not asked again
 /// unless the user asks.
 const FRESH: i64 = 20;
+/// An offline machine is not automatically probed again across tabs or
+/// repositories for this many seconds (explicit Retry/Refresh bypasses it).
+const OFFLINE_BACKOFF: i64 = 60;
 
 /// Whether a machine answered the last call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,11 +226,11 @@ pub struct MachinesState {
 }
 
 impl MachinesState {
-    pub fn new() -> Self {
+    pub fn new(reach: Signal<HashMap<String, Reach>>) -> Self {
         Self {
             picked: signal(None),
             known: signal(HashMap::new()),
-            reach: signal(HashMap::new()),
+            reach,
             probing: signal(HashSet::new()),
             again: stored(HashMap::new()),
             inspect: signal(None),
@@ -246,7 +251,7 @@ impl MachinesState {
 
 impl Default for MachinesState {
     fn default() -> Self {
-        Self::new()
+        Self::new(signal(HashMap::new()))
     }
 }
 
@@ -295,7 +300,7 @@ pub fn picked(ws: Ws) -> Option<Machine> {
 /// Each machine with commits the selected repository lacks, and how many
 /// (tracked).
 pub fn incoming(ws: Ws) -> Vec<(Machine, u32)> {
-    let Some(repo) = ws.active().map(|repo| repo.path) else {
+    let Some(repo) = ws.local_active().map(|repo| repo.path) else {
         return Vec::new();
     };
     let machines = ws.shell.machines.get();
@@ -311,7 +316,7 @@ pub fn incoming(ws: Ws) -> Vec<(Machine, u32)> {
 /// Whether a machine has commits another repository of the project lacks
 /// than the selected one (tracked).
 pub fn incoming_elsewhere(ws: Ws) -> bool {
-    let chosen = ws.active().map(|repo| repo.path);
+    let chosen = ws.local_active().map(|repo| repo.path);
     let repos: Vec<PathBuf> = ws
         .repos
         .with(|repos| repos.iter().map(|repo| repo.path.clone()).collect());
@@ -487,7 +492,7 @@ pub fn name_from_target(target: &str) -> String {
 pub fn follow(ws: Ws) {
     // Only a change of the path counts: every refresh reads the
     // repositories anew.
-    let repo = computed(move || ws.active().map(|repo| repo.path));
+    let repo = computed(move || ws.local_active().map(|repo| repo.path));
     effect(move || {
         let shown = ws.on_screen.get();
         let repo = repo.get();
@@ -508,6 +513,9 @@ pub fn follow(ws: Ws) {
             && ws.shell.focused.get_untracked()
         {
             probe(ws, How::default());
+            if ws.is_remote_untracked() {
+                ws.refresh_remote(false);
+            }
         }
     });
 }
@@ -516,10 +524,25 @@ pub fn follow(ws: Ws) {
 /// tab that shows again.
 pub fn watch_focus(shell: Shell) {
     let window = nsh_core::element::desktop::current_window();
+    let last_remote = stored(0i64);
     window.on_focus_change(move |focused| {
         shell.focused.set(focused);
         if focused && let Some(ws) = shell.current() {
             probe(ws, How::default());
+            if ws.is_remote_untracked() {
+                let now = machine::now();
+                let should = last_remote.with(|at| {
+                    if now - *at >= FRESH {
+                        *at = now;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if should {
+                    ws.refresh_remote(false);
+                }
+            }
         }
     });
 }
@@ -540,7 +563,7 @@ pub fn probe(ws: Ws, how: How) {
 /// the copy's state, fetches its commits when its HEAD is not here, and
 /// counts the commits each side lacks.
 pub fn probe_machine(ws: Ws, id: &str, how: How) {
-    if let Some(repo) = untracked(|| ws.active()) {
+    if let Some(repo) = untracked(|| ws.local_active()) {
         probe_machine_in(ws, &repo.path, id, how);
     }
 }
@@ -567,7 +590,17 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
         .known
         .with_untracked(|known| known.get(&key).cloned())
         .unwrap_or_default();
-    if !how.force && known.tried_at.is_some_and(|at| machine::now() - at < FRESH) {
+    let now = machine::now();
+    if !how.force && known.tried_at.is_some_and(|at| now - at < FRESH) {
+        return;
+    }
+    if !how.force
+        && ws
+            .shell
+            .machine_offline_at
+            .with(|all| all.get(id).copied())
+            .is_some_and(|at| now - at < OFFLINE_BACKOFF)
+    {
         return;
     }
     let copies = if how.find {
@@ -584,8 +617,9 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
     });
     let path = repo.to_path_buf();
     let asked = copy.clone();
+    let force_find = how.find;
     ws.task(async move {
-        let (learned, result) = blocking(move || read(&path, machine, copies, asked))
+        let (learned, result) = blocking(move || read(&path, machine, copies, asked, force_find))
             .await
             .expect("background work panicked");
         if !forget_if_removed(ws.shell, &key.0, &key.1).await {
@@ -597,7 +631,7 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
         // One asked for meanwhile runs now, if its repository still shows.
         let next = state.again.with(|again| again.remove(&key));
         if let Some(next) = next
-            && untracked(|| ws.active()).is_some_and(|repo| repo.path == key.0)
+            && untracked(|| ws.local_active()).is_some_and(|repo| repo.path == key.0)
         {
             probe_machine(ws, &key.1, next.and(How::FORCED));
         }
@@ -644,6 +678,7 @@ fn read(
     mut machine: Machine,
     copies: Option<Vec<String>>,
     copy: Option<String>,
+    force_find: bool,
 ) -> (Option<remote::Probe>, machine::Result<Read>) {
     let mut learned = None;
     if machine.git.is_none() {
@@ -659,7 +694,7 @@ fn read(
             Err(err) => return (None, Err(err)),
         }
     }
-    (learned, read_copy(repo, &machine, copies, copy))
+    (learned, read_copy(repo, &machine, copies, copy, force_find))
 }
 
 fn git_missing() -> MachineError {
@@ -674,13 +709,14 @@ fn read_copy(
     machine: &Machine,
     copies: Option<Vec<String>>,
     copy: Option<String>,
+    force_find: bool,
 ) -> machine::Result<Read> {
     let mut read = Read::default();
     read.copies = match copies {
         Some(copies) => copies,
         None => {
             read.searched = true;
-            find_copies(repo, machine)?
+            find_copies(repo, machine, force_find)?
         }
     };
     read.copy = copy
@@ -733,8 +769,12 @@ fn read_copy(
 
 /// The copies of `repo` on `machine`, the likeliest main one first: in a
 /// folder of the same name, then the shortest path.
-fn find_copies(repo: &Path, machine: &Machine) -> machine::Result<Vec<String>> {
-    let found = remote::find_repos(machine)?;
+pub(crate) fn find_copies(
+    repo: &Path,
+    machine: &Machine,
+    force: bool,
+) -> machine::Result<Vec<String>> {
+    let found = remote::find_repos_cached(machine, force)?;
     let identity = remote::identity(repo)?;
     let name = crate::app::display_name(repo);
     let mut copies: Vec<String> = remote::matching(&identity, &found)
@@ -831,6 +871,14 @@ fn apply(
         }
         _ => Reach::Online,
     };
+    ws.shell.machine_offline_at.with(|all| match &reach {
+        Reach::Offline => {
+            all.insert(id.clone(), now);
+        }
+        _ => {
+            all.remove(id);
+        }
+    });
     if state
         .reach
         .with_untracked(|all| all.get(id) != Some(&reach))
@@ -990,7 +1038,7 @@ pub fn recount(ws: Ws, repos: Vec<PathBuf>) {
 /// Shows copy `copy` of machine `id` in place of the one shown, and reads
 /// it.
 pub fn pick_copy(ws: Ws, id: &str, copy: String) {
-    let Some(repo) = untracked(|| ws.active()) else {
+    let Some(repo) = untracked(|| ws.local_active()) else {
         return;
     };
     ws.machines.known.update(|known| {
@@ -1036,7 +1084,7 @@ struct Target {
 }
 
 fn target(ws: Ws, id: &str) -> Option<Target> {
-    let repo = untracked(|| ws.active())?;
+    let repo = untracked(|| ws.local_active())?;
     target_in(ws, &repo.path, id)
 }
 
@@ -1095,7 +1143,7 @@ async fn as_sync<R: Send + 'static>(
 /// have both moved on, or are on different branches. Never merges on its
 /// own.
 pub fn pull(ws: Ws, id: String) {
-    if let Some(repo) = untracked(|| ws.active()) {
+    if let Some(repo) = untracked(|| ws.local_active()) {
         pull_in(ws, repo.path, id);
     }
 }
@@ -1373,7 +1421,7 @@ pub fn push_then_pull(ws: Ws, id: String) {
     let Some(target) = target(ws, &id) else {
         return;
     };
-    let has_remote = untracked(|| ws.active()).is_some_and(|repo| !repo.remotes.is_empty());
+    let has_remote = untracked(|| ws.local_active()).is_some_and(|repo| !repo.remotes.is_empty());
     if !has_remote {
         ws.error.set(Some(
             "This repository has no remote to pull from: pull from the machine directly.".into(),
@@ -1459,9 +1507,9 @@ async fn pull_from_remote(ws: Ws, target: &Target) -> Result<(), (String, String
     let branch = repo.status.branch.clone();
     let remote = repo.push_remote().map(|remote| remote.name.clone());
     let (Some(branch), Some(remote), None) = (branch, remote, &repo.status.upstream) else {
-        ws.sync_repo(&target.repo, SyncKind::Pull);
+        ws.sync_local_repo(&target.repo, SyncKind::Pull);
         // Done once the pull here is.
-        while untracked(|| ws.sync_state(&target.repo)).is_some() {
+        while untracked(|| ws.local_sync_state(&target.repo)).is_some() {
             timer(Duration::from_millis(100)).await;
         }
         return Ok(());
@@ -1634,13 +1682,21 @@ pub fn remove(ws: Ws, id: String) {
         })
         .await
         .expect("background work panicked");
+        shell.machine_offline_at.with(|all| {
+            all.remove(&id);
+        });
+        shell.machine_reach.update(|reach| {
+            reach.remove(&id);
+        });
         for tab in shell.workspaces() {
+            if tab.active_machine.get_untracked().as_deref() == Some(id.as_str()) {
+                tab.set_active_machine(None, None);
+            }
+            tab.remote_copy.update(|m| m.retain(|(of, _), _| *of != id));
+            tab.remote_repos.update(|m| m.retain(|(of, _), _| *of != id));
             super::terminal_view::close_on_machine(tab, &id);
             let state = tab.machines;
             state.known.update(|known| known.retain(|(_, of), _| *of != id));
-            state.reach.update(|reach| {
-                reach.remove(&id);
-            });
             if state.picked.get_untracked().as_deref() == Some(id.as_str()) {
                 state.picked.set(None);
             }
@@ -1763,6 +1819,9 @@ pub fn show_error(ws: Ws, machine: &Machine, err: &MachineError) {
     };
     ws.error.set(Some(text.into()));
     if err.kind == ErrorKind::Offline {
+        ws.shell.machine_offline_at.with(|all| {
+            all.insert(machine.id.clone(), machine::now());
+        });
         ws.machines.reach.update(|reach| {
             reach.insert(machine.id.clone(), Reach::Offline);
         });
@@ -2070,35 +2129,90 @@ pub fn terminal_blocked(ws: Ws, id: &str) -> Option<String> {
     }
 }
 
-/// The bar's Machines button, on its right beside the remote: what the
-/// machines have that this repository lacks, and a menu to pull it. Only
-/// once a machine is added.
+/// The top-bar Machine switcher on the left of the breadcrumb: selects
+/// whether every pane shows This Machine or one of the user's other machines.
+/// Shows an accent tint when viewing a remote machine, and a `↓N` badge when
+/// other machines have incoming commits. Only appears once a machine is added.
 pub fn bar_button(ws: Ws) -> AnyElement {
     dynamic(move || {
         if ws.shell.machines.with(Vec::is_empty) {
             return None;
         }
         let incoming = computed(move || incoming(ws));
+        let active_machine = computed(move || ws.active_machine_info());
         let trigger = view()
             .flex_row()
-            .flex_none()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .h(px(26.0))
             .px_2()
             .rounded(px(5.0))
+            .border_1()
+            .border_color(move || {
+                if active_machine.with(Option::is_some) {
+                    tok("primary").opacity(0.35)
+                } else {
+                    tok("background").opacity(0.0)
+                }
+            })
+            .bg(move || {
+                if active_machine.with(Option::is_some) {
+                    tok("primary").opacity(0.12)
+                } else {
+                    tok("background").opacity(0.0)
+                }
+            })
             .hover(|s| s.bg(c("hover")))
             .cursor(Cursor::Pointer)
             .test_id("machines-button")
-            .label("Machines")
-            .child(icon(Icon::Laptop, 15.0, c("muted-foreground")))
+            .label(move || {
+                active_machine
+                    .get()
+                    .map(|m| m.name)
+                    .unwrap_or_else(|| "This Machine".to_string())
+            })
             .child(dynamic(move || {
+                let active = active_machine.get();
+                let which = active.as_ref().map(os_icon).unwrap_or(Icon::HardDrive);
+                let color = if active.is_some() {
+                    c("primary")
+                } else {
+                    c("muted-foreground")
+                };
+                row_icon(which, color)
+            }))
+            .child(
+                line(move || {
+                    active_machine
+                        .get()
+                        .map(|m| m.name)
+                        .unwrap_or_else(|| "This Machine".to_string())
+                })
+                .max_w(px(160.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active_machine.with(Option::is_some) {
+                        tok("primary")
+                    } else {
+                        tok("foreground")
+                    }
+                }),
+            )
+            .child(dynamic(move || {
+                // Show incoming badge when viewing This Machine and another
+                // machine has commits waiting.
+                if active_machine.with(Option::is_some) {
+                    return None;
+                }
                 let incoming = incoming.get();
                 match incoming.as_slice() {
                     [] => None,
                     [(_, count)] => Some(
                         text(format!("↓{count}"))
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c("primary"))
                             .test_id("machines-incoming")
@@ -2114,11 +2228,24 @@ pub fn bar_button(ws: Ws) -> AnyElement {
                     ),
                 }
             }))
-            .child(icon(Icon::ChevronDown, 12.0, c("muted-foreground")));
+            .child(icon(Icon::ChevronDown, 12.0, move || {
+                if active_machine.with(Option::is_some) {
+                    tok("primary")
+                } else {
+                    tok("muted-foreground")
+                }
+            }));
         let hint = move || -> SharedString {
+            if let Some(m) = active_machine.get() {
+                let copy = ws
+                    .active()
+                    .map(|r| format!(" · {}", r.path.display()))
+                    .unwrap_or_default();
+                return format!("Viewing {}{copy}\nClick to switch machine", m.name).into();
+            }
             let incoming = incoming.get();
             if incoming.is_empty() {
-                return "Machines".into();
+                return format!("Switch Machine\nThis machine: {}", this_destination(ws)).into();
             }
             incoming
                 .iter()
@@ -2134,7 +2261,14 @@ pub fn bar_button(ws: Ws) -> AnyElement {
                 .into()
         };
         Some(tip_live(
-            view().child(dropdown(trigger, move || menu_entries(ws))),
+            view()
+                .flex_row()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .items_center()
+                .gap_0p5()
+                .child(dropdown(trigger, move || menu_entries(ws)))
+                .child(icon(Icon::ChevronRight, 12.0, c("muted-foreground")).opacity(0.7)),
             hint,
             Placement::Bottom,
         ))
@@ -2143,75 +2277,115 @@ pub fn bar_button(ws: Ws) -> AnyElement {
 }
 
 fn menu_entries(ws: Ws) -> Vec<Entry> {
-    let Some(repo) = ws.active() else {
-        return Vec::new();
-    };
-    let heading = match &repo.status.branch {
-        Some(branch) => format!("{} · {branch}", repo.name),
-        None => repo.name.clone(),
-    };
-    let mut entries = vec![Entry::Label(heading.into())];
+    let local_repo = ws.local_active();
+    let active_id = ws.active_machine.get();
+    let local_detail = local_repo.as_ref().map(|repo| {
+        let mut parts = vec![super::repos::branch_name(repo)];
+        let changed = repo.status.entries.len();
+        if changed > 0 {
+            parts.push(format!("{changed} changed"));
+        }
+        parts.join(" · ")
+    });
+    let mut entries = vec![
+        Entry::Label("Switch Machine".into()),
+        item("This Machine", move || ws.set_active_machine(None, None))
+            .icon(Icon::HardDrive)
+            .checked(active_id.is_none())
+            .id("machine-menu-local")
+            .detail(move || {
+                let label = local_detail.clone().unwrap_or_default();
+                text(label)
+                    .flex_none()
+                    .pl_3()
+                    .text_size(px(12.0))
+                    .text_color(c("muted-foreground"))
+                    .into_element()
+            }),
+        Entry::Separator,
+    ];
     for machine in ws.shell.machines.get() {
         let id = machine.id.clone();
-        let known = known(ws, &repo.path, &id);
-        let usable = !matches!(reach(ws, &id), Some(Reach::Offline | Reach::Failed(_)))
-            && known.copy.is_some()
-            && !known.copy_gone();
-        let name = machine.name.clone();
-        let count = known.incoming();
-        let summary = summary(ws, &repo.path, &id);
-        let (pulled, pushed, shown, typed) = (id.clone(), id.clone(), id.clone(), id.clone());
-        let items = vec![
-            item(
-                if count > 0 {
-                    format!("Pull {count} from {name}")
-                } else {
-                    format!("Pull from {name}")
-                },
-                move || pull(ws, pulled.clone()),
-            )
-            .icon(Icon::ArrowDownToLine)
-            .disabled(!usable)
-            .id(format!("machine-menu-pull-{id}")),
-            item(format!("Push on {name} → Pull Here…"), move || {
-                push_then_pull(ws, pushed.clone())
+        let selected = active_id.as_deref() == Some(id.as_str());
+        let picked_id = id.clone();
+        let detail_id = id.clone();
+        let detail_repo = local_repo.as_ref().map(|r| r.path.clone());
+        entries.push(
+            item(machine.name.clone(), move || {
+                ws.set_active_machine(Some(picked_id.clone()), None)
             })
-            .icon(Icon::ArrowUpFromLine)
-            .disabled(!usable || repo.remotes.is_empty()),
-            Entry::Separator,
-            item(format!("Terminal on {name}"), move || {
-                super::terminal_view::open_on_machine(ws, &typed)
+            .icon(os_icon(&machine))
+            .checked(selected)
+            .id(format!("machine-menu-{id}"))
+            .detail(move || {
+                let detail_id = detail_id.clone();
+                let detail_repo = detail_repo.clone();
+                text(move || {
+                    detail_repo
+                        .as_deref()
+                        .map(|repo| summary(ws, repo, &detail_id))
+                        .unwrap_or_default()
+                })
+                .flex_none()
+                .pl_3()
+                .text_size(px(12.0))
+                .text_color(c("muted-foreground"))
+                .into_element()
+            }),
+        );
+    }
+    // If the selected remote machine has multiple discovered copies (clones),
+    // let the user switch between them right from the Machine menu too.
+    if let (Some(id), Some(local)) = (&active_id, &local_repo) {
+        let known = known(ws, &local.path, id);
+        if let Some(copies) = known.copies.filter(|c| c.len() > 1) {
+            let active_copy = ws
+                .remote_copy
+                .with(|m| m.get(&(id.clone(), local.path.clone())).cloned())
+                .or(known.copy);
+            entries.push(Entry::Separator);
+            entries.push(Entry::Label("Copies on this machine".into()));
+            for copy in copies {
+                let checked = active_copy.as_deref() == Some(copy.as_str());
+                let switch_to = copy.clone();
+                entries.push(
+                    item(copy, move || ws.set_remote_copy(switch_to.clone()))
+                        .icon(Icon::FolderGit2)
+                        .checked(checked),
+                );
+            }
+        }
+    }
+    entries.push(Entry::Separator);
+    if let Some(machine) = ws.active_machine_untracked() {
+        let term_id = machine.id.clone();
+        let term_dir = ws
+            .active()
+            .map(|r| r.path.to_string_lossy().into_owned())
+            .or_else(|| {
+                local_repo
+                    .as_ref()
+                    .and_then(|repo| untracked(|| known(ws, &repo.path, &machine.id)).copy)
+            });
+        entries.push(
+            item(format!("Open Terminal on {}", machine.name), move || {
+                super::terminal_view::open_on_machine_in(ws, &term_id, term_dir.clone());
             })
             .icon(Icon::SquareTerminal)
-            .disabled(terminal_blocked(ws, &id).is_some())
-            .id(format!("machine-menu-terminal-{id}")),
-            item("Inspect in Machines…", move || {
-                ws.machines.picked.set(Some(shown.clone()));
-                ws.machines.inspect.set(None);
-                ws.set_tab(Tab::Machines);
-            })
-            .icon(Icon::Monitor),
-        ];
-        entries.push(
-            sub(name, items)
-                .icon(os_icon(&machine))
-                .id(format!("machine-menu-{id}"))
-                .detail(move || {
-                    text(summary.clone())
-                        .flex_none()
-                        .pl_3()
-                        .text_size(px(12.0))
-                        .text_color(c("muted-foreground"))
-                        .into_element()
-                }),
+            .id(format!("machine-menu-terminal-{}", machine.id)),
         );
     }
     entries.extend([
-        Entry::Separator,
         item("Show Machines", move || ws.set_tab(Tab::Machines))
             .icon(Icon::Monitor)
             .keys(Command::ShowMachines.key_label()),
-        item("Refresh All Machines", move || probe(ws, How::FORCED)).icon(Icon::RefreshCw),
+        item("Refresh All Machines", move || {
+            probe(ws, How::FORCED);
+            if ws.is_remote_untracked() {
+                ws.refresh_remote(false);
+            }
+        })
+        .icon(Icon::RefreshCw),
         item("Add Machine…", move || {
             add_machine(ws, String::new(), String::new())
         })

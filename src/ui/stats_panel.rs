@@ -32,6 +32,7 @@ use crate::git::uncommitted::{Lines, Uncommitted};
 /// A history read, and what it was read for.
 #[derive(Clone)]
 pub struct Loaded {
+    pub machine: Option<String>,
     pub repo: PathBuf,
     /// HEAD as the repository's status gave it when the read began.
     pub head: String,
@@ -43,7 +44,8 @@ pub struct Loaded {
 /// The same read (a history is too big to compare).
 impl PartialEq for Loaded {
     fn eq(&self, other: &Self) -> bool {
-        self.repo == other.repo
+        self.machine == other.machine
+            && self.repo == other.repo
             && self.head == other.head
             && self.complete == other.complete
             && Arc::ptr_eq(&self.history, &other.history)
@@ -75,8 +77,8 @@ pub struct StatsState {
     /// not be counted; `None` until counted.
     pub uncommitted: Signal<Option<Result<Uncommitted, SharedString>>>,
     counts: Stored<u64>,
-    /// The repository `uncommitted` counts.
-    counted: Stored<Option<PathBuf>>,
+    /// The `(machine, repository)` `uncommitted` counts.
+    counted: Stored<Option<(Option<String>, PathBuf)>>,
     cache: Stored<Vec<Loaded>>,
     /// Stops the read running.
     cancel: Stored<Option<Arc<AtomicBool>>>,
@@ -105,9 +107,9 @@ impl StatsState {
         }
     }
 
-    /// Shows the history of `repo` at `head`: kept, or read now.
-    fn ensure(self, ws: Ws, key: Option<(PathBuf, String)>) {
-        let Some((repo, head)) = key else {
+    /// Shows the history of `(machine, repo)` at `head`: kept, or read now.
+    fn ensure(self, ws: Ws, key: Option<(Option<String>, PathBuf, String)>) {
+        let Some((machine, repo, head)) = key else {
             self.loads.with(|n| *n += 1);
             self.stop();
             batch(|| {
@@ -119,7 +121,9 @@ impl StatsState {
             });
             return;
         };
-        let same = |loaded: &Loaded| loaded.repo == repo && loaded.head == head;
+        let same = |loaded: &Loaded| {
+            loaded.machine == machine && loaded.repo == repo && loaded.head == head
+        };
         if self.loaded.with_untracked(|l| l.as_ref().is_some_and(same)) {
             return;
         }
@@ -139,9 +143,10 @@ impl StatsState {
             *n
         });
         // Another repository's numbers would read as this one's.
-        let other_repo = self
-            .loaded
-            .with_untracked(|l| l.as_ref().is_some_and(|l| l.repo != repo));
+        let other_repo = self.loaded.with_untracked(|l| {
+            l.as_ref()
+                .is_some_and(|l| l.machine != machine || l.repo != repo)
+        });
         batch(|| {
             if other_repo {
                 self.loaded.set(None);
@@ -156,11 +161,11 @@ impl StatsState {
         if let Some(old) = self.cancel.with(|slot| slot.replace(cancel.clone())) {
             old.store(true, Ordering::Relaxed);
         }
+        let target = ws.target_for(&repo);
         ws.task(async move {
             let (sender, progress) = async_channel::unbounded::<Progress>();
-            let path = repo.clone();
             let work = blocking(move || {
-                git::stats::load_with(&path, &cancel, |step| {
+                git::stats::load_with(&target, &cancel, |step| {
                     sender.send_blocking(step).ok();
                 })
             });
@@ -174,6 +179,7 @@ impl StatsState {
                     self.progress.set(Some((step.read, step.total)));
                     if let Some(partial) = step.partial {
                         self.loaded.set(Some(Loaded {
+                            machine: machine.clone(),
                             repo: repo.clone(),
                             head: head.clone(),
                             history: Arc::new(partial),
@@ -190,13 +196,14 @@ impl StatsState {
             match result {
                 Ok(history) => {
                     let loaded = Loaded {
+                        machine,
                         repo,
                         head,
                         history: Arc::new(history),
                         complete: true,
                     };
                     self.cache.with(|cache| {
-                        cache.retain(|l| l.repo != loaded.repo);
+                        cache.retain(|l| l.machine != loaded.machine || l.repo != loaded.repo);
                         cache.insert(0, loaded.clone());
                         cache.truncate(CACHED);
                     });
@@ -263,17 +270,17 @@ impl StatsState {
     /// Counts the uncommitted changes of `repo` (with the untracked files
     /// its status lists), off the engine thread; the last count stays
     /// until the new one is ready, unless it was another repository's.
-    fn count_uncommitted(self, ws: Ws, repo: Option<(PathBuf, Vec<String>)>) {
+    fn count_uncommitted(self, ws: Ws, repo: Option<(git::Target, Vec<String>)>) {
         let generation = self.counts.with(|n| {
             *n += 1;
             *n
         });
-        let Some((repo, untracked)) = repo else {
+        let Some((target, untracked)) = repo else {
             self.uncommitted.set(None);
             return;
         };
         ws.task(async move {
-            let counted = blocking(move || git::uncommitted::uncommitted(&repo, &untracked))
+            let counted = blocking(move || git::uncommitted::uncommitted(&target, &untracked))
                 .await
                 .expect("background work panicked");
             if self.counts.with(|n| *n) == generation {
@@ -292,10 +299,11 @@ impl StatsState {
     fn reload(self, ws: Ws) {
         let current = self.loaded.get_untracked();
         if let Some(current) = current {
-            self.cache
-                .with(|cache| cache.retain(|l| l.repo != current.repo));
+            self.cache.with(|cache| {
+                cache.retain(|l| l.machine != current.machine || l.repo != current.repo)
+            });
             self.loaded.set(None);
-            self.ensure(ws, Some((current.repo, current.head)));
+            self.ensure(ws, Some((current.machine, current.repo, current.head)));
         }
     }
 }
@@ -311,8 +319,9 @@ impl Default for StatsState {
 fn follow(ws: Ws) {
     let stats = ws.stats;
     let key = computed(move || {
+        let machine = ws.active_machine.get();
         ws.active()
-            .map(|repo| (repo.path, repo.status.head.unwrap_or_default()))
+            .map(|repo| (machine, repo.path, repo.status.head.unwrap_or_default()))
     });
     effect(move || {
         let key = key.get();
@@ -345,31 +354,30 @@ fn follow(ws: Ws) {
     });
     // Counted again after each read of the repositories: a file edited
     // again has the same status, and other numbers.
-    let shown_repo = computed(move || ws.active().map(|repo| repo.path));
+    let shown_repo = computed(move || {
+        let machine = ws.active_machine.get();
+        ws.active().map(|repo| (machine, repo.path))
+    });
     effect(move || {
         ws.refreshes.get();
-        let path = shown_repo.get();
+        let key = shown_repo.get();
         untracked(|| {
             // Another repository's numbers would read as this one's.
-            if stats.counted.with(|counted| *counted != path) {
+            if stats.counted.with(|counted| *counted != key) {
                 stats.uncommitted.set(None);
             }
-            let repo = path.and_then(|path| {
-                let untracked = ws.repos.with(|repos| {
-                    repos.iter().find(|repo| repo.path == path).map(|repo| {
-                        repo.status
-                            .entries
-                            .iter()
-                            .filter(|e| e.unstaged == Some(git::status::ChangeKind::Untracked))
-                            .map(|e| e.path.clone())
-                            .collect::<Vec<_>>()
-                    })
-                })?;
-                Some((path, untracked))
+            let repo = key.as_ref().and_then(|(_, path)| {
+                let active = ws.find_repo(path)?;
+                let untracked = active
+                    .status
+                    .entries
+                    .iter()
+                    .filter(|e| e.unstaged == Some(git::status::ChangeKind::Untracked))
+                    .map(|e| e.path.clone())
+                    .collect::<Vec<_>>();
+                Some((ws.target_for(path), untracked))
             });
-            stats
-                .counted
-                .with(|counted| *counted = repo.as_ref().map(|(path, _)| path.clone()));
+            stats.counted.with(|counted| *counted = key);
             stats.count_uncommitted(ws, repo);
         });
     });

@@ -15,9 +15,13 @@ use super::kit::{Size, Tone, btn, c, icon, tok};
 use crate::ffmpeg::{self, Step};
 use crate::media::MediaKind;
 
-pub fn media(path: PathBuf, kind: MediaKind) -> AnyElement {
+pub fn media(
+    path: PathBuf,
+    kind: MediaKind,
+    remote: Option<crate::machine::Machine>,
+) -> AnyElement {
     match kind {
-        MediaKind::Pdf => super::pdf_view::pdf(path),
+        MediaKind::Pdf => super::pdf_view::pdf(path, remote),
         MediaKind::Audio => audio(path).into_element(),
         _ => video_file(path),
     }

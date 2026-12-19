@@ -1,25 +1,23 @@
 //! Talking to the remote. These can be slow; never call them on the UI thread.
 
-use std::path::Path;
-
-use super::{Progress, Result, run_progress};
+use super::{AsTarget, Progress, Result, run_progress};
 
 // Each asks for git's progress (`--progress`, which `-q` leaves on), so the
 // window can say how far a slow remote has got.
 
-pub fn fetch(repo: &Path, progress: impl FnMut(Progress)) -> Result<()> {
+pub fn fetch(repo: impl AsTarget, progress: impl FnMut(Progress)) -> Result<()> {
     run_progress(repo, &["fetch", "--prune", "-q", "--progress"], progress)
 }
 
 /// Fast-forward only: a diverged branch is reported, never merged for the user.
-pub fn pull(repo: &Path, progress: impl FnMut(Progress)) -> Result<()> {
+pub fn pull(repo: impl AsTarget, progress: impl FnMut(Progress)) -> Result<()> {
     run_progress(repo, &["pull", "--ff-only", "-q", "--progress"], progress)
 }
 
 /// Pushes the current branch. A branch with no upstream yet is published to
 /// `remote` and starts tracking it.
 pub fn push(
-    repo: &Path,
+    repo: impl AsTarget,
     branch: &str,
     upstream: Upstream<'_>,
     progress: impl FnMut(Progress),

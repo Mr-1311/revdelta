@@ -93,7 +93,7 @@ pub fn panel(ws: Ws) -> AnyElement {
     });
     let search = ws.search;
     let focused = signal(false);
-    let several = computed(move || ws.repos.with(|repos| repos.len() > 1));
+    let several = computed(move || !ws.is_remote() && ws.repos.with(|repos| repos.len() > 1));
     let toggle =
         |which: Icon, hint: &'static str, on: fn(&Options) -> bool, flip: fn(&mut Options)| {
             tip(

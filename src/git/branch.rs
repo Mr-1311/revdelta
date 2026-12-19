@@ -1,6 +1,4 @@
-use std::path::Path;
-
-use super::{Result, run};
+use super::{AsTarget, Result, run};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
@@ -10,7 +8,7 @@ pub struct Branch {
 }
 
 /// Local branches, in git's own order.
-pub fn list(repo: &Path) -> Result<Vec<Branch>> {
+pub fn list(repo: impl AsTarget) -> Result<Vec<Branch>> {
     let out = run(
         repo,
         &[
@@ -18,9 +16,14 @@ pub fn list(repo: &Path) -> Result<Vec<Branch>> {
             "--format=%(refname:short)%1f%(HEAD)%1f%(upstream:short)",
         ],
     )?;
-    Ok(out
-        .lines()
+    Ok(parse(&out))
+}
+
+/// Parses `git branch --format=%(refname:short)%1f%(HEAD)%1f%(upstream:short)`.
+pub(crate) fn parse(out: &str) -> Vec<Branch> {
+    out.lines()
         .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
             let mut fields = line.split('\x1f');
             let name = fields.next()?;
             // A detached HEAD is listed as "(HEAD detached at ...)".
@@ -36,36 +39,36 @@ pub fn list(repo: &Path) -> Result<Vec<Branch>> {
                     .map(str::to_string),
             })
         })
-        .collect())
+        .collect()
 }
 
-pub fn switch(repo: &Path, name: &str) -> Result<()> {
+pub fn switch(repo: impl AsTarget, name: &str) -> Result<()> {
     run(repo, &["switch", "-q", name]).map(drop)
 }
 
 /// Creates a branch at `start` (HEAD when `None`) and switches to it.
-pub fn create(repo: &Path, name: &str, start: Option<&str>) -> Result<()> {
+pub fn create(repo: impl AsTarget, name: &str, start: Option<&str>) -> Result<()> {
     let mut args = vec!["switch", "-q", "-c", name];
     args.extend(start);
     run(repo, &args).map(drop)
 }
 
-pub fn rename(repo: &Path, old: &str, new: &str) -> Result<()> {
+pub fn rename(repo: impl AsTarget, old: &str, new: &str) -> Result<()> {
     run(repo, &["branch", "-m", old, new]).map(drop)
 }
 
 /// Deletes a branch; git refuses when it holds unmerged commits.
-pub fn delete(repo: &Path, name: &str) -> Result<()> {
+pub fn delete(repo: impl AsTarget, name: &str) -> Result<()> {
     run(repo, &["branch", "-d", name]).map(drop)
 }
 
 /// Deletes a branch whether or not its commits were merged anywhere.
-pub fn force_delete(repo: &Path, name: &str) -> Result<()> {
+pub fn force_delete(repo: impl AsTarget, name: &str) -> Result<()> {
     run(repo, &["branch", "-D", name]).map(drop)
 }
 
 /// Checks out a commit with HEAD detached, leaving branches untouched.
-pub fn checkout_detached(repo: &Path, hash: &str) -> Result<()> {
+pub fn checkout_detached(repo: impl AsTarget, hash: &str) -> Result<()> {
     run(repo, &["switch", "-q", "--detach", hash]).map(drop)
 }
 
@@ -78,7 +81,7 @@ pub enum ResetMode {
     Hard,
 }
 
-pub fn reset(repo: &Path, mode: ResetMode, hash: &str) -> Result<()> {
+pub fn reset(repo: impl AsTarget, mode: ResetMode, hash: &str) -> Result<()> {
     let flag = match mode {
         ResetMode::Soft => "--soft",
         ResetMode::Hard => "--hard",
@@ -88,6 +91,8 @@ pub fn reset(repo: &Path, mode: ResetMode, hash: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::git::status::status;
     use crate::git::testing::{commit_all, repo, write};

@@ -1,15 +1,13 @@
 //! Staging and committing.
 
-use std::path::Path;
+use super::{AsTarget, Result, run, run_with_stdin};
 
-use super::{Result, run, run_with_stdin};
-
-fn has_head(repo: &Path) -> bool {
+fn has_head(repo: impl AsTarget) -> bool {
     run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok()
 }
 
 /// `git <args> -- <paths>`, skipped when there are no paths.
-fn run_on_paths<S: AsRef<str>>(repo: &Path, args: &[&str], paths: &[S]) -> Result<()> {
+fn run_on_paths<S: AsRef<str>>(repo: impl AsTarget, args: &[&str], paths: &[S]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -19,45 +17,47 @@ fn run_on_paths<S: AsRef<str>>(repo: &Path, args: &[&str], paths: &[S]) -> Resul
     run(repo, &args).map(drop)
 }
 
-pub fn stage<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+pub fn stage<S: AsRef<str>>(repo: impl AsTarget, paths: &[S]) -> Result<()> {
     run_on_paths(repo, &["add"], paths)
 }
 
-pub fn stage_all(repo: &Path) -> Result<()> {
+pub fn stage_all(repo: impl AsTarget) -> Result<()> {
     run(repo, &["add", "-A"]).map(drop)
 }
 
-pub fn unstage<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+pub fn unstage<S: AsRef<str>>(repo: impl AsTarget, paths: &[S]) -> Result<()> {
     // `git restore --staged` needs a HEAD to restore from. `-f`: a file
     // edited since it was staged is still only dropped from the index,
     // which git refuses without it; the file itself is left alone.
-    if has_head(repo) {
-        run_on_paths(repo, &["restore", "--staged"], paths)
+    let target = repo.as_target();
+    if has_head(target) {
+        run_on_paths(target, &["restore", "--staged"], paths)
     } else {
-        run_on_paths(repo, &["rm", "-q", "-f", "--cached"], paths)
+        run_on_paths(target, &["rm", "-q", "-f", "--cached"], paths)
     }
 }
 
-pub fn unstage_all(repo: &Path) -> Result<()> {
-    if has_head(repo) {
-        run(repo, &["reset", "-q"]).map(drop)
+pub fn unstage_all(repo: impl AsTarget) -> Result<()> {
+    let target = repo.as_target();
+    if has_head(target) {
+        run(target, &["reset", "-q"]).map(drop)
     } else {
-        run(repo, &["rm", "-r", "-q", "-f", "--cached", "--", "."]).map(drop)
+        run(target, &["rm", "-r", "-q", "-f", "--cached", "--", "."]).map(drop)
     }
 }
 
 /// Throws away the worktree changes of tracked files.
-pub fn discard<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+pub fn discard<S: AsRef<str>>(repo: impl AsTarget, paths: &[S]) -> Result<()> {
     run_on_paths(repo, &["restore"], paths)
 }
 
 /// Deletes untracked files.
-pub fn discard_untracked<S: AsRef<str>>(repo: &Path, paths: &[S]) -> Result<()> {
+pub fn discard_untracked<S: AsRef<str>>(repo: impl AsTarget, paths: &[S]) -> Result<()> {
     run_on_paths(repo, &["clean", "-f", "-q"], paths)
 }
 
 /// Commits the index. With `amend`, replaces the last commit instead.
-pub fn commit(repo: &Path, message: &str, amend: bool) -> Result<()> {
+pub fn commit(repo: impl AsTarget, message: &str, amend: bool) -> Result<()> {
     let mut args = vec!["commit", "-q", "-F", "-"];
     if amend {
         args.push("--amend");
@@ -66,12 +66,14 @@ pub fn commit(repo: &Path, message: &str, amend: bool) -> Result<()> {
 }
 
 /// The full message of the last commit, for pre-filling an amend.
-pub fn last_message(repo: &Path) -> Result<String> {
+pub fn last_message(repo: impl AsTarget) -> Result<String> {
     run(repo, &["log", "-1", "--format=%B"]).map(|message| message.trim_end().to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::git::log::log;
     use crate::git::status::{ChangeKind, status};

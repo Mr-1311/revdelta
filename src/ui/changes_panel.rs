@@ -11,7 +11,7 @@ use super::kit::{
     Clickable as _, Clip, Entry, ROW, Size, Tone, btn, c, checkbox_row, count_pill, empty_state,
     field, icon, icon_button, item, line, list_row, row_icon, status_badge, tip, tok, with_menu,
 };
-use super::state::{Ws, active_index};
+use super::state::Ws;
 use super::workspace::{open_externally, reveal, reveal_label};
 use crate::app::{Repo, Selection, Shown};
 use crate::git;
@@ -46,9 +46,9 @@ enum ChangeRow {
 
 /// The rows of the Changes list: the `active` repository's files alone
 /// (the bar picks the repository).
-fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
+fn change_rows(repo: Option<&Repo>) -> Vec<ChangeRow> {
     let mut rows = Vec::new();
-    let Some(repo) = active.and_then(|ix| repos.get(ix)) else {
+    let Some(repo) = repo else {
         return rows;
     };
     if let Some(message) = &repo.error {
@@ -110,6 +110,7 @@ fn change_rows(repos: &[Repo], active: Option<usize>) -> Vec<ChangeRow> {
 enum Showing {
     NoProject,
     Loading,
+    RemoteLoading(String),
     NoRepos,
     /// The selected repository has no changes; its name in a project of
     /// several.
@@ -127,7 +128,14 @@ pub fn panel(ws: Ws) -> AnyElement {
         if ws.loading.get() {
             return Showing::Loading;
         }
-        let several = ws.repos.with(|repos| repos.len() > 1);
+        if ws.is_remote() && ws.remote_loading.get() && ws.active().is_none() {
+            let name = ws
+                .active_machine_info()
+                .map(|m| m.name)
+                .unwrap_or_else(|| "machine".into());
+            return Showing::RemoteLoading(name);
+        }
+        let several = !ws.is_remote() && ws.repos.with(|repos| repos.len() > 1);
         match ws.active() {
             None => Showing::NoRepos,
             Some(repo) if repo.error.is_none() && repo.status.entries.is_empty() => {
@@ -167,12 +175,27 @@ pub fn panel(ws: Ws) -> AnyElement {
             Showing::Loading => {
                 empty_state(Icon::LoaderCircle, "Looking for repositories…", None).into_element()
             }
-            Showing::NoRepos => empty_state(
-                Icon::FolderGit2,
-                "No git repositories here",
-                Some("Files are still browsable from the Files tab.".into()),
-            )
-            .into_element(),
+            Showing::RemoteLoading(name) => {
+                empty_state(Icon::LoaderCircle, format!("Connecting to {name}…"), None)
+                    .into_element()
+            }
+            Showing::NoRepos => {
+                if ws.is_remote() {
+                    empty_state(
+                        Icon::Laptop,
+                        "Not available on this machine",
+                        Some("Use the banner above to retry or return to This Machine.".into()),
+                    )
+                    .into_element()
+                } else {
+                    empty_state(
+                        Icon::FolderGit2,
+                        "No git repositories here",
+                        Some("Files are still browsable from the Files tab.".into()),
+                    )
+                    .into_element()
+                }
+            }
             Showing::Clean(None) => empty_state(
                 Icon::CircleCheck,
                 "Working tree clean",
@@ -299,6 +322,9 @@ fn operation_card(ws: Ws) -> Option<View> {
 /// The other repositories that have changes, under the list: "Also
 /// changed: beta 3 · gamma 1", each name selecting its repository.
 fn also_changed(ws: Ws) -> Option<View> {
+    if ws.is_remote() {
+        return None;
+    }
     let others: Vec<(String, PathBuf, usize)> = {
         let chosen = ws.active().map(|repo| repo.path);
         ws.repos.with(|repos| {
@@ -374,11 +400,7 @@ fn also_changed(ws: Ws) -> Option<View> {
 }
 
 fn list(ws: Ws) -> View {
-    let rows = computed(move || {
-        let chosen = ws.active_repo.get();
-        ws.repos
-            .with(|repos| change_rows(repos, active_index(repos, chosen.as_deref())))
-    });
+    let rows = computed(move || change_rows(ws.active().as_ref()));
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -511,9 +533,9 @@ fn section_header(ws: Ws, path: PathBuf, staged: bool, count: usize) -> Option<A
                 Some(Icon::Minus),
                 Some("Unstage All".into()),
                 move || {
-                    let repo = path.clone();
+                    let target = ws.target_for(&path);
                     ws.picked.set(Vec::new());
-                    ws.run_git(move || git::commit::unstage_all(&repo));
+                    ws.run_git(move || git::commit::unstage_all(&target));
                 },
             ),
         )
@@ -526,12 +548,12 @@ fn section_header(ws: Ws, path: PathBuf, staged: bool, count: usize) -> Option<A
                 Some(Icon::Plus),
                 Some("Stage All".into()),
                 move || {
-                    let repo = path.clone();
+                    let target = ws.target_for(&path);
                     ws.picked.set(Vec::new());
                     // Staging a conflicted file would mark it resolved,
                     // markers and all: those wait for their own rows.
-                    let unresolved = ws.repos.with_untracked(|repos| {
-                        let entries = &repos.iter().find(|r| r.path == repo)?.status.entries;
+                    let unresolved = ws.find_repo(&path).and_then(|repo| {
+                        let entries = &repo.status.entries;
                         entries.iter().any(|e| e.conflicted()).then(|| {
                             entries
                                 .iter()
@@ -541,8 +563,8 @@ fn section_header(ws: Ws, path: PathBuf, staged: bool, count: usize) -> Option<A
                         })
                     });
                     match unresolved {
-                        Some(paths) => ws.run_git(move || git::commit::stage(&repo, &paths)),
-                        None => ws.run_git(move || git::commit::stage_all(&repo)),
+                        Some(paths) => ws.run_git(move || git::commit::stage(&target, &paths)),
+                        None => ws.run_git(move || git::commit::stage_all(&target)),
                     }
                 },
             ),
@@ -581,7 +603,8 @@ fn file_row(ws: Ws, repo: PathBuf, entry: FileEntry, staged: bool) -> Option<Any
         Some(Shown::Change(shown)) => shown == open_selection,
         // The file open in the editor stays marked among its changes.
         Some(Shown::File(path)) => {
-            !open_selection.staged && open_selection.repo.join(&open_selection.path) == path
+            !open_selection.staged
+                && ws.join_repo_file(&open_selection.repo, &open_selection.path) == path
         }
         _ => false,
     });
@@ -661,8 +684,8 @@ fn file_row(ws: Ws, repo: PathBuf, entry: FileEntry, staged: bool) -> Option<Any
         .on_click(move |press: &PressEvent| {
             // A conflicted file opens as itself, to be resolved there.
             if conflicted {
-                let file = clicked.repo.join(&clicked.path);
-                if file.is_file() {
+                let file = ws.join_repo_file(&clicked.repo, &clicked.path);
+                if ws.is_remote_untracked() || file.is_file() {
                     ws.open(Shown::File(file));
                 }
             } else {
@@ -760,7 +783,7 @@ fn change_menu(ws: Ws, selection: Selection, untracked_file: bool) -> Vec<Entry>
         );
     }
     entries.push(Entry::Separator);
-    let file = selection.repo.join(&selection.path);
+    let file = ws.join_repo_file(&selection.repo, &selection.path);
     entries.extend(file_menu_items(ws, file, Some(selection.path.clone())));
     entries
 }
@@ -769,9 +792,9 @@ fn change_menu(ws: Ws, selection: Selection, untracked_file: bool) -> Vec<Entry>
 /// one side's whole file.
 fn conflict_menu(ws: Ws, selection: &Selection) -> Vec<Entry> {
     let (repo, path) = (selection.repo.clone(), selection.path.clone());
-    let file = repo.join(&path);
+    let file = ws.join_repo_file(&repo, &path);
     let mut entries = Vec::new();
-    if file.is_file() {
+    if ws.is_remote_untracked() || file.is_file() {
         let opened = file.clone();
         entries.push(
             item("Open in Editor", move || {
@@ -809,20 +832,23 @@ pub fn resolve_items(ws: Ws, repo: PathBuf, path: String) -> Vec<Entry> {
         return Vec::new();
     };
     let (ours, theirs, rebasing) = ws
-        .repos
-        .with_untracked(|repos| {
-            let repo = repos.iter().find(|r| r.path == repo)?;
-            Some((
+        .find_repo(&repo)
+        .map(|repo| {
+            (
                 repo.status.branch.clone(),
                 repo.merge_source(),
                 repo.operation == Some(git::merge::Operation::Rebase),
-            ))
+            )
         })
         .unwrap_or_default();
     // A rebase turns the sides around: "ours" is the branch it goes onto,
     // "theirs" the commit of the branch being rebased.
     let (ours, theirs) = if rebasing {
-        let branch = git::merge::rebase_branch(&repo);
+        let branch = if ws.is_remote_untracked() {
+            None
+        } else {
+            git::merge::rebase_branch(&repo)
+        };
         (
             "the new base".to_string(),
             branch.map_or_else(|| "the commit replayed".into(), |b| format!("{b}'s commit")),
@@ -856,8 +882,9 @@ pub fn resolve_items(ws: Ws, repo: PathBuf, path: String) -> Vec<Entry> {
 /// The menu items every file offers: open it, find it, copy where it is.
 /// `relative` is the path shown to the user, when there is one.
 pub fn file_menu_items(ws: Ws, file: PathBuf, relative: Option<String>) -> Vec<Entry> {
+    let remote = ws.is_remote_untracked();
     let mut entries = Vec::new();
-    if file.is_file() {
+    if remote || file.is_file() {
         let edited = file.clone();
         entries.push(
             item("Open in Editor", move || {
@@ -865,19 +892,21 @@ pub fn file_menu_items(ws: Ws, file: PathBuf, relative: Option<String>) -> Vec<E
             })
             .icon(Icon::Pencil),
         );
-        let opened = file.clone();
-        entries.push(
-            item("Open with Default App", move || open_externally(&opened))
-                .icon(Icon::ExternalLink),
-        );
+        if !remote {
+            let opened = file.clone();
+            entries.push(
+                item("Open with Default App", move || open_externally(&opened))
+                    .icon(Icon::ExternalLink),
+            );
+        }
     }
-    if file.exists() {
+    if !remote && file.exists() {
         let revealed = file.clone();
         entries.push(item(reveal_label(), move || reveal(&revealed)).icon(Icon::FolderOpen));
     }
     // A committed file of a repository: every commit that changed it.
     if let Some((repo, rel)) = ws.repo_of(&file)
-        && !file.is_dir()
+        && (remote || !file.is_dir())
         && !ws.is_untracked(&repo, &rel)
     {
         let shown = file.clone();
@@ -888,9 +917,16 @@ pub fn file_menu_items(ws: Ws, file: PathBuf, relative: Option<String>) -> Vec<E
     entries.push(Entry::Separator);
     let absolute = file.display().to_string();
     entries.push(
-        item("Copy Path", move || {
-            drop(set_clipboard_text(absolute.clone()));
-        })
+        item(
+            if remote {
+                "Copy Remote Path"
+            } else {
+                "Copy Path"
+            },
+            move || {
+                drop(set_clipboard_text(absolute.clone()));
+            },
+        )
         .icon(Icon::Copy),
     );
     if let Some(relative) = relative {

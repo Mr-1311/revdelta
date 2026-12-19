@@ -8,13 +8,12 @@
 //! bucket (the calendar, the weeks, the punch card) counts in those.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 
-use super::{Result, run, run_lines};
+use super::{AsTarget, Result, run, run_lines};
 
 /// Marks the line that starts a commit in [`FORMAT`]'s output.
 const START: char = '\x1e';
@@ -77,7 +76,7 @@ pub struct History {
 }
 
 /// Reads the history of HEAD in `repo`, merges left out.
-pub fn load(repo: &Path) -> Result<History> {
+pub fn load(repo: impl AsTarget) -> Result<History> {
     load_with(repo, &AtomicBool::new(false), |_| {})
 }
 
@@ -98,15 +97,16 @@ const NEXT_PARTIAL: Duration = Duration::from_millis(2500);
 /// [`load`], telling `report` how far it has come, and stopping (with
 /// what it read) once `cancel` is set.
 pub fn load_with(
-    repo: &Path,
+    repo: impl AsTarget,
     cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
 ) -> Result<History> {
-    let Ok(head) = run(repo, &["rev-parse", "--verify", "-q", "HEAD"]) else {
+    let target = repo.as_target();
+    let Ok(head) = run(target, &["rev-parse", "--verify", "-q", "HEAD"]) else {
         return Ok(History::default());
     };
     let head = head.trim().to_string();
-    let total = run(repo, &["rev-list", "--count", "--no-merges", &head])
+    let total = run(target, &["rev-list", "--count", "--no-merges", &head])
         .ok()
         .and_then(|count| count.trim().parse().ok())
         .unwrap_or(0);
@@ -114,7 +114,7 @@ pub fn load_with(
     let started = Instant::now();
     let mut next = started + FIRST_PARTIAL;
     run_lines(
-        repo,
+        target,
         &[
             "log",
             "--no-merges",

@@ -788,8 +788,8 @@ pub(super) fn hotspots_card(ws: Ws, s: &Summary) -> View {
         .with_untracked(|l| l.as_ref().map(|l| l.repo.clone()));
     let rows = s.hotspots.iter().map(|f| {
         let share = f64::from(f.commits) / f64::from(max);
-        let full = repo.as_ref().map(|repo| repo.join(&f.path));
-        let exists = full.as_ref().is_some_and(|p| p.is_file());
+        let full = repo.as_ref().map(|repo| ws.join_repo_file(repo, &f.path));
+        let exists = ws.is_remote_untracked() || full.as_ref().is_some_and(|p| p.is_file());
         let (dir, name) = match f.path.rfind('/') {
             Some(at) => (
                 Some(f.path[..=at].to_string()),

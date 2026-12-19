@@ -2679,7 +2679,7 @@ fn a_tag_waits_for_the_sync_running() {
     let a = alpha.clone();
     ui.ws(move |ws| {
         ws.syncing
-            .update(|s| _ = s.insert(a, super::state::SyncKind::Fetch))
+            .update(|s| _ = s.insert((None, a), super::state::SyncKind::Fetch))
     });
     let a = alpha.clone();
     ui.ws(move |ws| ws.push_tag(a, "v1".into()));
@@ -3015,7 +3015,7 @@ fn syncing_is_per_repository_and_names_it() {
     let a = alpha.clone();
     ui.ws(move |ws| {
         ws.syncing
-            .update(|s| _ = s.insert(a, super::state::SyncKind::Fetch))
+            .update(|s| _ = s.insert((None, a), super::state::SyncKind::Fetch))
     });
     let b = beta.clone();
     ui.ws(move |ws| ws.set_active_repo(b));
@@ -3095,7 +3095,7 @@ fn fetch_all_fetches_every_repository_a_few_at_a_time() {
     let busy = repos[0].clone();
     ui.ws(move |ws| {
         ws.syncing
-            .update(|s| _ = s.insert(busy, super::state::SyncKind::Push))
+            .update(|s| _ = s.insert((None, busy), super::state::SyncKind::Push))
     });
     test_hook::HELD.lock().unwrap().insert(repos[1].clone());
     ui.ws(|ws| ws.fetch_all());
@@ -3123,7 +3123,7 @@ fn a_push_says_how_far_it_has_got() {
     let repo = root.clone();
     ui.ws(move |ws| {
         ws.syncing.update(|all| {
-            all.insert(repo, super::state::SyncKind::Push);
+            all.insert((None, repo), super::state::SyncKind::Push);
         })
     });
     ui.app.wait_for("id:sync-status >> text:Pushing…").unwrap();
@@ -3136,7 +3136,7 @@ fn a_push_says_how_far_it_has_got() {
     ui.ws(move |ws| {
         ws.sync_progress.update(|all| {
             all.insert(
-                repo,
+                (None, repo),
                 git::Progress {
                     phase: "Writing objects".into(),
                     percent: Some(45),
@@ -4564,9 +4564,13 @@ fn a_terminal_on_a_machine_opens_beside_the_one_here() {
         ws.terminal.running(&SessionKey::Local)
     });
 
-    // The bar's menu opens one too.
+    // Switching to the machine in the top bar and opening its terminal works too.
     ui.press("id:machines-button");
     ui.press("id:machine-menu-shim");
+    ui.until("switched to shim", |ws| {
+        ws.active_machine.get_untracked().as_deref() == Some("shim")
+    });
+    ui.press("id:machines-button");
     ui.press("id:machine-menu-terminal-shim");
     ui.app.wait_for("id:terminal-tab-shim").unwrap();
 }
@@ -4788,4 +4792,164 @@ fn a_machine_is_added_with_its_user_apart_from_its_host() {
     });
     let target = ui.shell(|shell| shell.machines.with_untracked(|all| all[0].target.clone()));
     assert_eq!(target, "me@box");
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_machine_in_the_top_bar_browses_and_commits_on_remote() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&root, "local-only.txt", "local change\n");
+    git::run(&copy, &["switch", "-q", "-c", "remote-branch"]).unwrap();
+    write(&copy, "remote-only.txt", "remote change\n");
+    write(&copy, "a.txt", "before edit\n");
+    commit_all(&copy, "remote setup");
+    write(&copy, "remote-dirty.txt", "dirty on remote\n");
+
+    let mut ui = open_with_machines(&root, vec![machine]);
+    // Local changes show before switching.
+    ui.app.wait_for("id:change-u-local-only.txt").unwrap();
+
+    // Switch to Shim from the top bar.
+    ui.press("id:machines-button");
+    ui.press("id:machine-menu-shim");
+    ui.until("remote repo loaded", |ws| {
+        ws.active()
+            .is_some_and(|repo| repo.status.branch.as_deref() == Some("remote-branch"))
+    });
+    // Changes pane shows only Shim's working tree.
+    ui.app.wait_for("id:change-u-remote-dirty.txt").unwrap();
+    assert!(!ui.app.screen().shows("id:change-u-local-only.txt"));
+
+    // Stage and commit on Shim directly.
+    ui.press("text:Stage All");
+    ui.until("remote file staged", |ws| {
+        ws.active().is_some_and(|repo| {
+            repo.status
+                .entries
+                .iter()
+                .any(|e| e.path == "remote-dirty.txt" && e.staged.is_some())
+        })
+    });
+    ui.type_into("id:commit-message", "Committed from remote view");
+    ui.ws(|ws| ws.commit());
+    ui.until("remote commit finished", |ws| {
+        ws.active()
+            .is_some_and(|repo| repo.status.entries.is_empty())
+    });
+    // Commit landed on Shim's copy, not on local root.
+    assert_eq!(last_subject(&copy), "Committed from remote view");
+    assert_ne!(last_subject(&root), "Committed from remote view");
+
+    // History shows Shim's commits.
+    ui.press("id:tab-history");
+    ui.until("remote history loaded", |ws| {
+        ws.history.with(|h| {
+            h.first()
+                .is_some_and(|c| c.subject == "Committed from remote view")
+        })
+    });
+
+    // Files pane lists and edits Shim's files remotely.
+    ui.press("id:tab-files");
+    ui.app.wait_for("id:tree-a.txt").unwrap();
+    ui.press("id:tree-a.txt");
+    ui.until("remote file opened in editor", |ws| {
+        ws.editing
+            .with(|e| e.as_ref().is_some_and(|e| e.saved == "before edit\n"))
+    });
+    ui.ws(|ws| ws.editor_changed(&SharedString::from("edited remotely\n")));
+    ui.ws(|ws| ws.save());
+    ui.until("remote file saved", |ws| {
+        ws.editing.with(|e| {
+            e.as_ref()
+                .is_some_and(|e| !e.dirty && e.saved == "edited remotely\n")
+        })
+    });
+    assert_eq!(
+        std::fs::read_to_string(copy.join("a.txt")).unwrap(),
+        "edited remotely\n"
+    );
+    assert_ne!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "edited remotely\n"
+    );
+
+    // Return to This Machine via the top-bar machine switcher.
+    ui.press("id:machines-button");
+    ui.press("id:machine-menu-local");
+    ui.until("returned to This Machine", |ws| {
+        ws.active_machine.get_untracked().is_none()
+    });
+    ui.press("id:tab-changes");
+    ui.app.wait_for("id:change-u-local-only.txt").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_search_and_worktree_switch_stay_on_the_remote_machine() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    write(&copy, "findme.txt", "unique_remote_token\n");
+    commit_all(&copy, "add remote token");
+    let wt = copy.parent().unwrap().join("app-wt");
+    git::run(
+        &copy,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-remote",
+            wt.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    write(&wt, "wt-only.txt", "inside worktree\n");
+
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:machines-button");
+    ui.press("id:machine-menu-shim");
+    ui.until("remote repo with worktree loaded", |ws| {
+        ws.active().is_some_and(|repo| repo.worktrees.len() == 2)
+    });
+
+    // Search finds content on Shim (not local).
+    ui.press("id:tab-search");
+    ui.type_into("id:search-field", "unique_remote_token");
+    ui.until("remote search found token", |ws| {
+        ws.search
+            .results
+            .with(|r| r.files.iter().any(|g| g.rel == "findme.txt"))
+    });
+
+    // Switch remote worktree in-place from the top bar worktree dropdown.
+    ui.press("id:worktree-button");
+    ui.press("id:worktree-item-app-wt");
+    ui.until("switched to remote worktree", |ws| {
+        ws.active()
+            .is_some_and(|repo| repo.status.branch.as_deref() == Some("wt-remote"))
+    });
+    assert_eq!(
+        ui.ws(|ws| ws.active_machine.get_untracked()).as_deref(),
+        Some("shim")
+    );
+    ui.press("id:tab-changes");
+    ui.app.wait_for("id:change-u-wt-only.txt").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_machine_shows_recovery_banner_to_return_local() {
+    let (_dir, root) = nested_repo();
+    crate::machine::testing::install_shim();
+    let machine = crate::machine::Machine::new("Down", "offline-box", &[]);
+    let mut ui = open_with_machines(&root, vec![machine]);
+    ui.press("id:machines-button");
+    ui.press("id:machine-menu-down");
+    ui.app.wait_for("id:remote-banner").unwrap();
+    ui.until("offline issue reported", |ws| {
+        ws.remote_issue.with(Option::is_some)
+    });
+    ui.press("id:remote-banner-local");
+    ui.app.wait_for_gone("id:remote-banner", PATIENCE).unwrap();
+    assert_eq!(ui.ws(|ws| ws.active_machine.get_untracked()), None);
 }

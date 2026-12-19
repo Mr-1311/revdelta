@@ -1,8 +1,6 @@
 //! Every function returns unified patch text, ready for `DiffFile::parse`.
 
-use std::path::Path;
-
-use super::{Result, run, run_allowing};
+use super::{AsTarget, Result, TargetRef, run, run_allowing};
 
 /// How much unchanged text surrounds each change in a patch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,14 +22,14 @@ impl Context {
 }
 
 /// Worktree against the index.
-pub fn unstaged(repo: &Path, path: &str, context: Context) -> Result<String> {
+pub fn unstaged(repo: impl AsTarget, path: &str, context: Context) -> Result<String> {
     run(repo, &["diff", context.flag(), "--", path])
 }
 
 /// Index against HEAD. A file staged as renamed names its old path too,
 /// so the rename is found.
 pub fn staged(
-    repo: &Path,
+    repo: impl AsTarget,
     path: &str,
     orig_path: Option<&str>,
     context: Context,
@@ -43,18 +41,21 @@ pub fn staged(
 }
 
 /// An untracked file, shown as entirely added.
-pub fn untracked(repo: &Path, path: &str) -> Result<String> {
-    run_allowing(
-        repo,
-        &["diff", "--no-index", "--", "/dev/null", path],
-        &[0, 1],
-    )
+pub fn untracked(repo: impl AsTarget, path: &str) -> Result<String> {
+    let target = repo.as_target();
+    let null = match target {
+        TargetRef::Remote { machine, .. } if machine.os() == crate::machine::RemoteOs::Windows => {
+            "NUL"
+        }
+        _ => "/dev/null",
+    };
+    run_allowing(target, &["diff", "--no-index", "--", null, path], &[0, 1])
 }
 
 /// What a commit changed in one file (a merge: against its first parent).
 /// A renamed file names its old path too, so the rename is found.
 pub fn commit_file(
-    repo: &Path,
+    repo: impl AsTarget,
     hash: &str,
     path: &str,
     orig_path: Option<&str>,

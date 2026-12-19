@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Result, run};
+use super::{AsTarget, Result, TargetRef, run};
 
 /// What git is in the middle of, read from the files it leaves in `.git`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,28 +74,40 @@ pub fn git_dir(repo: &Path) -> PathBuf {
 }
 
 /// What the repository is in the middle of, if anything.
-pub fn in_progress(repo: &Path) -> Option<Operation> {
-    let dir = git_dir(repo);
-    if dir.join("rebase-merge").is_dir() || dir.join("rebase-apply").is_dir() {
-        Some(Operation::Rebase)
-    } else if dir.join("MERGE_HEAD").is_file() {
-        Some(Operation::Merge)
-    } else if dir.join("CHERRY_PICK_HEAD").is_file() {
-        Some(Operation::CherryPick)
-    } else if dir.join("REVERT_HEAD").is_file() {
-        Some(Operation::Revert)
-    } else {
-        None
+pub fn in_progress(repo: impl AsTarget) -> Option<Operation> {
+    match repo.as_target() {
+        TargetRef::Local(repo) => {
+            let dir = git_dir(repo);
+            if dir.join("rebase-merge").is_dir() || dir.join("rebase-apply").is_dir() {
+                Some(Operation::Rebase)
+            } else if dir.join("MERGE_HEAD").is_file() {
+                Some(Operation::Merge)
+            } else if dir.join("CHERRY_PICK_HEAD").is_file() {
+                Some(Operation::CherryPick)
+            } else if dir.join("REVERT_HEAD").is_file() {
+                Some(Operation::Revert)
+            } else {
+                None
+            }
+        }
+        TargetRef::Remote { machine, path } => crate::machine::remote::in_progress(machine, path)
+            .ok()
+            .flatten(),
     }
+}
+
+/// Strips `#` comment lines from git's `MERGE_MSG`.
+pub(crate) fn clean_prepared_message(text: &str) -> Option<String> {
+    let message: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    let message = message.join("\n").trim().to_string();
+    (!message.is_empty()).then_some(message)
 }
 
 /// The message git prepared for the commit that ends what is in progress,
 /// without its `#` comments.
 pub fn prepared_message(repo: &Path) -> Option<String> {
     let text = std::fs::read_to_string(git_dir(repo).join("MERGE_MSG")).ok()?;
-    let message: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
-    let message = message.join("\n").trim().to_string();
-    (!message.is_empty()).then_some(message)
+    clean_prepared_message(&text)
 }
 
 /// What a merge in progress is bringing in, read from the message git
@@ -113,43 +125,55 @@ pub fn merge_source(message: &str) -> Option<String> {
 
 /// The branch a rebase in progress is replaying (`feature`), whose commits
 /// are "theirs" while it runs, the branch it goes onto being "ours".
-pub fn rebase_branch(repo: &Path) -> Option<String> {
-    let dir = git_dir(repo);
-    let text = ["rebase-merge", "rebase-apply"]
-        .iter()
-        .find_map(|folder| std::fs::read_to_string(dir.join(folder).join("head-name")).ok())?;
+pub fn rebase_branch(repo: impl AsTarget) -> Option<String> {
+    let text = match repo.as_target() {
+        TargetRef::Local(repo) => {
+            let dir = git_dir(repo);
+            ["rebase-merge", "rebase-apply"].iter().find_map(|folder| {
+                std::fs::read_to_string(dir.join(folder).join("head-name")).ok()
+            })?
+        }
+        TargetRef::Remote { machine, path } => {
+            crate::machine::remote::rebase_head_name(machine, path).ok()??
+        }
+    };
     let name = text.trim();
     let name = name.strip_prefix("refs/heads/").unwrap_or(name);
     (!name.is_empty() && name != "detached HEAD").then(|| name.to_string())
 }
 
 /// The commits `other` has that HEAD does not: what merging it brings in.
-pub fn incoming(repo: &Path, other: &str) -> Result<u32> {
+pub fn incoming(repo: impl AsTarget, other: &str) -> Result<u32> {
     let out = run(repo, &["rev-list", "--count", &format!("HEAD..{other}")])?;
     Ok(out.trim().parse().unwrap_or(0))
 }
 
-fn head(repo: &Path) -> Option<String> {
+fn head(repo: impl AsTarget) -> Option<String> {
     run(repo, &["rev-parse", "-q", "--verify", "HEAD"])
         .ok()
         .map(|out| out.trim().to_string())
 }
 
 /// Merges `other` into the current branch, fast-forwarding when it can.
-pub fn merge(repo: &Path, other: &str) -> Result<Outcome> {
+pub fn merge(repo: impl AsTarget, other: &str) -> Result<Outcome> {
     merge_with_message(repo, other, None)
 }
 
 /// [`merge`], a merge commit (if one is made) saying `message` instead of
 /// what git would write: "Merge commit 'refs/machines/…'" says nothing to
 /// a person.
-pub fn merge_with_message(repo: &Path, other: &str, message: Option<&str>) -> Result<Outcome> {
-    if incoming(repo, other)? == 0 {
+pub fn merge_with_message(
+    repo: impl AsTarget,
+    other: &str,
+    message: Option<&str>,
+) -> Result<Outcome> {
+    let target = repo.as_target();
+    if incoming(target, other)? == 0 {
         return Ok(Outcome::UpToDate);
     }
-    let before = head(repo);
-    let target = run(
-        repo,
+    let before = head(target);
+    let target_rev = run(
+        target,
         &[
             "rev-parse",
             "-q",
@@ -164,27 +188,27 @@ pub fn merge_with_message(repo: &Path, other: &str, message: Option<&str>) -> Re
         args.extend(["-m", message]);
     }
     args.push(other);
-    match run(repo, &args) {
+    match run(target, &args) {
         Ok(_) => {
             // A merge commit is new, so HEAD landing on `other` itself is a
             // fast-forward, even when `other` is a merge commit.
-            let after = head(repo);
+            let after = head(target);
             Ok(match () {
                 _ if after == before => Outcome::UpToDate,
-                _ if after.is_some() && after == target => Outcome::FastForward,
+                _ if after.is_some() && after == target_rev => Outcome::FastForward,
                 _ => Outcome::Merged,
             })
         }
         // A merge that stopped on conflicts fails but leaves MERGE_HEAD:
         // that is a state to resolve, not an error to show.
-        Err(_) if in_progress(repo) == Some(Operation::Merge) => Ok(Outcome::Conflicts),
+        Err(_) if in_progress(target) == Some(Operation::Merge) => Ok(Outcome::Conflicts),
         Err(err) => Err(err),
     }
 }
 
 /// Gives up what is in progress, putting the branch and files back as they
 /// were before it started.
-pub fn abort(repo: &Path, operation: Operation) -> Result<()> {
+pub fn abort(repo: impl AsTarget, operation: Operation) -> Result<()> {
     run(repo, &[operation.command(), "--abort"]).map(drop)
 }
 
@@ -199,25 +223,35 @@ pub enum Side {
 
 /// Resolves conflicted `path` with one side's whole file, and marks it
 /// resolved. `deleted`: that side deleted the file, so keeping it deletes it.
-pub fn take(repo: &Path, path: &str, side: Side, deleted: bool) -> Result<()> {
+pub fn take(repo: impl AsTarget, path: &str, side: Side, deleted: bool) -> Result<()> {
+    let target = repo.as_target();
     if deleted {
-        return run(repo, &["rm", "-q", "--", path]).map(drop);
+        return run(target, &["rm", "-q", "--", path]).map(drop);
     }
     let flag = match side {
         Side::Ours => "--ours",
         Side::Theirs => "--theirs",
     };
-    run(repo, &["checkout", flag, "--", path])?;
-    run(repo, &["add", "--", path]).map(drop)
+    run(target, &["checkout", flag, "--", path])?;
+    run(target, &["add", "--", path]).map(drop)
 }
 
 /// Marks conflicted `path` resolved as it is on disk; one that is no longer
 /// there is resolved as deleted.
-pub fn mark_resolved(repo: &Path, path: &str) -> Result<()> {
-    if repo.join(path).exists() {
-        run(repo, &["add", "--", path]).map(drop)
+pub fn mark_resolved(repo: impl AsTarget, path: &str) -> Result<()> {
+    let target = repo.as_target();
+    let exists = match target {
+        TargetRef::Local(local) => local.join(path).exists(),
+        TargetRef::Remote {
+            machine,
+            path: root,
+        } => crate::machine::remote::path_exists(machine, &machine.join_path(root, path))
+            .unwrap_or(false),
+    };
+    if exists {
+        run(target, &["add", "--", path]).map(drop)
     } else {
-        run(repo, &["rm", "-q", "--cached", "--", path]).map(drop)
+        run(target, &["rm", "-q", "--cached", "--", path]).map(drop)
     }
 }
 

@@ -683,3 +683,147 @@ fn merging_waits_for_the_branch_it_was_asked_for() {
     run(&here, &["switch", "-q", "--detach", "HEAD"]).unwrap();
     assert!(fetch::check_branch(&here, "main").is_err());
 }
+
+#[test]
+fn load_repo_reads_status_branches_remotes_worktrees_in_one_call() {
+    let Pair {
+        there,
+        machine,
+        _dirs,
+        ..
+    } = pair();
+    run(&there, &["branch", "topic"]).unwrap();
+    let wt = there.parent().unwrap().join("linked-wt");
+    run(
+        &there,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-branch",
+            wt.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    write(&there, "a.txt", "modified\n");
+    write(&there, "staged.txt", "staged\n");
+    run(&there, &["add", "staged.txt"]).unwrap();
+    write(&there, "untracked.txt", "fresh\n");
+
+    let loaded = remote::load_repo(&machine, &text(&there), "app".into()).unwrap();
+    assert_eq!(loaded.name, "app");
+    assert_eq!(loaded.status.branch.as_deref(), Some("main"));
+    assert_eq!(loaded.status.entries.len(), 3);
+    assert!(loaded.branches.iter().any(|b| b.name == "topic"));
+    assert!(loaded.branches.iter().any(|b| b.name == "wt-branch"));
+    assert!(loaded.remotes.iter().any(|r| r.name == "origin"));
+    assert_eq!(loaded.worktrees.len(), 2);
+    assert!(loaded.last_commit_time.is_some());
+}
+
+#[test]
+fn remote_filesystem_and_search_ops_round_trip() {
+    let dir = repo();
+    let copy = dir.path().join("project");
+    std::fs::create_dir(&copy).unwrap();
+    run(&copy, &["init", "-q", "-b", "main"]).unwrap();
+    run(&copy, &["config", "user.name", "T"]).unwrap();
+    run(&copy, &["config", "user.email", "t@example.com"]).unwrap();
+    std::fs::create_dir(copy.join("sub")).unwrap();
+    write(&copy, "sub/hello.txt", "alpha needle beta\nsecond line\n");
+    run(&copy, &["add", "-A"]).unwrap();
+    run(&copy, &["commit", "-q", "-m", "init"]).unwrap();
+    write(&copy, "extra.txt", "untracked needle here\n");
+
+    let machine = testing::machine(&[]);
+    let root = text(&copy);
+
+    let entries = remote::read_dir(&machine, &root).unwrap();
+    assert!(entries.iter().any(|e| e.name == "sub" && e.is_dir));
+    assert!(entries.iter().any(|e| e.name == "extra.txt" && !e.is_dir));
+    assert!(!entries.iter().any(|e| e.name == ".git"));
+
+    let file_path = text(&copy.join("sub/hello.txt"));
+    let body = remote::read_text(&machine, &file_path, 1024 * 1024).unwrap();
+    assert_eq!(body, "alpha needle beta\nsecond line\n");
+
+    remote::write_file(&machine, &file_path, b"updated 'quoted' $value\nline 2\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy.join("sub/hello.txt")).unwrap(),
+        "updated 'quoted' $value\nline 2\n"
+    );
+
+    let found =
+        remote::search_repo(&machine, &root, "needle", crate::search::Options::default()).unwrap();
+    assert!(
+        found
+            .files
+            .iter()
+            .any(|g| g.rel == "extra.txt" && g.lines.len() == 1),
+        "{found:?}"
+    );
+    let by_name =
+        remote::search_repo(&machine, &root, "hello", crate::search::Options::default()).unwrap();
+    assert!(
+        by_name.names.iter().any(|n| n.rel == "sub/hello.txt"),
+        "{by_name:?}"
+    );
+
+    let extra_path = text(&copy.join("extra.txt"));
+    remote::delete_paths(&machine, &[extra_path]).unwrap();
+    assert!(!copy.join("extra.txt").exists());
+}
+
+#[test]
+fn git_target_remote_operations_work_across_modules() {
+    let Pair {
+        origin: _origin,
+        there,
+        machine,
+        _dirs,
+        ..
+    } = pair();
+    let target = crate::git::Target::remote(machine.clone(), text(&there));
+
+    // Create & switch branch remotely.
+    crate::git::branch::create(&target, "feature", None).unwrap();
+    assert_eq!(
+        crate::git::status::status(&target)
+            .unwrap()
+            .branch
+            .as_deref(),
+        Some("feature")
+    );
+
+    // Stage and commit via stdin remotely.
+    write(&there, "remote.txt", "line one\nline two\n");
+    crate::git::run(&target, &["add", "remote.txt"]).unwrap();
+    crate::git::commit::commit(&target, "Remote commit\n\nwith body", false).unwrap();
+
+    // Blame and streaming stats remotely.
+    let blame = crate::git::blame::blame(&target, "remote.txt", None).unwrap();
+    assert_eq!(blame.lines.len(), 2);
+    assert_eq!(blame.commits[blame.lines[0] as usize].author, "Test");
+
+    let stats_history = crate::git::stats::load(&target).unwrap();
+    assert!(stats_history.commits.len() >= 2);
+
+    // Push with progress streaming remotely.
+    let mut progress_seen = false;
+    crate::git::sync::push(
+        &target,
+        "feature",
+        crate::git::sync::Upstream::Publish { remote: "origin" },
+        |_| progress_seen = true,
+    )
+    .unwrap();
+    assert!(
+        run(
+            &there,
+            &["rev-parse", "-q", "--verify", "refs/remotes/origin/feature"]
+        )
+        .is_ok()
+    );
+    let _ = progress_seen;
+}

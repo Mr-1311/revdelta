@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::log::parse_numstat;
-use super::{Result, run};
+use super::{AsTarget, Result, TargetRef, run};
 
 /// The tree of no files: what an unborn branch's changes are against.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -65,14 +65,15 @@ impl Uncommitted {
 
 /// Counts the uncommitted changes of `repo`, whose untracked files (as
 /// `git status` lists them, relative to it) are `untracked`.
-pub fn uncommitted(repo: &Path, untracked: &[String]) -> Result<Uncommitted> {
+pub fn uncommitted(repo: impl AsTarget, untracked: &[String]) -> Result<Uncommitted> {
+    let target = repo.as_target();
     type Counts = Vec<(String, Option<u32>, Option<u32>)>;
     let numstat = |args: &[&str]| -> Result<Counts> {
         let mut all = vec!["diff", "--numstat", "-z", "--no-color", "-M"];
         all.extend_from_slice(args);
-        Ok(parse_numstat(&run(repo, &all)?))
+        Ok(parse_numstat(&run(target, &all)?))
     };
-    let has_head = run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
+    let has_head = run(target, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
     let base = if has_head { "HEAD" } else { EMPTY_TREE };
     let staged = numstat(&["--cached", base])?;
     let unstaged = numstat(&[])?;
@@ -94,19 +95,56 @@ pub fn uncommitted(repo: &Path, untracked: &[String]) -> Result<Uncommitted> {
             out.total.removed += u64::from(removed);
         }
     }
-    for (index, path) in untracked.iter().enumerate() {
-        paths.insert(path);
-        if index >= MAX_FILES {
-            out.untracked.files += 1;
-            out.skipped += 1;
-            continue;
+    match target {
+        TargetRef::Local(local) => {
+            for (index, path) in untracked.iter().enumerate() {
+                paths.insert(path);
+                if index >= MAX_FILES {
+                    out.untracked.files += 1;
+                    out.skipped += 1;
+                    continue;
+                }
+                match count_lines(&local.join(path)) {
+                    Some(Some(lines)) => out.untracked.add(Some(lines), Some(0)),
+                    Some(None) => out.untracked.add(None, None),
+                    None => {
+                        out.untracked.files += 1;
+                        out.skipped += 1;
+                    }
+                }
+            }
         }
-        match count_lines(&repo.join(path)) {
-            Some(Some(lines)) => out.untracked.add(Some(lines), Some(0)),
-            Some(None) => out.untracked.add(None, None),
-            None => {
-                out.untracked.files += 1;
-                out.skipped += 1;
+        TargetRef::Remote {
+            machine,
+            path: root,
+        } => {
+            let cap = untracked.len().min(MAX_FILES);
+            let counts = if cap > 0 {
+                crate::machine::remote::count_untracked_lines(
+                    machine,
+                    root,
+                    &untracked[..cap],
+                    MAX_READ,
+                )
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for (index, path) in untracked.iter().enumerate() {
+                paths.insert(path);
+                if index >= MAX_FILES {
+                    out.untracked.files += 1;
+                    out.skipped += 1;
+                    continue;
+                }
+                match counts.get(index).copied().flatten() {
+                    Some(Some(lines)) => out.untracked.add(Some(lines), Some(0)),
+                    Some(None) => out.untracked.add(None, None),
+                    None => {
+                        out.untracked.files += 1;
+                        out.skipped += 1;
+                    }
+                }
             }
         }
     }

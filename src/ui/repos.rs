@@ -82,7 +82,7 @@ fn counts(ahead: u32, behind: u32) -> Option<String> {
 /// The selected repository's name, opening the list of the project's
 /// repositories (with a filter once there are many).
 pub fn repo_button(ws: Ws) -> AnyElement {
-    let label = computed(move || ws.active().map(|repo| repo.name).unwrap_or_default());
+    let label = computed(move || ws.local_active().map(|repo| repo.name).unwrap_or_default());
     filter_menu_button(
         Icon::FolderGit2,
         move || SharedString::from(label.get()),
@@ -98,7 +98,7 @@ pub fn repo_button(ws: Ws) -> AnyElement {
 /// A row per repository: its name, branch, how it stands with its remote
 /// and its changes; the selected one checked.
 fn repo_items(ws: Ws) -> Vec<Entry> {
-    let chosen = ws.active().map(|repo| repo.path);
+    let chosen = ws.local_active().map(|repo| repo.path);
     let mut entries = vec![Entry::Label("Repositories".into())];
     for repo in ws.repos.get() {
         let target = repo.path.clone();
@@ -163,7 +163,9 @@ fn repo_footer(ws: Ws) -> Vec<Entry> {
             .keys(Command::FetchAll.key_label())
             .disabled(ws.fetching_all.get()),
     ];
-    if let Some(repo) = ws.active() {
+    if !ws.is_remote()
+        && let Some(repo) = ws.local_active()
+    {
         let path = repo.path.clone();
         entries.push(item(reveal_label(), move || reveal(&path)).icon(Icon::FolderOpen));
     }

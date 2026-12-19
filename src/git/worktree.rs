@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Result, run};
+use super::{AsTarget, Result, run};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worktree {
@@ -30,14 +30,14 @@ impl Worktree {
 
 /// The worktrees of the repository `repo` belongs to (any of them), the
 /// main one first.
-pub fn list(repo: &Path) -> Result<Vec<Worktree>> {
+pub fn list(repo: impl AsTarget) -> Result<Vec<Worktree>> {
     let out = run(repo, &["worktree", "list", "--porcelain", "-z"])?;
     Ok(parse(&out))
 }
 
 /// Reads `git worktree list --porcelain -z`: attributes end in NUL, and an
 /// empty one ends each worktree.
-fn parse(out: &str) -> Vec<Worktree> {
+pub(crate) fn parse(out: &str) -> Vec<Worktree> {
     let mut worktrees: Vec<Worktree> = Vec::new();
     let mut current: Option<Worktree> = None;
     for field in out.split('\0') {
@@ -95,7 +95,7 @@ pub enum NewBranch {
 }
 
 /// Makes a worktree at `folder`, which must not exist or be empty.
-pub fn add(repo: &Path, folder: &Path, branch: &NewBranch) -> Result<()> {
+pub fn add(repo: impl AsTarget, folder: &Path, branch: &NewBranch) -> Result<()> {
     let folder = folder.to_string_lossy();
     let mut args = vec!["worktree", "add", "--quiet"];
     match branch {
@@ -110,7 +110,7 @@ pub fn add(repo: &Path, folder: &Path, branch: &NewBranch) -> Result<()> {
 
 /// Deletes the worktree at `folder`. Git refuses one with changes or
 /// untracked files unless `force`, and a locked one always.
-pub fn remove(repo: &Path, folder: &Path, force: bool) -> Result<()> {
+pub fn remove(repo: impl AsTarget, folder: &Path, force: bool) -> Result<()> {
     let folder = folder.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -121,11 +121,11 @@ pub fn remove(repo: &Path, folder: &Path, force: bool) -> Result<()> {
 }
 
 /// Forgets the worktrees whose folders are gone.
-pub fn prune(repo: &Path) -> Result<()> {
+pub fn prune(repo: impl AsTarget) -> Result<()> {
     run(repo, &["worktree", "prune"]).map(drop)
 }
 
-pub fn lock(repo: &Path, folder: &Path) -> Result<()> {
+pub fn lock(repo: impl AsTarget, folder: &Path) -> Result<()> {
     run(
         repo,
         &["worktree", "lock", folder.to_string_lossy().as_ref()],
@@ -133,7 +133,7 @@ pub fn lock(repo: &Path, folder: &Path) -> Result<()> {
     .map(drop)
 }
 
-pub fn unlock(repo: &Path, folder: &Path) -> Result<()> {
+pub fn unlock(repo: impl AsTarget, folder: &Path) -> Result<()> {
     run(
         repo,
         &["worktree", "unlock", folder.to_string_lossy().as_ref()],
@@ -164,7 +164,7 @@ pub fn default_folder(main: &Path, branch: &str) -> PathBuf {
 }
 
 /// Commits `branch` has that `base` lacks, and the other way round.
-pub fn ahead_behind(repo: &Path, base: &str, branch: &str) -> Result<(u32, u32)> {
+pub fn ahead_behind(repo: impl AsTarget, base: &str, branch: &str) -> Result<(u32, u32)> {
     let range = format!("{base}...{branch}");
     let out = run(repo, &["rev-list", "--left-right", "--count", &range])?;
     let mut counts = out
@@ -185,7 +185,12 @@ pub struct Unmerged {
 }
 
 /// The newest `limit` commits on `branch` that `base` lacks.
-pub fn unmerged(repo: &Path, base: &str, branch: &str, limit: usize) -> Result<Vec<Unmerged>> {
+pub fn unmerged(
+    repo: impl AsTarget,
+    base: &str,
+    branch: &str,
+    limit: usize,
+) -> Result<Vec<Unmerged>> {
     let range = format!("{base}..{branch}");
     let limit = format!("--max-count={limit}");
     let out = run(
@@ -207,7 +212,7 @@ pub fn unmerged(repo: &Path, base: &str, branch: &str, limit: usize) -> Result<V
 
 /// The folder git keeps what the worktrees share in: the main worktree's
 /// `.git`.
-pub fn common_dir(repo: &Path) -> Result<PathBuf> {
+pub fn common_dir(repo: impl AsTarget) -> Result<PathBuf> {
     let out = run(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

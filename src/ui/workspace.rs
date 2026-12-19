@@ -211,13 +211,15 @@ fn project_page(ws: Ws) -> View {
 // --- Bar ----------------------------------------------------------------------
 
 /// What acts on the selected repository, under the tabs: on the left the
-/// repository (in a project of several) and its branch, as a breadcrumb;
-/// its remote and the terminal on the right.
+/// machine (when others are added), repository (in a project of several),
+/// worktree (when linked) and branch, as a breadcrumb; its remote and the
+/// terminal on the right.
 fn bar(ws: Ws) -> View {
     let several = computed(move || ws.repos.with(|repos| repos.len() > 1));
-    let any = computed(move || ws.repos.with(|repos| !repos.is_empty()));
+    let any = computed(move || ws.active().is_some());
     // A repository with worktrees besides its own folder names the one shown.
     let linked = computed(move || ws.active().is_some_and(|repo| repo.worktrees.len() > 1));
+    let remote = computed(move || ws.is_remote());
     view()
         .flex_row()
         .flex_none()
@@ -227,7 +229,14 @@ fn bar(ws: Ws) -> View {
         .gap_1()
         .bg(c("background"))
         .border_b_1()
-        .border_color(c("border"))
+        .border_color(move || {
+            if remote.get() {
+                tok("primary").opacity(0.45)
+            } else {
+                tok("border")
+            }
+        })
+        .child(super::machines::bar_button(ws))
         .child(when(
             move || several.get(),
             move || {
@@ -260,7 +269,6 @@ fn bar(ws: Ws) -> View {
         ))
         .child(dynamic(move || operation_pill(ws)))
         .child(spacer())
-        .child(super::machines::bar_button(ws))
         .child(dynamic(move || dialogs::remote_menu(ws)))
         .child(dynamic(move || history_panel::sync_buttons(ws)))
         .child(divider())
@@ -438,6 +446,9 @@ fn rail(ws: Ws) -> View {
     // a dot says the others have some too.
     let changes = computed(move || ws.active().map_or(0, |repo| repo.status.entries.len()));
     let elsewhere = computed(move || {
+        if ws.is_remote() {
+            return false;
+        }
         let chosen = ws.active().map(|repo| repo.path);
         ws.repos.with(|repos| {
             repos
@@ -628,6 +639,7 @@ fn main_pane(ws: Ws) -> View {
     view()
         .flex_1()
         .bg(c("background"))
+        .child(dynamic(move || remote_banner(ws)))
         .child(dynamic(move || {
             ws.error.get().map(|error| error_banner(ws, error))
         }))
@@ -673,7 +685,7 @@ fn content(ws: Ws) -> AnyElement {
         .into_element(),
         (Some(_), None) if ws.media.with(Option::is_some) => {
             let (path, kind) = ws.media.get_untracked().expect("checked");
-            super::media_view::media(path, kind).into_element()
+            super::media_view::media(path, kind, ws.active_machine_untracked()).into_element()
         }
         (Some(_), None) if ws.preview.with(Option::is_some) => {
             super::preview::preview(ws).into_element()
@@ -922,26 +934,95 @@ fn error_banner(ws: Ws, error: SharedString) -> View {
         .child(icon_button(Icon::X, "Dismiss", move || ws.error.set(None)))
 }
 
+/// Banner shown above the workspace when viewing a remote machine that is
+/// offline, has an auth/host-key/git error, or does not have a copy of this
+/// repository. Always offers a 1-click return to This Machine.
+fn remote_banner(ws: Ws) -> Option<View> {
+    use super::state::RemoteViewIssue;
+    if ws.tab.get() == Tab::Machines {
+        return None;
+    }
+    let issue = ws.remote_issue.get()?;
+    let (which, color, title, action) = match issue {
+        RemoteViewIssue::Offline { machine_name } => (
+            Icon::Clock,
+            "muted-foreground",
+            format!("{machine_name} is offline"),
+            Some(("Retry", false)),
+        ),
+        RemoteViewIssue::NotFound {
+            machine_name,
+            repo_name,
+        } => (
+            Icon::SearchX,
+            "muted-foreground",
+            format!("No copy of {repo_name} found on {machine_name}"),
+            Some(("Look Again", true)),
+        ),
+        RemoteViewIssue::Error { machine, error } => {
+            let (title, _) = super::machines::explain(&machine, &error, None);
+            (Icon::TriangleAlert, "yellow", title, Some(("Retry", false)))
+        }
+    };
+    let mut row = view()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .bg(move || tok(color).opacity(0.10))
+        .border_b_1()
+        .border_color(move || tok(color).opacity(0.30))
+        .test_id("remote-banner")
+        .child(row_icon(which, c(color)))
+        .child(
+            text(title)
+                .flex_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c("foreground")),
+        );
+    if let Some((label, force_find)) = action {
+        row = row.child(btn(
+            Tone::Secondary,
+            Size::Tiny,
+            Some(if force_find {
+                Icon::Search
+            } else {
+                Icon::RefreshCw
+            }),
+            Some(label.into()),
+            move || ws.refresh_remote(force_find),
+        ));
+    }
+    row = row.child(
+        btn(
+            Tone::Outline,
+            Size::Tiny,
+            Some(Icon::HardDrive),
+            Some("This Machine".into()),
+            move || ws.set_active_machine(None, None),
+        )
+        .test_id("remote-banner-local"),
+    );
+    Some(row)
+}
+
 /// A project-relative path: the folder muted, the name in full. Short of
 /// room, the folder gives way first, then the name.
 pub fn path_label(ws: Ws, path: &Path) -> View {
-    let rel = ws
-        .project
-        .with_untracked(|project| {
-            project
-                .as_deref()
-                .and_then(|project| path.strip_prefix(project).ok())
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_else(|| path.to_path_buf());
-    let name = display_name(&rel);
-    let dir = rel
-        .parent()
-        .map(|dir| dir.display().to_string())
+    let rel_str = untracked(|| ws.tree_root())
+        .and_then(|root| ws.relative_in(&root, path))
+        .unwrap_or_else(|| path.display().to_string());
+    let name = display_name(Path::new(&rel_str));
+    let dir = rel_str
+        .rsplit_once(['/', '\\'])
+        .map(|(dir, _)| dir.to_string())
         .filter(|dir| !dir.is_empty());
     // The folder or the name cut short: the hint shows the whole path.
     let clip = Clip::new();
-    let full = rel.display().to_string();
+    let full = rel_str;
     let label = view()
         .flex_row()
         .items_center()
@@ -1065,12 +1146,16 @@ fn open_button(path: PathBuf) -> AnyElement {
 /// "2 of 5" and the arrows that step through the changed files of the
 /// shown change's repository.
 fn file_stepper(ws: Ws, selection: crate::app::Selection) -> View {
-    let selections: Vec<_> = ws
-        .repos
-        .with(|repos| super::state::change_selections(repos))
-        .into_iter()
-        .filter(|row| row.repo == selection.repo)
-        .collect();
+    let selections: Vec<_> = if ws.is_remote() {
+        let repos: Vec<_> = ws.active().into_iter().collect();
+        super::state::change_selections(&repos)
+    } else {
+        ws.repos
+            .with(|repos| super::state::change_selections(repos))
+    }
+    .into_iter()
+    .filter(|row| row.repo == selection.repo)
+    .collect();
     let position = selections.iter().position(|row| *row == selection);
     stepper(ws, position, selections.len())
 }
@@ -1127,6 +1212,7 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             Shown::Change(selection) => Some(selection.staged),
             _ => None,
         };
+        let remote = ws.is_remote();
         return Some(
             toolbar()
                 .child(
@@ -1134,21 +1220,23 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                         .child(path_label(ws, &path))
                         .child(staged.map(status_chip)),
                 )
-                .child(toolbar_end().child(open_button(path)))
+                .child(toolbar_end().child((!remote).then(|| open_button(path))))
                 .into_element(),
         );
     }
     if let Some(preview) = ws.preview.get() {
+        let remote = ws.is_remote();
         let (path, staged) = match &shown {
             Shown::File(path) => (path.clone(), None),
-            Shown::Change(selection) => {
-                (selection.repo.join(&selection.path), Some(selection.staged))
-            }
+            Shown::Change(selection) => (
+                ws.join_repo_file(&selection.repo, &selection.path),
+                Some(selection.staged),
+            ),
             Shown::Commit {
                 repo,
                 file: Some(file),
                 ..
-            } => (repo.join(file), None),
+            } => (ws.join_repo_file(repo, file), None),
             Shown::Commit { .. } => return None,
         };
         let info = (!preview.compare)
@@ -1156,7 +1244,7 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             .flatten();
         let changed =
             matches!(&shown, Shown::File(path) if untracked(|| ws.change_for(path)).is_some());
-        let external = path.is_file().then(|| path.clone());
+        let external = (!remote && path.is_file()).then(|| path.clone());
         return Some(
             toolbar()
                 .child(
@@ -1434,7 +1522,7 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
                                         Some("Back to File".into()),
                                         move || ws.back_to_file(),
                                     )
-                                    .disabled(!path.is_file())
+                                    .disabled(!ws.is_remote() && !path.is_file())
                                     .test_id("back-to-file"),
                                     "Open the file again where you were",
                                 ))
@@ -1444,8 +1532,8 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
             )
         }
         Shown::Change(selection) if ws.diff_error.with(Option::is_none) => {
-            let path = selection.repo.join(&selection.path);
-            let exists = path.is_file();
+            let path = ws.join_repo_file(&selection.repo, &selection.path);
+            let exists = ws.is_remote() || path.is_file();
             Some(
                 toolbar()
                     .child(

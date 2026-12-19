@@ -119,7 +119,9 @@ fn options(real: bool, batch: bool) -> Vec<String> {
         if let Some(path) = real.then(control_path).flatten() {
             option("ControlMaster=auto".into());
             option(format!("ControlPath={path}"));
-            option("ControlPersist=60".into());
+            // Outlives the 2.5-minute periodic probe so one TCP/SSH master
+            // stays warm across tabs, projects, and refreshes.
+            option("ControlPersist=300".into());
         }
     } else {
         option("ConnectTimeout=10".into());
@@ -313,6 +315,255 @@ pub(crate) fn run(
         stdout: take(stdout),
         stderr: String::from_utf8_lossy(&take(stderr)).into_owned(),
     })
+}
+
+/// Runs `command` on `target`, streaming stdout line-by-line (without
+/// trailing `\r`/`\n`) to `on_line`. Returning `false` from `on_line` stops
+/// ssh cleanly (for cancellation, e.g. Stats). Fails if ssh stalls past
+/// `limit` or exits non-zero.
+/// Blocking: run on a background thread.
+pub(crate) fn run_lines(
+    target: &str,
+    command: &str,
+    limit: Duration,
+    mut on_line: impl FnMut(&str) -> bool,
+) -> Result<()> {
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    check_target(target)?;
+    let _slot = Slot::take(target);
+    let (program, real) = program();
+    let mut cmd = crate::app::background_command(&program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .args(options(real, true))
+        .arg("-T")
+        .arg(target)
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            MachineError::other(format!(
+                "Could not run {}: {err}",
+                program.to_string_lossy()
+            ))
+        })?;
+
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+
+    let (heard, reads) = std::sync::mpsc::channel::<()>();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let pid = child.id();
+    let watch_timeout = timed_out.clone();
+    std::thread::spawn(move || {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match reads.recv_timeout(limit) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    watch_timeout.store(true, Ordering::SeqCst);
+                    crate::git::kill_group(pid);
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut reader =
+        std::io::BufReader::with_capacity(1 << 16, child.stdout.take().expect("piped"));
+    let mut buf = Vec::new();
+    let mut stopped_early = false;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let _ = heard.send(());
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                if !on_line(&String::from_utf8_lossy(&buf)) {
+                    stopped_early = true;
+                    crate::git::kill_group(pid);
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                drop(heard);
+                crate::git::kill_group(pid);
+                let _ = child.wait();
+                return Err(MachineError::other(format!("ssh read failed: {err}")));
+            }
+        }
+    }
+    drop(heard);
+    let status = child
+        .wait()
+        .map_err(|err| MachineError::other(format!("ssh did not finish: {err}")))?;
+    if stopped_early {
+        return Ok(());
+    }
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(MachineError::other(format!(
+            "The machine did not respond for {}, so the command was stopped",
+            crate::git::duration_words(limit)
+        )));
+    }
+    let stderr = stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(error(&Output {
+            code: status.code(),
+            stdout: Vec::new(),
+            stderr,
+        }))
+    }
+}
+
+/// Runs a remote git sync command (`fetch`/`pull`/`push --progress`) on
+/// `target`, streaming git's stderr progress lines to `on_progress`, and
+/// killing the process group if nothing arrives for `stall`.
+/// Blocking: run on a background thread.
+pub(crate) fn run_progress(
+    target: &str,
+    command: &str,
+    stall: Duration,
+    mut on_progress: impl FnMut(crate::git::Progress),
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    check_target(target)?;
+    let _slot = Slot::take(target);
+    let (program, real) = program();
+    let mut cmd = crate::app::background_command(&program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .args(options(real, true))
+        .arg("-T")
+        .arg(target)
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            MachineError::other(format!(
+                "Could not run {}: {err}",
+                program.to_string_lossy()
+            ))
+        })?;
+
+    let mut stderr = child.stderr.take().expect("piped");
+    let (heard, reads) = std::sync::mpsc::channel::<()>();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let pid = child.id();
+    let watch_stalled = stalled.clone();
+    std::thread::spawn(move || {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match reads.recv_timeout(stall) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    watch_stalled.store(true, Ordering::SeqCst);
+                    crate::git::kill_group(pid);
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut raw_stderr = String::new();
+    let mut said: Vec<String> = Vec::new();
+    let mut last: Option<crate::git::Progress> = None;
+    let mut line: Vec<u8> = Vec::new();
+    let mut take = |line: &mut Vec<u8>| {
+        let text = String::from_utf8_lossy(line).replace("\x1b[K", "");
+        line.clear();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        raw_stderr.push_str(text);
+        raw_stderr.push('\n');
+        match crate::git::parse_progress(text) {
+            Some(step) => {
+                if last.as_ref() != Some(&step) {
+                    on_progress(step.clone());
+                    last = Some(step);
+                }
+            }
+            None if text.starts_with("Delta compression") || text.starts_with("Total ") => {}
+            None => said.push(text.to_string()),
+        }
+    };
+    let mut buf = [0u8; 4096];
+    loop {
+        let read = match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                drop(heard);
+                crate::git::kill_group(pid);
+                let _ = child.wait();
+                return Err(MachineError::other(format!("ssh read failed: {err}")));
+            }
+        };
+        let _ = heard.send(());
+        for &byte in &buf[..read] {
+            if byte == b'\r' || byte == b'\n' {
+                take(&mut line);
+            } else {
+                line.push(byte);
+            }
+        }
+    }
+    take(&mut line);
+    drop(heard);
+    let status = child
+        .wait()
+        .map_err(|err| MachineError::other(format!("ssh did not finish: {err}")))?;
+    if stalled.load(Ordering::SeqCst) {
+        return Err(MachineError::other(format!(
+            "Nothing came for {}, so the command was stopped",
+            crate::git::duration_words(stall)
+        )));
+    }
+    if status.success() {
+        return Ok(());
+    }
+    let clean = said.join("\n");
+    Err(error(&Output {
+        code: status.code(),
+        stdout: Vec::new(),
+        stderr: if clean.is_empty() { raw_stderr } else { clean },
+    }))
 }
 
 /// One of a call's output pipes.

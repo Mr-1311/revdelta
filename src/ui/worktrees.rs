@@ -161,6 +161,24 @@ pub fn size_label(bytes: u64) -> String {
     }
 }
 
+fn target_with(remote: Option<&crate::machine::Machine>, path: &Path) -> git::Target {
+    match remote {
+        Some(machine) => git::Target::remote(machine.clone(), path.to_string_lossy().into_owned()),
+        None => git::Target::local(path),
+    }
+}
+
+fn home_of(remote: Option<&crate::machine::Machine>) -> Option<PathBuf> {
+    match remote {
+        Some(machine) => machine.home.as_deref().map(PathBuf::from),
+        None => dirs::home_dir(),
+    }
+}
+
+fn tilde_for(path: &Path, remote: Option<&crate::machine::Machine>) -> String {
+    tilde_path(path, home_of(remote).as_deref())
+}
+
 // --- Reading -------------------------------------------------------------------
 
 /// Reads each worktree's changes and how it stands with the main branch,
@@ -184,23 +202,35 @@ pub fn load(ws: Ws) {
         state.loading.with(|loading| *loading = (false, false));
         return;
     };
+    let remote = ws.active_machine_untracked();
     let list = worktrees_of(&repo);
     let base = base_branch(&list);
     let main = main_of(&list).map(|main| main.path.clone());
     let own = (repo.path.clone(), repo.status.entries.len());
     ws.task(async move {
-        let quick = blocking(move || read_quick(&list, base.as_deref(), main.as_deref(), own))
-            .await
-            .expect("background work panicked");
-        state.info.update(|info| {
-            for (path, (changes, ahead_behind)) in quick {
-                let entry = info.entry(path).or_default();
-                entry.changes = changes;
-                entry.ahead_behind = ahead_behind;
-            }
-        });
-        load_unmerged(ws);
-        measure(ws, false);
+        let machine_id = remote.as_ref().map(|m| m.id.clone());
+        let quick = blocking(move || {
+            read_quick(
+                &list,
+                base.as_deref(),
+                main.as_deref(),
+                own,
+                remote.as_ref(),
+            )
+        })
+        .await
+        .expect("background work panicked");
+        if ws.active_machine.get_untracked() == machine_id {
+            state.info.update(|info| {
+                for (path, (changes, ahead_behind)) in quick {
+                    let entry = info.entry(path).or_default();
+                    entry.changes = changes;
+                    entry.ahead_behind = ahead_behind;
+                }
+            });
+            load_unmerged(ws);
+            measure(ws, false);
+        }
         let again = state.loading.with(|loading| {
             let again = loading.1;
             *loading = (false, false);
@@ -219,6 +249,7 @@ fn read_quick(
     base: Option<&str>,
     main: Option<&Path>,
     own: (PathBuf, usize),
+    remote: Option<&crate::machine::Machine>,
 ) -> Quick {
     list.iter()
         .filter(|worktree| worktree.prunable.is_none())
@@ -226,13 +257,15 @@ fn read_quick(
             let changes = if worktree.path == own.0 {
                 Some(own.1)
             } else {
-                git::status::status(&worktree.path)
+                let target = target_with(remote, &worktree.path);
+                git::status::status(&target)
                     .ok()
                     .map(|status| status.entries.len())
             };
             let ahead_behind = match (base, &worktree.branch, main) {
                 (Some(base), Some(branch), Some(main)) if !worktree.main => {
-                    git::worktree::ahead_behind(main, base, branch).ok()
+                    let target = target_with(remote, main);
+                    git::worktree::ahead_behind(&target, base, branch).ok()
                 }
                 _ => None,
             };
@@ -269,9 +302,11 @@ pub fn load_unmerged(ws: Ws) {
         return;
     }
     let path = worktree.path.clone();
+    let main_target = ws.target_for(&main);
     ws.task(async move {
         let commits = blocking(move || {
-            git::worktree::unmerged(&main, &base, &branch, UNMERGED_LISTED).unwrap_or_default()
+            git::worktree::unmerged(&main_target, &base, &branch, UNMERGED_LISTED)
+                .unwrap_or_default()
         })
         .await
         .expect("background work panicked");
@@ -286,6 +321,9 @@ pub fn load_unmerged(ws: Ws) {
 /// on, and takes in worktrees that came meanwhile; `again` starts over and
 /// measures every one.
 pub fn measure(ws: Ws, again: bool) {
+    if ws.is_remote_untracked() {
+        return;
+    }
     let state = ws.worktrees;
     if state.measuring.get_untracked() && !again {
         return;
@@ -363,9 +401,14 @@ pub fn measure(ws: Ws, again: bool) {
 
 // --- Acting --------------------------------------------------------------------
 
-/// Shows the worktree at `path`, in its own tab or the one that has it.
+/// Shows the worktree at `path`: on a remote machine switches this tab to
+/// that copy; locally opens it in its own tab or the one that has it.
 pub fn open(ws: Ws, path: PathBuf) {
-    ws.shell.open_checkout(path);
+    if ws.is_remote_untracked() {
+        ws.set_remote_copy(path.to_string_lossy().into_owned());
+    } else {
+        ws.shell.open_checkout(path);
+    }
 }
 
 /// Opens the New Worktree dialog, its branch starting at `start` (the
@@ -403,13 +446,14 @@ fn tabs_of(shell: super::shell::Shell, admin: &Path) -> Vec<Ws> {
 
 /// Runs `action` where git manages the selected repository's worktrees,
 /// then reads everything again.
-fn in_main(ws: Ws, action: impl FnOnce(&Path) -> git::Result<()> + Send + 'static) {
+fn in_main(ws: Ws, action: impl FnOnce(&git::Target) -> git::Result<()> + Send + 'static) {
     let Some(repo) = untracked(|| ws.active()) else {
         return;
     };
     let admin = admin_of(&repo);
+    let target = ws.target_for(&admin);
     ws.task(async move {
-        let result = blocking(move || action(&admin))
+        let result = blocking(move || action(&target))
             .await
             .expect("background work panicked");
         ws.error.set(result.err().map(|err| err.message.into()));
@@ -419,7 +463,7 @@ fn in_main(ws: Ws, action: impl FnOnce(&Path) -> git::Result<()> + Send + 'stati
 }
 
 pub fn prune(ws: Ws) {
-    in_main(ws, git::worktree::prune);
+    in_main(ws, |main| git::worktree::prune(main));
 }
 
 pub fn set_locked(ws: Ws, path: PathBuf, locked: bool) {
@@ -452,6 +496,8 @@ fn commits_words(count: u32) -> String {
 #[derive(Clone)]
 struct Context {
     shell: super::shell::Shell,
+    tab: Ws,
+    machine: Option<crate::machine::Machine>,
     /// Where git manages the worktrees.
     admin: PathBuf,
     main: Option<PathBuf>,
@@ -462,15 +508,44 @@ struct Context {
     size: Option<u64>,
 }
 
+impl Context {
+    fn target(&self, path: &Path) -> git::Target {
+        target_with(self.machine.as_ref(), path)
+    }
+
+    fn tabs(&self) -> Vec<Ws> {
+        if self.machine.is_some() {
+            vec![self.tab]
+        } else {
+            tabs_of(self.shell, &self.admin)
+        }
+    }
+
+    fn same_path(&self, a: &Path, b: &Path) -> bool {
+        if self.machine.is_some() {
+            a == b
+        } else {
+            crate::app::same_folder(a, b)
+        }
+    }
+}
+
 fn context(ws: Ws, worktree: &Worktree) -> Option<Context> {
     let repo = untracked(|| ws.active())?;
+    let machine = ws.active_machine_untracked();
     let list = worktrees_of(&repo);
     Some(Context {
         shell: ws.shell,
+        tab: ws,
+        here: if machine.is_some() {
+            Some(repo.path.clone())
+        } else {
+            ws.project.get_untracked()
+        },
+        machine,
         admin: admin_of(&repo),
         main: main_of(&list).map(|main| main.path.clone()),
         base: base_branch(&list),
-        here: ws.project.get_untracked(),
         size: ws.worktrees.info.with_untracked(|info| {
             info.get(&worktree.path)?
                 .usage
@@ -490,21 +565,21 @@ struct Now {
 }
 
 fn read_now(context: &Context, worktree: &Worktree) -> Now {
-    let changes = git::status::status(&worktree.path)
+    let wt_target = context.target(&worktree.path);
+    let admin_target = context.target(&context.admin);
+    let changes = git::status::status(&wt_target)
         .map(|status| status.entries.len())
         .unwrap_or(0);
     let ahead = match (&context.base, &worktree.branch) {
         (Some(base), Some(branch)) if !worktree.main => {
-            git::worktree::ahead_behind(&context.admin, base, branch).map_or(0, |(ahead, _)| ahead)
+            git::worktree::ahead_behind(&admin_target, base, branch).map_or(0, |(ahead, _)| ahead)
         }
         _ => 0,
     };
-    let locked = git::worktree::list(&context.admin)
+    let locked = git::worktree::list(&admin_target)
         .unwrap_or_default()
         .iter()
-        .any(|listed| {
-            crate::app::same_folder(&listed.path, &worktree.path) && listed.locked.is_some()
-        });
+        .any(|listed| context.same_path(&listed.path, &worktree.path) && listed.locked.is_some());
     Now {
         changes,
         ahead,
@@ -532,7 +607,7 @@ async fn remove_after_asking(context: Context, worktree: Worktree) {
         .await
         .expect("background work panicked");
     let tell_error = |message: String| {
-        for ws in tabs_of(shell, &context.admin) {
+        for ws in context.tabs() {
             ws.error.set(Some(message.clone().into()));
         }
     };
@@ -545,7 +620,7 @@ async fn remove_after_asking(context: Context, worktree: Worktree) {
     }
     let mut detail = vec![format!(
         "The folder {} is deleted.",
-        tilde_path(&worktree.path, dirs::home_dir().as_deref())
+        tilde_for(&worktree.path, context.machine.as_ref())
     )];
     if let Some(size) = context.size {
         detail.push(format!("It frees {}.", size_label(size)));
@@ -569,41 +644,54 @@ async fn remove_after_asking(context: Context, worktree: Worktree) {
         return;
     };
     let delete_branch = answer.as_ref() == "Remove and Delete Branch";
-    // Its tab goes first: the folder is about to.
     let closes_this = context
         .here
         .as_deref()
-        .is_some_and(|here| crate::app::same_folder(here, &worktree.path));
-    if closes_this {
-        shell.open_checkout(context.main.clone().unwrap_or(context.admin.clone()));
-    }
-    if !shell.close_checkout(&worktree.path).await {
+        .is_some_and(|here| context.same_path(here, &worktree.path));
+    if context.machine.is_none() {
+        // Its tab goes first: the folder is about to.
+        if closes_this {
+            shell.open_checkout(context.main.clone().unwrap_or(context.admin.clone()));
+        }
+        if !shell.close_checkout(&worktree.path).await {
+            return;
+        }
+        // The closed tab lets go of the folder (its watcher, its shell) once
+        // its views have gone.
+        timer(std::time::Duration::from_millis(100)).await;
+    } else if closes_this && !context.tab.settle_unsaved().await {
         return;
     }
-    // The closed tab lets go of the folder (its watcher, its shell) once
-    // its views have gone.
-    timer(std::time::Duration::from_millis(100)).await;
-    let (path, branch, admin) = (
+    let (path, branch, admin_target) = (
         worktree.path.clone(),
         worktree.branch.clone(),
-        context.admin.clone(),
+        context.target(&context.admin),
     );
     let (force, ahead) = (now.changes > 0, now.ahead);
     let result = blocking(move || {
-        git::worktree::remove(&admin, &path, force)?;
+        git::worktree::remove(&admin_target, &path, force)?;
         match branch.filter(|_| delete_branch) {
-            Some(branch) if ahead > 0 => git::branch::force_delete(&admin, &branch),
-            Some(branch) => git::branch::delete(&admin, &branch),
+            Some(branch) if ahead > 0 => git::branch::force_delete(&admin_target, &branch),
+            Some(branch) => git::branch::delete(&admin_target, &branch),
             None => Ok(()),
         }
     })
     .await
     .expect("background work panicked");
     // Gone from the New Tab page's projects too.
-    if !worktree.path.exists() {
+    if context.machine.is_none() && !worktree.path.exists() {
         shell.update_store(|store| store.forget(&worktree.path));
     }
-    for ws in tabs_of(shell, &context.admin) {
+    if context.machine.is_some() && closes_this && result.is_ok() {
+        let fallback = context
+            .main
+            .clone()
+            .unwrap_or_else(|| context.admin.clone());
+        context
+            .tab
+            .set_remote_copy(fallback.to_string_lossy().into_owned());
+    }
+    for ws in context.tabs() {
         match &result {
             Ok(()) => ws
                 .toasts
@@ -631,9 +719,9 @@ pub fn merge_into_main(ws: Ws, worktree: Worktree) {
     };
     let shell = ws.shell;
     shell.task(async move {
-        let (asked, target, main_dir) = (context.clone(), worktree.clone(), main.clone());
+        let (asked, target, main_target) = (context.clone(), worktree.clone(), context.target(&main));
         let (now, main_changes) = blocking(move || {
-            let main_changes = git::status::status(&main_dir)
+            let main_changes = git::status::status(&main_target)
                 .map(|status| status.entries.len())
                 .unwrap_or(0);
             (read_now(&asked, &target), main_changes)
@@ -643,7 +731,7 @@ pub fn merge_into_main(ws: Ws, worktree: Worktree) {
         let mut detail = vec![format!(
             "{} from {branch} go into {base}, in {}.",
             commits_words(now.ahead),
-            tilde_path(&main, dirs::home_dir().as_deref())
+            tilde_for(&main, context.machine.as_ref())
         )];
         if now.changes > 0 {
             detail.push(format!(
@@ -670,28 +758,49 @@ pub fn merge_into_main(ws: Ws, worktree: Worktree) {
         let and_remove = answer.as_ref() == "Merge and Remove Worktree";
         // Edits not saved in the main worktree's tab would undo the merge
         // when saved: they are settled first.
-        for tab in tabs_of(shell, &context.admin) {
-            let path = tab.repos.with_untracked(|repos| {
-                repos
-                    .iter()
-                    .find(|repo| crate::app::same_folder(&repo.path, &main))
-                    .map(|repo| repo.path.clone())
-            });
-            if let Some(path) = path
-                && !tab.settle_unsaved_in(&path).await
+        if context.machine.is_some() {
+            if context
+                .here
+                .as_deref()
+                .is_some_and(|here| context.same_path(here, &main))
+                && !context.tab.settle_unsaved().await
             {
                 return;
             }
+        } else {
+            for tab in tabs_of(shell, &context.admin) {
+                let path = tab.repos.with_untracked(|repos| {
+                    repos
+                        .iter()
+                        .find(|repo| crate::app::same_folder(&repo.path, &main))
+                        .map(|repo| repo.path.clone())
+                });
+                if let Some(path) = path
+                    && !tab.settle_unsaved_in(&path).await
+                {
+                    return;
+                }
+            }
         }
-        let (path, source) = (main.clone(), branch.clone());
-        let result = blocking(move || git::merge::merge(&path, &source))
+        let (main_target, source) = (context.target(&main), branch.clone());
+        let result = blocking(move || git::merge::merge(&main_target, &source))
             .await
             .expect("background work panicked");
         use git::merge::Outcome;
         match result {
             Ok(Outcome::Conflicts) => {
                 // Resolving happens where the merge is.
-                if let Some(target) = shell.open_checkout(main.clone()) {
+                if context.machine.is_some() {
+                    context
+                        .tab
+                        .set_remote_copy(main.to_string_lossy().into_owned());
+                    context.tab.set_tab(Tab::Changes);
+                    context.tab.error.set(Some(
+                        format!("Merging {branch} into {base} stopped on conflicts: resolve them in Changes.")
+                            .into(),
+                    ));
+                    context.tab.refresh();
+                } else if let Some(target) = shell.open_checkout(main.clone()) {
                     target.refresh();
                     target.set_tab(Tab::Changes);
                     target.error.set(Some(
@@ -706,7 +815,7 @@ pub fn merge_into_main(ws: Ws, worktree: Worktree) {
                     Outcome::FastForward => format!("Fast-forwarded {base} to {branch}"),
                     _ => format!("Merged {branch} into {base}"),
                 };
-                for tab in tabs_of(shell, &context.admin) {
+                for tab in context.tabs() {
                     tab.toasts.push(note.clone());
                     tab.refresh();
                 }
@@ -717,7 +826,7 @@ pub fn merge_into_main(ws: Ws, worktree: Worktree) {
                 }
             }
             Err(err) => {
-                for tab in tabs_of(shell, &context.admin) {
+                for tab in context.tabs() {
                     tab.error.set(Some(err.message.clone().into()));
                 }
             }
@@ -1182,7 +1291,7 @@ fn details(ws: Ws, repo: &Repo, list: &[Worktree], worktree: Worktree) -> View {
                         )
                         .child(text("·").text_sm().text_color(c("muted-foreground")))
                         .child(
-                            line(tilde_path(&worktree.path, dirs::home_dir().as_deref()))
+                            line(tilde_for(&worktree.path, ws.active_machine_info().as_ref()))
                                 .font_family(super::kit::mono())
                                 .text_size(px(12.0))
                                 .text_color(c("muted-foreground")),
@@ -1191,12 +1300,13 @@ fn details(ws: Ws, repo: &Repo, list: &[Worktree], worktree: Worktree) -> View {
         )
         .child(actions(ws, &worktree, here, base.clone()))
         .child((!gone).then(|| {
+            let remote = ws.is_remote();
             view()
                 .flex_row()
                 .gap_3()
                 .items_start()
                 .child(status_card(info, base.clone(), worktree.main))
-                .child(disk_card(ws, list, info))
+                .child((!remote).then(|| disk_card(ws, list, info)))
         }))
         .child(unmerged_card(ws, repo.path.clone(), path, base))
 }
@@ -1259,10 +1369,12 @@ fn actions(ws: Ws, worktree: &Worktree, here: bool, base: Option<String>) -> Vie
             ));
         }
     }
-    let revealed = worktree.path.clone();
-    row = row.child(icon_button(Icon::FolderOpen, reveal_label(), move || {
-        reveal(&revealed)
-    }));
+    if !ws.is_remote() {
+        let revealed = worktree.path.clone();
+        row = row.child(icon_button(Icon::FolderOpen, reveal_label(), move || {
+            reveal(&revealed)
+        }));
+    }
     row = row.child(view().flex_1());
     if !worktree.main {
         let (path, locked) = (worktree.path.clone(), worktree.locked.is_some());
@@ -1551,10 +1663,48 @@ pub fn default_folder(ws: Ws, branch: &str) -> String {
     if branch.trim().is_empty() {
         return String::new();
     }
-    tilde_path(
+    let remote = ws.active_machine_untracked();
+    tilde_for(
         &git::worktree::default_folder(&main, branch),
-        dirs::home_dir().as_deref(),
+        remote.as_ref(),
     )
+}
+
+/// A folder as typed on a remote machine, `~` meaning the remote home folder;
+/// one not absolute is joined onto `base`.
+pub fn typed_remote_folder(
+    typed: &str,
+    base: &Path,
+    machine: Option<&crate::machine::Machine>,
+) -> PathBuf {
+    let typed = typed.trim();
+    let home = machine.and_then(|m| m.home.as_deref());
+    let expanded = match (
+        typed
+            .strip_prefix("~/")
+            .or_else(|| typed.strip_prefix("~\\")),
+        home,
+    ) {
+        (Some(rest), Some(home)) => match machine {
+            Some(m) => m.join_path(home, rest),
+            None => format!("{home}/{rest}"),
+        },
+        _ if typed == "~" => home.unwrap_or_default().to_string(),
+        _ => typed.to_string(),
+    };
+    let is_abs = expanded.starts_with('/')
+        || expanded.starts_with('\\')
+        || (expanded.len() >= 3
+            && expanded.as_bytes()[0].is_ascii_alphabetic()
+            && expanded.as_bytes()[1] == b':'
+            && matches!(expanded.as_bytes()[2], b'\\' | b'/'));
+    if is_abs {
+        PathBuf::from(expanded)
+    } else if let Some(m) = machine {
+        PathBuf::from(m.join_path(&base.to_string_lossy(), &expanded))
+    } else {
+        base.join(expanded)
+    }
 }
 
 /// A folder as typed, `~` meaning the home folder; one not absolute is in

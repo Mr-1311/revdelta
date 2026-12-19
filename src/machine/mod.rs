@@ -21,6 +21,7 @@
 mod command;
 pub mod discover;
 pub mod fetch;
+pub mod ops;
 pub mod quote;
 pub mod remote;
 // The ssh shim is a POSIX `sh` script.
@@ -36,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 /// Which kind of system a machine runs, which decides how commands are
 /// written for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RemoteOs {
     /// Linux, macOS, the BSDs: a POSIX `sh` is there.
@@ -46,7 +47,7 @@ pub enum RemoteOs {
 }
 
 /// A machine the user added, as kept in the store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Machine {
     /// Stable and unique among the machines: names its refs
     /// (`refs/machines/<id>/…`) and its entries in the store.
@@ -122,6 +123,30 @@ impl Machine {
         self.system = Some(probe.system.clone()).filter(|system| !system.is_empty());
         self.git = probe.git.clone();
         self.home = Some(probe.home.clone()).filter(|home| !home.is_empty());
+    }
+
+    /// Joins a slash-separated relative path `rel` onto a folder `root` on
+    /// this machine, using the separator its OS expects.
+    pub fn join_path(&self, root: &str, rel: &str) -> String {
+        let rel = rel.trim_matches(['/', '\\']);
+        if rel.is_empty() {
+            return root.to_string();
+        }
+        let sep = match self.os() {
+            RemoteOs::Unix => '/',
+            RemoteOs::Windows => '\\',
+        };
+        let root = root.trim_end_matches(['/', '\\']);
+        let rel = if sep == '\\' {
+            rel.replace('/', "\\")
+        } else {
+            rel.replace('\\', "/")
+        };
+        if root.is_empty() {
+            format!("{sep}{rel}")
+        } else {
+            format!("{root}{sep}{rel}")
+        }
     }
 }
 

@@ -118,7 +118,7 @@ fn row(ws: Ws, machine: Machine) -> View {
         })
         .child(row_icon(os_icon(&machine), c("muted-foreground")))
         .child(dynamic(move || {
-            let repo = ws.active()?.path;
+            let repo = ws.local_active()?.path;
             Some(row_text(ws, &repo, &shown))
         }))
 }
@@ -252,7 +252,7 @@ fn footer(ws: Ws) -> View {
         .child(
             line(move || {
                 let host = machines::this_destination(ws);
-                let Some(repo) = ws.active() else {
+                let Some(repo) = ws.local_active() else {
                     return format!("This machine: {host}");
                 };
                 let branch = repo
@@ -282,7 +282,7 @@ pub fn page(ws: Ws) -> AnyElement {
     let shape = computed(move || {
         (
             ws.shell.machines.with(Vec::is_empty),
-            ws.active().map(|repo| repo.path),
+            ws.local_active().map(|repo| repo.path),
             picked(ws).map(|machine| machine.id),
             ws.machines.inspect.with(Option::is_some),
         )
@@ -488,7 +488,7 @@ fn blocked(ws: Ws, repo: &Path, machine: &Machine, known: &Known) -> Option<Stri
     if known.copy_gone() {
         return Some(format!("The copy on {} is gone", machine.name));
     }
-    if ws.sync_state(repo).is_some() {
+    if ws.local_sync_state(repo).is_some() {
         return Some("Busy syncing".to_string());
     }
     None
@@ -502,7 +502,26 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
         let name = machine.name.clone();
         let count = known.incoming();
         let id = machine.id.clone();
-        let has_remote = ws.active().is_some_and(|repo| !repo.remotes.is_empty());
+        let has_remote = ws
+            .local_active()
+            .is_some_and(|repo| !repo.remotes.is_empty());
+        let browse_id = id.clone();
+        let browse_copy = known.copy.clone();
+        let browse = tip(
+            btn(
+                Tone::Primary,
+                Size::Small,
+                Some(os_icon(&machine)),
+                Some(format!("Browse {name}").into()),
+                move || {
+                    ws.set_active_machine(Some(browse_id.clone()), browse_copy.clone());
+                    ws.set_tab(super::state::Tab::Changes);
+                },
+            )
+            .disabled(known.copy.is_none() || known.copy_gone())
+            .test_id("machine-browse"),
+            format!("Switch the top bar to {name} and navigate its changes, files, and history"),
+        );
         let pull_label = if count > 0 {
             format!("Pull {count} from {name}")
         } else {
@@ -607,6 +626,7 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
                 .flex_wrap()
                 .items_center()
                 .gap_1p5()
+                .child(browse)
                 .child(pull)
                 .child(push)
                 .child(terminal)
@@ -1008,7 +1028,7 @@ fn cards(ws: Ws, machine: &Machine, known: Memo<Known>) -> AnyElement {
             tree = tree.child(chip(format!("{} in progress", operation.noun()), "yellow"));
         }
         tree = tree.child(
-            text("Read-only from here")
+            text("Browse to stage, edit, or commit")
                 .text_xs()
                 .text_color(c("muted-foreground")),
         );
@@ -1211,7 +1231,7 @@ fn changes(ws: Ws, machine: &Machine, known: Memo<Known>) -> AnyElement {
                         .pt_1()
                         .child(
                             text(format!(
-                                "Read-only. Use a terminal on {name} to commit or stash."
+                                "Browse {name} to stage, edit, or commit, or open a terminal."
                             ))
                             .text_xs()
                             .text_color(c("muted-foreground")),

@@ -17,8 +17,136 @@ pub mod worktree;
 
 use std::fmt;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Where a git repository lives: a local folder, or a copy on another
+/// machine reached over SSH.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Target {
+    Local(PathBuf),
+    Remote {
+        machine: crate::machine::Machine,
+        path: String,
+    },
+}
+
+impl Target {
+    pub fn local(path: impl Into<PathBuf>) -> Self {
+        Self::Local(path.into())
+    }
+
+    pub fn remote(machine: crate::machine::Machine, path: impl Into<String>) -> Self {
+        Self::Remote {
+            machine,
+            path: path.into(),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::Local(path) => Some(path.as_path()),
+            Self::Remote { .. } => None,
+        }
+    }
+
+    pub fn remote_machine(&self) -> Option<&crate::machine::Machine> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { machine, .. } => Some(machine),
+        }
+    }
+
+    pub fn remote_path(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { path, .. } => Some(path.as_str()),
+        }
+    }
+
+    pub fn as_ref(&self) -> TargetRef<'_> {
+        match self {
+            Self::Local(path) => TargetRef::Local(path.as_path()),
+            Self::Remote { machine, path } => TargetRef::Remote {
+                machine,
+                path: path.as_str(),
+            },
+        }
+    }
+}
+
+/// A borrowed [`Target`], so functions accept `&Path`, `&PathBuf`, or `&Target`
+/// without allocating.
+#[derive(Debug, Clone, Copy)]
+pub enum TargetRef<'a> {
+    Local(&'a Path),
+    Remote {
+        machine: &'a crate::machine::Machine,
+        path: &'a str,
+    },
+}
+
+impl<'a> TargetRef<'a> {
+    pub fn to_owned(self) -> Target {
+        match self {
+            Self::Local(path) => Target::Local(path.to_path_buf()),
+            Self::Remote { machine, path } => Target::Remote {
+                machine: machine.clone(),
+                path: path.to_string(),
+            },
+        }
+    }
+
+    pub fn is_remote(self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+}
+
+pub trait AsTarget {
+    fn as_target(&self) -> TargetRef<'_>;
+}
+
+impl AsTarget for Target {
+    fn as_target(&self) -> TargetRef<'_> {
+        self.as_ref()
+    }
+}
+
+impl AsTarget for TargetRef<'_> {
+    fn as_target(&self) -> TargetRef<'_> {
+        *self
+    }
+}
+
+impl AsTarget for Path {
+    fn as_target(&self) -> TargetRef<'_> {
+        TargetRef::Local(self)
+    }
+}
+
+impl AsTarget for PathBuf {
+    fn as_target(&self) -> TargetRef<'_> {
+        TargetRef::Local(self.as_path())
+    }
+}
+
+impl<T: AsTarget + ?Sized> AsTarget for &T {
+    fn as_target(&self) -> TargetRef<'_> {
+        (**self).as_target()
+    }
+}
+
+impl From<crate::machine::MachineError> for GitError {
+    fn from(err: crate::machine::MachineError) -> Self {
+        Self {
+            message: err.message,
+        }
+    }
+}
 
 /// A failed git invocation, carrying git's own message for display.
 #[derive(Debug, Clone)]
@@ -149,15 +277,23 @@ fn spawn_error(err: std::io::Error) -> GitError {
 }
 
 /// Runs git in `repo` and returns stdout.
-pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
+pub fn run(repo: impl AsTarget, args: &[&str]) -> Result<String> {
     run_allowing(repo, args, &[0])
 }
 
 /// Like [`run`], for commands whose non-zero exit is not a failure
 /// (`git diff --no-index` exits 1 when the files differ).
-pub fn run_allowing(repo: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    let out = command(repo, args).output().map_err(spawn_error)?;
-    finish(out, ok_codes)
+pub fn run_allowing(repo: impl AsTarget, args: &[&str], ok_codes: &[i32]) -> Result<String> {
+    match repo.as_target() {
+        TargetRef::Local(repo) => {
+            let out = command(repo, args).output().map_err(spawn_error)?;
+            finish(out, ok_codes)
+        }
+        TargetRef::Remote { machine, path } => {
+            let bytes = crate::machine::remote::git_allowing(machine, path, args, ok_codes, None)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
 }
 
 /// A step of the progress git reports on stderr under `--progress`, as
@@ -223,11 +359,16 @@ pub(crate) fn parse_progress(line: &str) -> Option<Progress> {
 /// place (`\r`), so stderr is read as it comes, not line by line; what is
 /// not progress is kept for the error.
 pub(crate) fn run_progress(
-    repo: &Path,
+    repo: impl AsTarget,
     args: &[&str],
     progress: impl FnMut(Progress),
 ) -> Result<()> {
-    run_progress_with(repo, args, &[], None, progress)
+    match repo.as_target() {
+        TargetRef::Local(repo) => run_progress_with(repo, args, &[], None, progress),
+        TargetRef::Remote { machine, path } => Ok(crate::machine::remote::git_progress(
+            machine, path, args, progress,
+        )?),
+    }
 }
 
 /// [`run_progress`] with `env` set for git too (how a fetch from another
@@ -355,7 +496,7 @@ pub(crate) fn duration_words(limit: std::time::Duration) -> String {
 
 /// Kills the process group `pid` leads (a process and what it started),
 /// or the process alone where there are no groups.
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     #[cfg(unix)]
     {
         // SAFETY: `kill` only sends a signal; a group gone already is an
@@ -377,7 +518,19 @@ fn kill_group(pid: u32) {
 /// Runs git in `repo` and hands each line of stdout (without its newline)
 /// to `line` as it comes, for output too long to hold whole (the history
 /// of a big repository). `line` returning false stops git there.
-pub fn run_lines(repo: &Path, args: &[&str], mut line: impl FnMut(&str) -> bool) -> Result<()> {
+pub fn run_lines(
+    repo: impl AsTarget,
+    args: &[&str],
+    mut line: impl FnMut(&str) -> bool,
+) -> Result<()> {
+    if let TargetRef::Remote { machine, path } = repo.as_target() {
+        return Ok(crate::machine::remote::git_lines(
+            machine, path, args, line,
+        )?);
+    }
+    let TargetRef::Local(repo) = repo.as_target() else {
+        unreachable!();
+    };
     use std::io::{BufRead, BufReader, Read};
 
     let mut child = command(repo, args)
@@ -427,32 +580,57 @@ pub fn run_lines(repo: &Path, args: &[&str], mut line: impl FnMut(&str) -> bool)
 
 /// Runs git with `input` on stdin.
 /// Like `run`, for output that is not text (file contents).
-pub fn run_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = command(repo, args).output().map_err(spawn_error)?;
-    if out.status.success() {
-        return Ok(out.stdout);
+pub fn run_bytes(repo: impl AsTarget, args: &[&str]) -> Result<Vec<u8>> {
+    match repo.as_target() {
+        TargetRef::Local(repo) => {
+            let out = command(repo, args).output().map_err(spawn_error)?;
+            if out.status.success() {
+                return Ok(out.stdout);
+            }
+            Err(GitError {
+                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            })
+        }
+        TargetRef::Remote { machine, path } => Ok(crate::machine::remote::git_allowing(
+            machine,
+            path,
+            args,
+            &[0],
+            None,
+        )?),
     }
-    Err(GitError {
-        message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    })
 }
 
-pub fn run_with_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String> {
-    let mut child = command(repo, args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(spawn_error)?;
-    // Git may stop reading early, on an error it explains on stderr: its
-    // own message says more than the pipe closing.
-    let written = child
-        .stdin
-        .take()
-        .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
-    let output = finish(child.wait_with_output().map_err(spawn_error)?, &[0])?;
-    written.map_err(spawn_error)?;
-    Ok(output)
+pub fn run_with_stdin(repo: impl AsTarget, args: &[&str], input: &str) -> Result<String> {
+    match repo.as_target() {
+        TargetRef::Local(repo) => {
+            let mut child = command(repo, args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(spawn_error)?;
+            // Git may stop reading early, on an error it explains on stderr: its
+            // own message says more than the pipe closing.
+            let written = child
+                .stdin
+                .take()
+                .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
+            let output = finish(child.wait_with_output().map_err(spawn_error)?, &[0])?;
+            written.map_err(spawn_error)?;
+            Ok(output)
+        }
+        TargetRef::Remote { machine, path } => {
+            let bytes = crate::machine::remote::git_allowing(
+                machine,
+                path,
+                args,
+                &[0],
+                Some(input.as_bytes()),
+            )?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
 }
 
 #[cfg(test)]

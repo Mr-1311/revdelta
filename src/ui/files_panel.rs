@@ -18,24 +18,31 @@ use crate::tree::TreeRow;
 
 pub fn panel(ws: Ws) -> AnyElement {
     let rows = computed(move || {
-        let project = ws.project.get();
+        let root = ws.tree_root();
         ws.tree.with(|tree| {
-            project
-                .as_deref()
-                .map(|project| tree.rows(project))
+            root.as_deref()
+                .map(|root| tree.rows(root))
                 .unwrap_or_default()
         })
     });
     // What changed under each folder, and how: kept up to date as the
     // repositories' status changes, whether a folder is open or not.
     let marks = computed(move || {
-        let project = ws.project.get();
-        ws.repos.with(|repos| {
-            project
-                .as_deref()
-                .map(|project| change_marks(project, repos))
+        let root = ws.tree_root();
+        let machine = ws.active_machine_info();
+        if machine.is_some() {
+            let repo = ws.active();
+            let list: Vec<Repo> = repo.into_iter().collect();
+            root.as_deref()
+                .map(|root| change_marks(root, &list, machine.as_ref()))
                 .unwrap_or_default()
-        })
+        } else {
+            ws.repos.with(|repos| {
+                root.as_deref()
+                    .map(|root| change_marks(root, repos, None))
+                    .unwrap_or_default()
+            })
+        }
     });
     dynamic(move || {
         if ws.project.with(Option::is_none) {
@@ -46,7 +53,32 @@ pub fn panel(ws: Ws) -> AnyElement {
             )
             .into_element();
         }
+        if ws.is_remote() && ws.active().is_none() {
+            let name = ws
+                .active_machine_info()
+                .map(|m| m.name)
+                .unwrap_or_else(|| "remote machine".into());
+            if ws.remote_loading.get() {
+                return empty_state(Icon::LoaderCircle, format!("Connecting to {name}…"), None)
+                    .into_element();
+            }
+            return empty_state(
+                Icon::Folder,
+                format!("No copy on {name}"),
+                Some(
+                    "Switch back to This Machine or choose another machine from the top bar."
+                        .into(),
+                ),
+            )
+            .into_element();
+        }
         if rows.with(Vec::is_empty) {
+            let loading_root = ws
+                .tree_root()
+                .is_some_and(|root| ws.tree.with(|tree| tree.is_loading(&root)));
+            if loading_root {
+                return empty_state(Icon::LoaderCircle, "Loading files…", None).into_element();
+            }
             return empty_state(Icon::Folder, "This folder is empty", None).into_element();
         }
         view()
@@ -103,7 +135,14 @@ fn pick_bar(ws: Ws) -> Option<View> {
                 Tone::Danger,
                 Size::Small,
                 Some(Icon::Trash),
-                Some("Move to Trash".into()),
+                Some(
+                    if ws.is_remote() {
+                        "Delete"
+                    } else {
+                        "Move to Trash"
+                    }
+                    .into(),
+                ),
                 move || ws.move_to_trash(paths.clone()),
             ))
             .child(icon_button(Icon::X, "Clear Selection (Esc)", move || {
@@ -121,15 +160,11 @@ fn tree_row(ws: Ws, row: TreeRow, marks: Memo<HashMap<PathBuf, u8>>) -> AnyEleme
     let selected =
         computed(move || open() || ws.tree_picked.with(|picked| picked.contains(&picked_path)));
     let selected = move || selected.get();
-    let rel = ws
-        .project
-        .with_untracked(|project| {
-            project
-                .as_deref()
-                .and_then(|project| row.path.strip_prefix(project).ok())
-                .map(|rel| rel.display().to_string())
-        })
-        .unwrap_or_default();
+    let rel = untracked(|| {
+        ws.tree_root()
+            .and_then(|root| ws.relative_in(&root, &row.path))
+    })
+    .unwrap_or_default();
     // A changed file takes its change's color, as in the Changes tab; a
     // folder keeps its own and shows a dot for each kind of change below it.
     let mark_path = row.path.clone();
@@ -156,7 +191,9 @@ fn tree_row(ws: Ws, row: TreeRow, marks: Memo<HashMap<PathBuf, u8>>) -> AnyEleme
         .on_click(move |press: &PressEvent| ws.click_tree(path.clone(), is_dir, press.modifiers))
         .child(view().w(px(16.0)).flex_none().child(row.is_dir.then(|| {
             row_icon(
-                if row.expanded {
+                if row.loading {
+                    Icon::LoaderCircle
+                } else if row.expanded {
                     Icon::ChevronDown
                 } else {
                     Icon::ChevronRight
@@ -186,9 +223,15 @@ fn tree_row(ws: Ws, row: TreeRow, marks: Memo<HashMap<PathBuf, u8>>) -> AnyEleme
                 .flex_none()
                 .opacity(move || if selected() { 1.0_f32 } else { 0.0 })
                 .group_hover(|s| s.opacity(1.0))
-                .child(icon_button(Icon::Trash, "Move to Trash", move || {
-                    ws.move_to_trash(vec![trash_path.clone()])
-                })),
+                .child(icon_button(
+                    Icon::Trash,
+                    if ws.is_remote_untracked() {
+                        "Delete"
+                    } else {
+                        "Move to Trash"
+                    },
+                    move || ws.move_to_trash(vec![trash_path.clone()]),
+                )),
         );
     let menu_path = row.path.clone();
     with_menu(view_row, move || {
@@ -233,8 +276,14 @@ fn change_dots(mark: u8) -> Option<View> {
 /// Each changed file's kind of change, and for each folder between it and
 /// `project` the kinds changed below it. Conflicted files are left to the
 /// Changes tab, as the tree's colors have always done.
-fn change_marks(project: &Path, repos: &[Repo]) -> HashMap<PathBuf, u8> {
+fn change_marks(
+    project: &Path,
+    repos: &[Repo],
+    machine: Option<&crate::machine::Machine>,
+) -> HashMap<PathBuf, u8> {
     let mut marks: HashMap<PathBuf, u8> = HashMap::new();
+    let project_s = project.to_string_lossy();
+    let project_trimmed = project_s.trim_end_matches(['/', '\\']);
     for repo in repos {
         for entry in repo
             .status
@@ -250,16 +299,34 @@ fn change_marks(project: &Path, repos: &[Repo]) -> HashMap<PathBuf, u8> {
                 ChangeKind::Deleted => DELETED,
                 _ => MODIFIED,
             };
-            let file = repo.path.join(&entry.path);
-            let mut at = Some(file.as_path());
-            while let Some(path) = at.filter(|path| *path != project && path.starts_with(project)) {
-                let mark = marks.entry(path.to_path_buf()).or_default();
-                if *mark & bit != 0 {
-                    // Its folders above have it already.
-                    break;
+            if let Some(machine) = machine {
+                let mut cur = machine.join_path(&repo.path.to_string_lossy(), &entry.path);
+                while cur.len() > project_trimmed.len() && cur.starts_with(project_trimmed) {
+                    let key = PathBuf::from(&cur);
+                    let mark = marks.entry(key).or_default();
+                    if *mark & bit != 0 {
+                        break;
+                    }
+                    *mark |= bit;
+                    let Some(sep) = cur.rfind(['/', '\\']) else {
+                        break;
+                    };
+                    cur.truncate(sep);
                 }
-                *mark |= bit;
-                at = path.parent();
+            } else {
+                let file = repo.path.join(&entry.path);
+                let mut at = Some(file.as_path());
+                while let Some(path) =
+                    at.filter(|path| *path != project && path.starts_with(project))
+                {
+                    let mark = marks.entry(path.to_path_buf()).or_default();
+                    if *mark & bit != 0 {
+                        // Its folders above have it already.
+                        break;
+                    }
+                    *mark |= bit;
+                    at = path.parent();
+                }
             }
         }
     }
@@ -269,9 +336,16 @@ fn change_marks(project: &Path, repos: &[Repo]) -> HashMap<PathBuf, u8> {
 /// The right-click menu of a file or folder in the tree.
 fn tree_menu(ws: Ws, path: std::path::PathBuf, rel: String) -> Vec<Entry> {
     let paths = ws.tree_acted_on(&path);
-    let label = match paths.len() {
-        1 => "Move to Trash…".to_string(),
-        n => format!("Move {n} Items to Trash…"),
+    let label = if ws.is_remote_untracked() {
+        match paths.len() {
+            1 => "Delete…".to_string(),
+            n => format!("Delete {n} Items…"),
+        }
+    } else {
+        match paths.len() {
+            1 => "Move to Trash…".to_string(),
+            n => format!("Move {n} Items to Trash…"),
+        }
     };
     let mut entries = file_menu_items(ws, path, Some(rel));
     entries.push(Entry::Separator);

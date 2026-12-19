@@ -1,19 +1,18 @@
 //! Tags. Annotated ones, which keep who made them and when, as a release tag
 //! should.
 
-use std::path::Path;
-
-use super::{GitError, Result, run};
+use super::{AsTarget, GitError, Result, run};
 
 /// Fails, in git's terms, when `create` would refuse `name`.
-pub fn check_name(repo: &Path, name: &str) -> Result<()> {
+pub fn check_name(repo: impl AsTarget, name: &str) -> Result<()> {
+    let target = repo.as_target();
     let tag = format!("refs/tags/{name}");
-    if name.starts_with('-') || run(repo, &["check-ref-format", &tag]).is_err() {
+    if name.starts_with('-') || run(target, &["check-ref-format", &tag]).is_err() {
         return Err(GitError {
             message: format!("'{name}' is not a valid tag name."),
         });
     }
-    if run(repo, &["rev-parse", "-q", "--verify", &tag]).is_ok() {
+    if run(target, &["rev-parse", "-q", "--verify", &tag]).is_ok() {
         return Err(GitError {
             message: format!("tag '{name}' already exists"),
         });
@@ -22,27 +21,28 @@ pub fn check_name(repo: &Path, name: &str) -> Result<()> {
 }
 
 /// Tags `start` (HEAD when `None`).
-pub fn create(repo: &Path, name: &str, start: Option<&str>) -> Result<()> {
+pub fn create(repo: impl AsTarget, name: &str, start: Option<&str>) -> Result<()> {
     let mut args = vec!["tag", "-a", "-m", name, "--", name];
     args.extend(start);
     run(repo, &args).map(drop)
 }
 
 /// Deletes the tag here; the remote keeps its copy.
-pub fn delete(repo: &Path, name: &str) -> Result<()> {
+pub fn delete(repo: impl AsTarget, name: &str) -> Result<()> {
     run(repo, &["tag", "-d", "--", name]).map(drop)
 }
 
 /// Whether `tag`'s commit is on the current branch but not yet on `upstream`.
-pub fn ahead_of(repo: &Path, tag: &str, upstream: &str) -> Result<bool> {
+pub fn ahead_of(repo: impl AsTarget, tag: &str, upstream: &str) -> Result<bool> {
+    let target = repo.as_target();
     let any = |range: String| {
-        run(repo, &["rev-list", "--count", &range]).map(|count| count.trim() != "0")
+        run(target, &["rev-list", "--count", &range]).map(|count| count.trim() != "0")
     };
     Ok(!any(format!("HEAD..{tag}"))? && any(format!("{upstream}..{tag}"))?)
 }
 
 /// Pushes the tag, and `branch` with it: both land or neither does.
-pub fn push(repo: &Path, remote: &str, name: &str, branch: Option<&str>) -> Result<()> {
+pub fn push(repo: impl AsTarget, remote: &str, name: &str, branch: Option<&str>) -> Result<()> {
     let tag = format!("refs/tags/{name}");
     let mut args = vec!["push", "-q", "--atomic", remote];
     args.extend(branch);
@@ -52,6 +52,8 @@ pub fn push(repo: &Path, remote: &str, name: &str, branch: Option<&str>) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::git::log::log;
     use crate::git::testing::{commit_all, repo, write};

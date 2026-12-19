@@ -1,7 +1,5 @@
-use std::path::Path;
-
 use super::status::ChangeKind;
-use super::{Result, run};
+use super::{AsTarget, Result, run};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
@@ -42,22 +40,23 @@ const DECORATE: [&str; 5] = [
 ];
 
 /// One page of history from HEAD, newest first.
-pub fn log(repo: &Path, skip: usize, limit: usize) -> Result<Vec<Commit>> {
+pub fn log(repo: impl AsTarget, skip: usize, limit: usize) -> Result<Vec<Commit>> {
+    let target = repo.as_target();
     // `git log` errors on a repository with no commits yet.
-    if run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
+    if run(target, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
         return Ok(Vec::new());
     }
     let (limit, skip) = (limit.to_string(), skip.to_string());
     let mut args = vec!["log", "-z", FORMAT];
     args.extend(DECORATE);
     args.extend(["-n", &limit, "--skip", &skip]);
-    let out = run(repo, &args)?;
+    let out = run(target, &args)?;
     Ok(out.split('\0').filter_map(parse_commit).collect())
 }
 
 /// Up to `limit` commits reachable from `from` but not from `not`, newest
 /// first: the commits one side of a comparison has that the other lacks.
-pub fn range(repo: &Path, from: &str, not: &str, limit: usize) -> Result<Vec<Commit>> {
+pub fn range(repo: impl AsTarget, from: &str, not: &str, limit: usize) -> Result<Vec<Commit>> {
     let mut args = vec!["log", "-z", FORMAT];
     args.extend(DECORATE);
     let limit = limit.to_string();
@@ -67,7 +66,7 @@ pub fn range(repo: &Path, from: &str, not: &str, limit: usize) -> Result<Vec<Com
 }
 
 /// The commit `hash` names, on its own.
-pub fn commit(repo: &Path, hash: &str) -> Result<Option<Commit>> {
+pub fn commit(repo: impl AsTarget, hash: &str) -> Result<Option<Commit>> {
     let mut args = vec!["show", "-s", "-z", FORMAT];
     args.extend(DECORATE);
     args.extend([hash, "--"]);
@@ -90,8 +89,14 @@ pub struct FileCommit {
 
 /// One page of the history of `path` (relative to `repo`), newest first,
 /// following it back through renames.
-pub fn file_log(repo: &Path, path: &str, skip: usize, limit: usize) -> Result<Vec<FileCommit>> {
-    if run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
+pub fn file_log(
+    repo: impl AsTarget,
+    path: &str,
+    skip: usize,
+    limit: usize,
+) -> Result<Vec<FileCommit>> {
+    let target = repo.as_target();
+    if run(target, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
         return Ok(Vec::new());
     }
     let format = format!("--format=%x1e{}", &FORMAT["--format=".len()..]);
@@ -99,7 +104,7 @@ pub fn file_log(repo: &Path, path: &str, skip: usize, limit: usize) -> Result<Ve
     let mut args = vec!["log", "--follow", "-M", "--numstat", "--no-color", &format];
     args.extend(DECORATE);
     args.extend(["-n", &limit, "--skip", &skip, "--", path]);
-    let out = run(repo, &args)?;
+    let out = run(target, &args)?;
     Ok(parse_file_log(&out, path))
 }
 
@@ -174,13 +179,14 @@ pub(crate) fn renamed(path: &str) -> (Option<String>, String) {
 /// commits that changed them, each with the lines it added and removed
 /// there, following them back through moves and renames.
 pub fn line_log(
-    repo: &Path,
+    repo: impl AsTarget,
     path: &str,
     (start, end): (u32, u32),
     skip: usize,
     limit: usize,
 ) -> Result<Vec<FileCommit>> {
-    if run(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
+    let target = repo.as_target();
+    if run(target, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
         return Ok(Vec::new());
     }
     let format = format!("--format=%x1e{}", &FORMAT["--format=".len()..]);
@@ -189,7 +195,7 @@ pub fn line_log(
     let mut args = vec!["log", &range, "--no-color", &format];
     args.extend(DECORATE);
     args.extend(["-n", &limit, "--skip", &skip]);
-    let out = run(repo, &args)?;
+    let out = run(target, &args)?;
     Ok(parse_line_log(&out, path))
 }
 
@@ -242,13 +248,18 @@ fn parse_line_log(out: &str, path: &str) -> Vec<FileCommit> {
 /// copy numbers them: what `git log -L` takes. Lines changed since HEAD
 /// map to the HEAD lines they replaced; `None` when every one of them is
 /// new since HEAD (or HEAD's copy is empty): they have no history yet.
-pub fn head_lines(repo: &Path, path: &str, (start, end): (u32, u32)) -> Result<Option<(u32, u32)>> {
-    let in_head = run(repo, &["show", &format!("HEAD:{path}")])?;
+pub fn head_lines(
+    repo: impl AsTarget,
+    path: &str,
+    (start, end): (u32, u32),
+) -> Result<Option<(u32, u32)>> {
+    let target = repo.as_target();
+    let in_head = run(target, &["show", &format!("HEAD:{path}")])?;
     let count = in_head.lines().count() as u32;
     if count == 0 {
         return Ok(None);
     }
-    let diff = run(repo, &["diff", "-U0", "--no-color", "HEAD", "--", path])?;
+    let diff = run(target, &["diff", "-U0", "--no-color", "HEAD", "--", path])?;
     let hunks = parse_hunks(&diff);
     let only_new = hunks.iter().any(|&(_, old_count, new_start, new_count)| {
         old_count == 0 && start >= new_start && end < new_start + new_count
@@ -315,17 +326,18 @@ fn map_line(hunks: &[(u32, u32, u32, u32)], line: u32, end: bool) -> u32 {
 }
 
 /// When HEAD's commit was made (Unix seconds); `None` before the first.
-pub fn last_commit_time(repo: &Path) -> Result<Option<i64>> {
+pub fn last_commit_time(repo: impl AsTarget) -> Result<Option<i64>> {
     let out = super::run_allowing(repo, &["log", "-1", "--format=%ct"], &[0, 128])?;
     Ok(out.trim().parse().ok())
 }
 
 /// The files `hash` changed, in git's order (a merge: against its first
 /// parent).
-pub fn commit_files(repo: &Path, hash: &str) -> Result<Vec<CommitFile>> {
+pub fn commit_files(repo: impl AsTarget, hash: &str) -> Result<Vec<CommitFile>> {
+    let target = repo.as_target();
     let show = |what: &str| {
         run(
-            repo,
+            target,
             &[
                 "show",
                 "--format=",

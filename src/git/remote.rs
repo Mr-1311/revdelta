@@ -1,8 +1,6 @@
 //! The repository's remotes.
 
-use std::path::Path;
-
-use super::{Result, run};
+use super::{AsTarget, Result, run};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote {
@@ -43,10 +41,16 @@ pub fn shown_url(url: &str) -> String {
     format!("{scheme}://{hidden}{}", &rest[userinfo.len()..])
 }
 
-pub fn list(repo: &Path) -> Result<Vec<Remote>> {
+pub fn list(repo: impl AsTarget) -> Result<Vec<Remote>> {
     let out = run(repo, &["remote", "-v"])?;
+    Ok(parse(&out))
+}
+
+/// Parses `git remote -v` output.
+pub(crate) fn parse(out: &str) -> Vec<Remote> {
     let mut remotes: Vec<Remote> = Vec::new();
     for line in out.lines() {
+        let line = line.trim_end_matches('\r');
         // "origin\thttps://example.com/repo.git (fetch)"
         let Some((name, rest)) = line.split_once('\t') else {
             continue;
@@ -61,22 +65,22 @@ pub fn list(repo: &Path) -> Result<Vec<Remote>> {
             });
         }
     }
-    Ok(remotes)
+    remotes
 }
 
-pub fn add(repo: &Path, name: &str, url: &str) -> Result<()> {
+pub fn add(repo: impl AsTarget, name: &str, url: &str) -> Result<()> {
     run(repo, &["remote", "add", "--", name, url]).map(drop)
 }
 
-pub fn set_url(repo: &Path, name: &str, url: &str) -> Result<()> {
+pub fn set_url(repo: impl AsTarget, name: &str, url: &str) -> Result<()> {
     run(repo, &["remote", "set-url", "--", name, url]).map(drop)
 }
 
-pub fn rename(repo: &Path, old: &str, new: &str) -> Result<()> {
+pub fn rename(repo: impl AsTarget, old: &str, new: &str) -> Result<()> {
     run(repo, &["remote", "rename", "--", old, new]).map(drop)
 }
 
-pub fn remove(repo: &Path, name: &str) -> Result<()> {
+pub fn remove(repo: impl AsTarget, name: &str) -> Result<()> {
     run(repo, &["remote", "remove", "--", name]).map(drop)
 }
 

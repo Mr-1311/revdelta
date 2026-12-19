@@ -4,9 +4,8 @@
 //! are the editor's own.
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use super::{Result, run_allowing, run_with_stdin};
+use super::{AsTarget, Result, run_allowing, run_with_stdin};
 
 /// The hash git blames lines on that no commit has yet.
 const UNCOMMITTED: &str = "0000000000000000000000000000000000000000";
@@ -47,7 +46,7 @@ impl Blame {
 
 /// Blames `path` (relative to `repo`) as `contents`, or as it is on disk
 /// when `None`.
-pub fn blame(repo: &Path, path: &str, contents: Option<&str>) -> Result<Blame> {
+pub fn blame(repo: impl AsTarget, path: &str, contents: Option<&str>) -> Result<Blame> {
     let out = match contents {
         Some(contents) => run_with_stdin(
             repo,

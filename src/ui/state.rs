@@ -396,12 +396,36 @@ impl CommitFiles {
     }
 }
 
+/// Why the selected remote machine's copy cannot currently show (or is stale).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteViewIssue {
+    /// The machine answered and was searched, and has no copy of this repository.
+    NotFound {
+        machine_name: String,
+        repo_name: String,
+    },
+    /// The machine is offline (any cached snapshot may still show).
+    Offline { machine_name: String },
+    /// Auth, host key, missing git, removed copy, or other error.
+    Error {
+        machine: crate::machine::Machine,
+        error: crate::machine::MachineError,
+    },
+}
+
+/// Identifies a repository on a specific machine (`None` = This Machine,
+/// `Some(id)` = remote machine), preventing collisions when two machines share
+/// identical paths.
+pub type RepoKey = (Option<String>, PathBuf);
+
 /// One tab's state: its project and everything shown of it.
 #[derive(Clone, Copy)]
 pub struct Ws {
     pub shell: Shell,
     root: Stored<Owner>,
     gens: Stored<Generations>,
+    remote_gen: Stored<u64>,
+    tree_gen: Stored<u64>,
     /// The ticker that polls the project's watcher.
     watcher: Stored<Option<Spawned<()>>>,
     /// The project's watcher, told which repositories there are.
@@ -411,6 +435,17 @@ pub struct Ws {
     pub on_screen: Signal<bool>,
     pub project: Signal<Option<PathBuf>>,
     pub repos: Signal<Vec<Repo>>,
+    /// Which machine the workspace is currently viewing: `None` = This Machine,
+    /// `Some(id)` = browsing that remote machine's copy of the active repo.
+    pub active_machine: Signal<Option<String>>,
+    /// Selected remote copy/worktree path per `(machine_id, local_repo_path)`.
+    pub remote_copy: Signal<HashMap<(String, PathBuf), String>>,
+    /// Cached remote `Repo` snapshots per `(machine_id, remote_copy_path)`.
+    pub remote_repos: Signal<HashMap<(String, String), Repo>>,
+    /// True while loading the active remote copy for the first time.
+    pub remote_loading: Signal<bool>,
+    /// Issue preventing (or dimming) the active remote view.
+    pub remote_issue: Signal<Option<RemoteViewIssue>>,
     /// Counts the reads of repositories done: one more after each, though
     /// their status read the same (a changed file stays "modified").
     pub refreshes: Signal<u64>,
@@ -457,9 +492,9 @@ pub struct Ws {
     pub active_repo: Signal<Option<PathBuf>>,
     /// The commit message being written, for the selected repository.
     pub commit_message: Signal<String>,
-    /// The messages being written for the other repositories, kept while
-    /// another is selected.
-    drafts: Stored<HashMap<PathBuf, String>>,
+    /// The messages being written for the other repositories/machines, kept
+    /// while another is selected.
+    drafts: Stored<HashMap<RepoKey, String>>,
     pub amend: Signal<bool>,
     /// The last commit's message, put in the empty box by turning amend on.
     amend_prefill: Stored<Option<String>>,
@@ -491,14 +526,14 @@ pub struct Ws {
     /// Whether the next commit gets `commit_tag`.
     pub commit_tag_on: Signal<bool>,
     pub commit_tag: Signal<String>,
-    /// The remote operation in flight in each repository.
-    pub syncing: Signal<HashMap<PathBuf, SyncKind>>,
+    /// The remote operation in flight in each repository (per machine).
+    pub syncing: Signal<HashMap<RepoKey, SyncKind>>,
     /// How far each repository's fetch, pull or push has got, as git last
     /// said; none until git says anything (while it connects).
-    pub sync_progress: Signal<HashMap<PathBuf, git::Progress>>,
+    pub sync_progress: Signal<HashMap<RepoKey, git::Progress>>,
     /// What a sync that is not the remote's own says it is doing
     /// ("Pulling from mac…"), by repository.
-    pub sync_verb: Signal<HashMap<PathBuf, SharedString>>,
+    pub sync_verb: Signal<HashMap<RepoKey, SharedString>>,
     /// Fetch All is running.
     pub fetching_all: Signal<bool>,
     /// How many of the repositories Fetch All set out to fetch are done,
@@ -506,7 +541,7 @@ pub struct Ws {
     pub fetch_all_count: Signal<(usize, usize)>,
     /// When each repository last fetched, pulled or pushed: from here, or
     /// from git's `FETCH_HEAD`.
-    pub last_fetch: Signal<HashMap<PathBuf, SystemTime>>,
+    pub last_fetch: Signal<HashMap<RepoKey, SystemTime>>,
     pub terminal_open: Signal<bool>,
     pub terminal_height: Signal<f32>,
     /// The folder the terminal's shell runs in; a new project starts a new one.
@@ -529,8 +564,8 @@ pub struct Ws {
     /// The main pane shows every repository of the project, in place of
     /// what it shows otherwise.
     pub overview: Signal<bool>,
-    /// The bar's repository and branch menus are open (a shortcut opens
-    /// them too).
+    /// The bar's machine, repository and branch menus are open.
+    pub machine_menu: Signal<bool>,
     pub repo_menu: Signal<bool>,
     pub branch_menu: Signal<bool>,
 }
@@ -547,12 +582,19 @@ impl Ws {
             shell,
             root: stored(Owner::current()),
             gens: stored(Generations::default()),
+            remote_gen: stored(0),
+            tree_gen: stored(0),
             watcher: stored(None),
             project_watcher: stored(None),
             refreshing: stored(Refreshing::default()),
             on_screen: signal(false),
             project: signal(None),
             repos: signal(Vec::new()),
+            active_machine: signal(None),
+            remote_copy: signal(HashMap::new()),
+            remote_repos: signal(HashMap::new()),
+            remote_loading: signal(false),
+            remote_issue: signal(None),
             refreshes: signal(0),
             loading: signal(false),
             tab: signal(Tab::Changes),
@@ -624,11 +666,12 @@ impl Ws {
             find: super::find_bar::FindState::new(),
             stats: super::stats_panel::StatsState::new(),
             worktrees: super::worktrees::WorktreesState::new(),
-            machines: super::machines::MachinesState::new(),
+            machines: super::machines::MachinesState::new(shell.machine_reach),
             reveal: stored(None),
             dialog: signal(None),
             toasts: Toasts::new(),
             overview: signal(false),
+            machine_menu: signal(false),
             repo_menu: signal(false),
             branch_menu: signal(false),
         };
@@ -700,6 +743,7 @@ impl Ws {
 
     /// Follows files that changed on disk: reads again the repositories
     /// they are in (all of them, and looks for new ones, when unsure).
+    /// Always local-only: never fires SSH calls when browsing another machine.
     pub fn files_changed(self, changes: &Changes) {
         let Some(project) = self.project.get_untracked() else {
             return;
@@ -708,47 +752,100 @@ impl Ws {
             .repos
             .with_untracked(|repos| repos.iter().map(|repo| repo.path.clone()).collect());
         let scope = changed_scope(&project, &repos, changes);
-        self.request_refresh(scope);
+        self.request_local_refresh(scope);
     }
 
     /// Looks for the project's repositories again and re-reads each one's
     /// status, the file tree, then the shown file (⌘R).
     pub fn refresh(self) {
-        self.request_refresh(Some(RefreshScope::Discover));
+        if self.is_remote_untracked() {
+            self.refresh_remote(false);
+        } else {
+            self.request_local_refresh(Some(RefreshScope::Discover));
+        }
     }
 
     /// Re-reads the status of every known repository, after an action
     /// that may have changed any of them.
     pub fn refresh_status(self) {
-        self.request_refresh(Some(RefreshScope::All));
+        if self.is_remote_untracked() {
+            self.refresh_remote(false);
+        } else {
+            self.request_local_refresh(Some(RefreshScope::All));
+        }
     }
 
     /// Re-reads `repo`'s status, after an action on it.
     pub fn refresh_repo(self, repo: &Path) {
-        self.request_refresh(Some(RefreshScope::Repos(HashSet::from([
-            repo.to_path_buf()
-        ]))));
+        if self.is_remote_untracked() {
+            self.refresh_remote(false);
+        } else {
+            self.request_local_refresh(Some(RefreshScope::Repos(HashSet::from([
+                repo.to_path_buf()
+            ]))));
+        }
     }
 
-    /// Reloads the file tree and, for `scope`, repositories. One read of
-    /// repositories runs at a time: what is asked for meanwhile is folded
-    /// into one more that starts once it is done, so a steady stream of
-    /// changes still has each result shown.
+    /// Refreshes the specific `target` an async operation acted on (even if the
+    /// user switched machines while it ran).
+    pub fn refresh_target(self, target: &git::Target) {
+        match target {
+            git::Target::Local(path) => {
+                self.request_local_refresh(Some(RefreshScope::Repos(HashSet::from(
+                    [path.clone()],
+                ))));
+            }
+            git::Target::Remote { machine, path } => {
+                if self.active_machine.get_untracked().as_deref() == Some(machine.id.as_str()) {
+                    self.refresh_remote(false);
+                } else {
+                    // Refresh cached snapshot quietly in background.
+                    let machine = machine.clone();
+                    let copy = path.clone();
+                    let name = self
+                        .local_active_untracked()
+                        .map(|r| r.name)
+                        .unwrap_or_else(|| display_name(Path::new(&copy)));
+                    self.task(async move {
+                        let id = machine.id.clone();
+                        let loaded = Self::off(move || {
+                            crate::machine::remote::load_repo(&machine, &copy, name)
+                        })
+                        .await;
+                        if let Ok(repo) = loaded {
+                            self.remote_repos.update(|all| {
+                                all.insert((id, repo.path.to_string_lossy().into_owned()), repo);
+                            });
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Reloads the local file tree and, for `scope`, local repositories.
     pub fn request_refresh(self, scope: Option<RefreshScope>) {
+        self.request_local_refresh(scope);
+    }
+
+    fn request_local_refresh(self, scope: Option<RefreshScope>) {
         if self.project.with_untracked(Option::is_none) {
             return;
         }
-        self.tree.update(FileTree::reload);
-        // Saved edits and new files show up in the results. A search
-        // running is not started over, or files changing faster than it
-        // ends would keep it from ever ending: it runs again after.
-        if self.tab.get_untracked() == Tab::Search
-            && self.search.searched.with_untracked(Option::is_some)
-        {
-            if self.search.running.get_untracked() {
-                self.search.stale.with(|stale| *stale = true);
-            } else {
-                self.schedule_search(false);
+        let local_view = !self.is_remote_untracked();
+        if local_view {
+            self.tree.update(FileTree::reload);
+            // Saved edits and new files show up in the results. A search
+            // running is not started over, or files changing faster than it
+            // ends would keep it from ever ending: it runs again after.
+            if self.tab.get_untracked() == Tab::Search
+                && self.search.searched.with_untracked(Option::is_some)
+            {
+                if self.search.running.get_untracked() {
+                    self.search.stale.with(|stale| *stale = true);
+                } else {
+                    self.schedule_search(false);
+                }
             }
         }
         let Some(scope) = scope else {
@@ -868,11 +965,11 @@ impl Ws {
                 });
             }
             // git's own record of the last fetch counts too.
-            let newer: Vec<(PathBuf, SystemTime)> = self.last_fetch.with_untracked(|last| {
+            let newer: Vec<(RepoKey, SystemTime)> = self.last_fetch.with_untracked(|last| {
                 loaded
                     .iter()
-                    .filter_map(|repo| Some((repo.path.clone(), repo.fetch_head?)))
-                    .filter(|(path, at)| last.get(path).is_none_or(|known| known < at))
+                    .filter_map(|repo| Some(((None, repo.path.clone()), repo.fetch_head?)))
+                    .filter(|(key, at)| last.get(key).is_none_or(|known| known < at))
                     .collect()
             });
             if !newer.is_empty() {
@@ -883,8 +980,10 @@ impl Ws {
             }
             self.refreshes.update(|n| *n += 1);
             self.reconcile_active();
-            self.reconcile_shown();
-            self.reconcile_picks();
+            if !self.is_remote_untracked() {
+                self.reconcile_shown();
+                self.reconcile_picks();
+            }
             // A terminal open since launch starts once the repository it
             // starts in is known.
             if self.terminal_open.get_untracked()
@@ -903,9 +1002,11 @@ impl Ws {
                 }
             });
         }
-        self.load_shown();
-        if touched_active && self.tab.get_untracked() == Tab::History {
-            self.load_history(false);
+        if !self.is_remote_untracked() {
+            self.load_shown();
+            if touched_active && self.tab.get_untracked() == Tab::History {
+                self.load_history(false);
+            }
         }
         if !moved.is_empty() {
             super::machines::recount(self, moved);
@@ -939,25 +1040,23 @@ impl Ws {
 
     /// Stops showing a change that no longer exists or a file that is gone.
     fn reconcile_shown(self) {
+        let remote = self.is_remote_untracked();
         let still_there = match self.shown.get_untracked() {
             None => return,
             // Unsaved edits outlive the file; saving writes it again.
-            Some(Shown::File(path)) => path.is_file() || self.is_dirty(),
+            // Remote paths cannot be stat'd locally; load_file reports if gone.
+            Some(Shown::File(path)) => remote || path.is_file() || self.is_dirty(),
             // A commit stays valid whatever the worktree does.
             Some(Shown::Commit { .. }) => return,
-            Some(Shown::Change(selection)) => self.repos.with_untracked(|repos| {
-                repos
-                    .iter()
-                    .filter(|repo| repo.path == selection.repo)
-                    .flat_map(|repo| &repo.status.entries)
-                    .any(|entry| {
-                        entry.path == selection.path
-                            && if selection.staged {
-                                entry.staged.is_some()
-                            } else {
-                                entry.unstaged.is_some()
-                            }
-                    })
+            Some(Shown::Change(selection)) => self.find_repo(&selection.repo).is_some_and(|repo| {
+                repo.status.entries.iter().any(|entry| {
+                    entry.path == selection.path
+                        && if selection.staged {
+                            entry.staged.is_some()
+                        } else {
+                            entry.unstaged.is_some()
+                        }
+                })
             }),
         };
         if !still_there {
@@ -979,13 +1078,15 @@ impl Ws {
                 *anchor = None;
             }
         });
-        self.tree_picked
-            .update(|picked| picked.retain(|path| path.exists()));
-        self.tree_anchor.with(|anchor| {
-            if anchor.as_ref().is_some_and(|path| !path.exists()) {
-                *anchor = None;
-            }
-        });
+        if !self.is_remote_untracked() {
+            self.tree_picked
+                .update(|picked| picked.retain(|path| path.exists()));
+            self.tree_anchor.with(|anchor| {
+                if anchor.as_ref().is_some_and(|path| !path.exists()) {
+                    *anchor = None;
+                }
+            });
+        }
     }
 
     /// Narrows the picks back to what is shown (Esc).
@@ -1008,16 +1109,544 @@ impl Ws {
         self.tree_anchor.with(|anchor| *anchor = None);
     }
 
-    /// The active repository (tracked): the chosen one, else the first
-    /// with changes, else the first.
-    pub fn active(self) -> Option<Repo> {
+    /// Whether the workspace is currently viewing another machine (tracked).
+    pub fn is_remote(self) -> bool {
+        self.active_machine.with(Option::is_some)
+    }
+
+    /// Whether the workspace is currently viewing another machine (untracked).
+    pub fn is_remote_untracked(self) -> bool {
+        self.active_machine.with_untracked(Option::is_some)
+    }
+
+    /// The selected remote machine, if viewing one (tracked).
+    pub fn active_machine_info(self) -> Option<crate::machine::Machine> {
+        let id = self.active_machine.get()?;
+        self.shell
+            .machines
+            .with(|all| all.iter().find(|m| m.id == id).cloned())
+    }
+
+    /// The selected remote machine, if viewing one (untracked).
+    pub fn active_machine_untracked(self) -> Option<crate::machine::Machine> {
+        let id = self.active_machine.get_untracked()?;
+        super::machines::machine_of(self.shell, &id)
+    }
+
+    /// The selected local repository (tracked): always This Machine's copy.
+    pub fn local_active(self) -> Option<Repo> {
         let chosen = self.active_repo.get();
         self.repos
             .with(|repos| Some(repos[active_index(repos, chosen.as_deref())?].clone()))
     }
 
+    pub fn local_active_untracked(self) -> Option<Repo> {
+        untracked(|| self.local_active())
+    }
+
+    /// The active repository (tracked): This Machine's copy when local, or the
+    /// selected remote machine's loaded copy when viewing a remote machine.
+    pub fn active(self) -> Option<Repo> {
+        let local = self.local_active()?;
+        let Some(machine_id) = self.active_machine.get() else {
+            return Some(local);
+        };
+        let copy = self
+            .remote_copy
+            .with(|map| map.get(&(machine_id.clone(), local.path.clone())).cloned())?;
+        self.remote_repos
+            .with(|map| map.get(&(machine_id, copy)).cloned())
+    }
+
     fn active_untracked(self) -> Option<Repo> {
         untracked(|| self.active())
+    }
+
+    /// Finds `repo` in the active machine's repositories (untracked).
+    pub fn find_repo(self, path: &Path) -> Option<Repo> {
+        if self.is_remote_untracked() {
+            return self.active_untracked().filter(|repo| repo.path == path);
+        }
+        self.repos
+            .with_untracked(|repos| repos.iter().find(|r| r.path == path).cloned())
+    }
+
+    /// Builds a [`git::Target`] for `repo` on the currently active machine.
+    pub fn target_for(self, repo: &Path) -> git::Target {
+        if let Some(machine) = self.active_machine_untracked() {
+            git::Target::remote(machine, repo.to_string_lossy().into_owned())
+        } else {
+            git::Target::local(repo)
+        }
+    }
+
+    /// The [`git::Target`] of the currently active repository.
+    pub fn active_target(self) -> Option<git::Target> {
+        self.active_untracked()
+            .map(|repo| self.target_for(&repo.path))
+    }
+
+    /// Key for per-repository maps (`syncing`, `last_fetch`, `drafts`) on the
+    /// active machine.
+    pub fn repo_key(self, repo: &Path) -> RepoKey {
+        (self.active_machine.get_untracked(), repo.to_path_buf())
+    }
+
+    /// The root folder shown in the Files tab (tracked): local project folder
+    /// when on This Machine, or the active remote copy folder when remote.
+    pub fn tree_root(self) -> Option<PathBuf> {
+        if self.is_remote() {
+            self.active().map(|repo| repo.path)
+        } else {
+            self.project.get()
+        }
+    }
+
+    /// Joins `rel` (slash-separated) onto `repo`, using the remote machine's
+    /// path separator when viewing a remote machine.
+    pub fn join_repo_file(self, repo: &Path, rel: &str) -> PathBuf {
+        if let Some(machine) = self.active_machine_untracked() {
+            PathBuf::from(machine.join_path(&repo.to_string_lossy(), rel))
+        } else {
+            repo.join(rel)
+        }
+    }
+
+    /// Relative slash-separated path of `full` inside `root` (works across Unix
+    /// and Windows remote paths).
+    pub fn relative_in(self, root: &Path, full: &Path) -> Option<String> {
+        if !self.is_remote_untracked() {
+            let rel = full.strip_prefix(root).ok()?;
+            let parts: Vec<String> = rel
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            return (!parts.is_empty()).then(|| parts.join("/"));
+        }
+        let root_s = root.to_string_lossy();
+        let root_s = root_s.trim_end_matches(['/', '\\']);
+        let full_s = full.to_string_lossy();
+        let rest = full_s.strip_prefix(root_s)?;
+        let rest = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))?;
+        let norm = rest.replace('\\', "/");
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    /// Switches the workspace to `machine_id` (`None` = This Machine,
+    /// `Some(id)` = remote machine), optionally picking a specific `copy` path.
+    /// Settles unsaved edits first.
+    pub fn set_active_machine(self, machine_id: Option<String>, copy: Option<String>) {
+        self.task(async move {
+            let current_machine = self.active_machine.get_untracked();
+            let local_path = self.local_active_untracked().map(|r| r.path);
+            let current_copy = match (&current_machine, &local_path) {
+                (Some(id), Some(lp)) => self
+                    .remote_copy
+                    .with_untracked(|m| m.get(&(id.clone(), lp.clone())).cloned()),
+                _ => None,
+            };
+            if current_machine == machine_id && (copy.is_none() || copy == current_copy) {
+                return;
+            }
+            if !self.settle_unsaved().await {
+                return;
+            }
+            // Save current commit draft under old (machine, repo) key.
+            let old_key = self
+                .active_untracked()
+                .map(|r| (current_machine.clone(), r.path));
+            let old_message = self.commit_message.get_untracked();
+            let prefilled = self
+                .amend_prefill
+                .with(|p| p.take())
+                .is_some_and(|p| self.amend.get_untracked() && p == old_message);
+            if let Some(old_key) = old_key {
+                self.drafts.with(|drafts| {
+                    if !prefilled && !old_message.trim().is_empty() {
+                        drafts.insert(old_key, old_message);
+                    } else {
+                        drafts.remove(&old_key);
+                    }
+                });
+            }
+
+            // Drop any in-flight reads from the previous machine.
+            self.gens.with(|g| {
+                g.diff += 1;
+                g.history += 1;
+                g.commit_files += 1;
+                g.scope += 1;
+            });
+            self.remote_gen.with(|g| *g += 1);
+            self.tree_gen.with(|g| *g += 1);
+            self.search.generation.with(|g| *g += 1);
+            self.search
+                .cancel
+                .with(|c| c.store(true, Ordering::Relaxed));
+
+            batch(|| {
+                self.active_machine.set(machine_id.clone());
+                if let (Some(id), Some(lp), Some(c)) = (&machine_id, &local_path, &copy) {
+                    self.remote_copy.update(|map| {
+                        map.insert((id.clone(), lp.clone()), c.clone());
+                    });
+                }
+                self.remote_issue.set(None);
+                self.remote_loading.set(false);
+                self.shown.set(None);
+                self.editing.set(None);
+                self.diff.set(None);
+                self.preview.set(None);
+                self.media.set(None);
+                self.diff_error.set(None);
+                self.error.set(None);
+                self.picked.set(Vec::new());
+                self.picked_anchor.with(|a| *a = None);
+                self.tree_picked.set(Vec::new());
+                self.tree_anchor.with(|a| *a = None);
+                self.history.set(Vec::new());
+                self.history_more.set(false);
+                self.history_file.set(None);
+                self.history_lines.set(None);
+                self.history_changes.set(HashMap::new());
+                self.commit_files.set(None);
+                self.commit_files_folded.set(false);
+                self.return_to.set(None);
+                self.branch_prompt.set(None);
+                self.amend.set(false);
+                self.commit_tag_on.set(false);
+                self.commit_tag.set(String::new());
+                self.overview.set(false);
+                self.worktrees.picked.set(None);
+                self.worktrees.info.set(HashMap::new());
+                self.worktrees.shared.set(HashMap::new());
+                self.worktrees.unmerged.set(None);
+                self.search.results.set(Results::default());
+                self.search.searched.set(None);
+                self.search.running.set(false);
+                self.search.error.set(None);
+                self.search.active.set(None);
+            });
+
+            // Restore draft commit message for the new (machine, repo).
+            let new_draft = self
+                .active_untracked()
+                .and_then(|r| {
+                    self.drafts
+                        .with(|d| d.remove(&(machine_id.clone(), r.path)))
+                })
+                .unwrap_or_default();
+            self.commit_message.set(new_draft);
+
+            match machine_id {
+                Some(id) => {
+                    // Sync open terminal drawer to this machine.
+                    if self.terminal_open.get_untracked() {
+                        let dir = copy.or_else(|| {
+                            local_path.as_ref().and_then(|lp| {
+                                self.remote_copy
+                                    .with_untracked(|m| m.get(&(id.clone(), lp.clone())).cloned())
+                            })
+                        });
+                        super::terminal_view::open_on_machine_in(self, &id, dir);
+                    }
+                    self.tree.set(FileTree::default());
+                    self.refresh_remote(false);
+                }
+                None => {
+                    if let Some(project) = self.project.get_untracked() {
+                        self.tree.update(|tree| tree.reset(&project));
+                    }
+                    if self.terminal_open.get_untracked() {
+                        self.terminal
+                            .shown
+                            .set(super::terminal_view::SessionKey::Local);
+                    }
+                    if self.tab.get_untracked() == Tab::History {
+                        self.load_history(false);
+                    }
+                    if self.tab.get_untracked() == Tab::Worktrees {
+                        super::worktrees::load(self);
+                    }
+                    if self.tab.get_untracked() == Tab::Search
+                        && !self.search.query.get_untracked().trim().is_empty()
+                    {
+                        self.schedule_search(false);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Switches to another copy or worktree on the currently selected remote
+    /// machine in-place.
+    pub fn set_remote_copy(self, copy: String) {
+        let Some(id) = self.active_machine.get_untracked() else {
+            return;
+        };
+        self.set_active_machine(Some(id), Some(copy));
+    }
+
+    /// Refreshes the currently selected remote machine's copy in a single SSH
+    /// call (`remote::load_repo`), connecting or finding copies first if needed.
+    pub fn refresh_remote(self, force_find: bool) {
+        let Some(machine_id) = self.active_machine.get_untracked() else {
+            return;
+        };
+        let Some(machine) = super::machines::machine_of(self.shell, &machine_id) else {
+            self.set_active_machine(None, None);
+            return;
+        };
+        let Some(local_repo) = self.local_active_untracked() else {
+            return;
+        };
+        let generation = self.remote_gen.with(|g| {
+            *g += 1;
+            *g
+        });
+        let known_copy = self
+            .remote_copy
+            .with_untracked(|m| {
+                m.get(&(machine_id.clone(), local_repo.path.clone()))
+                    .cloned()
+            })
+            .or_else(|| {
+                untracked(|| super::machines::known(self, &local_repo.path, &machine_id).copy)
+            });
+        let cached_copies = if force_find {
+            None
+        } else {
+            untracked(|| super::machines::known(self, &local_repo.path, &machine_id).copies)
+                .or_else(|| {
+                    self.shell.read_store(|store| {
+                        store
+                            .machine_copies(&machine_id, &local_repo.path)
+                            .map(<[String]>::to_vec)
+                    })
+                })
+        };
+        let has_cached_repo = known_copy.as_ref().is_some_and(|c| {
+            self.remote_repos
+                .with_untracked(|m| m.contains_key(&(machine_id.clone(), c.clone())))
+        });
+        if !has_cached_repo {
+            self.remote_loading.set(true);
+        }
+
+        let local_path = local_repo.path.clone();
+        let repo_name = local_repo.name.clone();
+        let m_name = machine.name.clone();
+        let m_id = machine_id.clone();
+
+        self.task(async move {
+            let outcome = Self::off(move || {
+                let mut m = machine;
+                let mut learned = None;
+                if m.git.is_none() {
+                    match crate::machine::remote::connect(&m) {
+                        Ok(probe) => {
+                            m.learn(&probe);
+                            let missing = probe.git.is_none();
+                            learned = Some(probe);
+                            if missing {
+                                return (
+                                    m,
+                                    learned,
+                                    None,
+                                    Err(crate::machine::MachineError {
+                                        kind: crate::machine::ErrorKind::GitMissing,
+                                        message: "git was not found on the machine's PATH or where package managers put it".into(),
+                                    }),
+                                );
+                            }
+                        }
+                        Err(err) => return (m, None, None, Err(err)),
+                    }
+                }
+                let mut searched_copies = None;
+                let copies = match cached_copies {
+                    Some(c) => c,
+                    None => match super::machines::find_copies(&local_path, &m, force_find) {
+                        Ok(c) => {
+                            searched_copies = Some(c.clone());
+                            c
+                        }
+                        Err(err) => return (m, learned, None, Err(err)),
+                    },
+                };
+                // Pick the explicit copy if present (including a linked worktree),
+                // else the first discovered copy.
+                let copy = known_copy
+                    .filter(|c| !force_find || copies.contains(c))
+                    .or_else(|| copies.first().cloned());
+                let Some(copy) = copy else {
+                    return (m, learned, searched_copies, Ok(None));
+                };
+                let loaded = crate::machine::remote::load_repo(&m, &copy, repo_name);
+                (m, learned, searched_copies, loaded.map(Some))
+            })
+            .await;
+
+            if self.remote_gen.with(|g| *g) != generation {
+                return;
+            }
+            if self.active_machine.get_untracked().as_deref() != Some(m_id.as_str()) {
+                return;
+            }
+            let (m, learned, searched_copies, result) = outcome;
+            let now = crate::machine::now();
+            let answered = match &result {
+                Ok(_) => true,
+                Err(err) => err.kind != crate::machine::ErrorKind::Offline,
+            };
+            if learned.is_some() || answered || searched_copies.is_some() {
+                self.shell.update_store(|store| {
+                    if let Some(probe) = &learned
+                        && let Some(slot) = store.machine_mut(&m_id)
+                    {
+                        slot.learn(probe);
+                    }
+                    if answered && store.machine(&m_id).is_some() {
+                        store.saw_machine(&m_id, now);
+                    }
+                    if let Some(copies) = &searched_copies {
+                        store.set_machine_copies(&m_id, &local_repo.path, copies.clone());
+                    }
+                });
+            }
+            let reach = match &result {
+                Err(err) if err.kind == crate::machine::ErrorKind::Offline => {
+                    super::machines::Reach::Offline
+                }
+                Err(err)
+                    if matches!(
+                        err.kind,
+                        crate::machine::ErrorKind::Auth
+                            | crate::machine::ErrorKind::HostKey
+                            | crate::machine::ErrorKind::GitMissing
+                    ) =>
+                {
+                    super::machines::Reach::Failed(err.clone())
+                }
+                _ => super::machines::Reach::Online,
+            };
+            self.shell.machine_offline_at.with(|all| match &reach {
+                super::machines::Reach::Offline => {
+                    all.insert(m_id.clone(), now);
+                }
+                _ => {
+                    all.remove(&m_id);
+                }
+            });
+            self.shell.machine_reach.update(|all| {
+                all.insert(m_id.clone(), reach);
+            });
+
+            self.remote_loading.set(false);
+            match result {
+                Ok(Some(repo)) => {
+                    let copy_str = repo.path.to_string_lossy().into_owned();
+                    let copy_path = repo.path.clone();
+                    let tree_needs_init = self.tree.with_untracked(|t| {
+                        !t.expanded_dirs().contains(&copy_path)
+                    });
+                    batch(|| {
+                        self.remote_issue.set(None);
+                        self.remote_copy.update(|map| {
+                            map.insert((m_id.clone(), local_repo.path.clone()), copy_str.clone());
+                        });
+                        self.remote_repos.update(|map| {
+                            map.insert((m_id.clone(), copy_str.clone()), repo.clone());
+                        });
+                        if let Some(fh) = repo.fetch_head {
+                            let key = (Some(m_id.clone()), copy_path.clone());
+                            let newer = self
+                                .last_fetch
+                                .with_untracked(|last| last.get(&key).is_none_or(|k| *k < fh));
+                            if newer {
+                                self.last_fetch.update(|last| {
+                                    last.insert(key, fh);
+                                });
+                            }
+                        }
+                        self.refreshes.update(|n| *n += 1);
+                        self.reconcile_shown();
+                        self.reconcile_picks();
+                    });
+                    // Restore draft if box is empty and we didn't have one yet.
+                    if self.commit_message.get_untracked().is_empty()
+                        && let Some(draft) = self
+                            .drafts
+                            .with(|d| d.remove(&(Some(m_id.clone()), copy_path.clone())))
+                    {
+                        self.commit_message.set(draft);
+                    }
+                    if tree_needs_init {
+                        self.tree.update(|t| t.reset_remote(&copy_path));
+                        self.load_remote_dir(m, copy_path);
+                    }
+                    self.load_shown();
+                    if self.tab.get_untracked() == Tab::History {
+                        self.load_history(false);
+                    }
+                    if self.tab.get_untracked() == Tab::Worktrees {
+                        super::worktrees::load(self);
+                    }
+                    if self.tab.get_untracked() == Tab::Search
+                        && !self.search.query.get_untracked().trim().is_empty()
+                    {
+                        self.schedule_search(false);
+                    }
+                }
+                Ok(None) => {
+                    self.remote_issue.set(Some(RemoteViewIssue::NotFound {
+                        machine_name: m_name,
+                        repo_name: local_repo.name,
+                    }));
+                }
+                Err(err) if err.kind == crate::machine::ErrorKind::Offline => {
+                    self.remote_issue
+                        .set(Some(RemoteViewIssue::Offline { machine_name: m_name }));
+                }
+                Err(err) => {
+                    self.remote_issue
+                        .set(Some(RemoteViewIssue::Error { machine: m, error: err }));
+                }
+            }
+        });
+    }
+
+    /// Loads children of a remote directory into `self.tree`.
+    pub fn load_remote_dir(self, machine: crate::machine::Machine, dir: PathBuf) {
+        let generation = self.tree_gen.with(|g| *g);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let expected_id = machine.id.clone();
+        self.task(async move {
+            let m = machine.clone();
+            let listed = Self::off(move || crate::machine::remote::read_dir(&m, &dir_s)).await;
+            if self.tree_gen.with(|g| *g) != generation {
+                return;
+            }
+            if self.active_machine.get_untracked().as_deref() != Some(expected_id.as_str()) {
+                return;
+            }
+            match listed {
+                Ok(entries) => {
+                    let root_s = dir.to_string_lossy();
+                    let mapped: Vec<(PathBuf, String, bool)> = entries
+                        .into_iter()
+                        .map(|e| {
+                            let child = PathBuf::from(machine.join_path(&root_s, &e.name));
+                            (child, e.name, e.is_dir)
+                        })
+                        .collect();
+                    self.tree.update(|t| t.set_children(&dir, mapped));
+                }
+                Err(_) => {
+                    self.tree.update(|t| t.finish_loading(&dir));
+                }
+            }
+        });
     }
 
     /// What the editor holds now.
@@ -1236,11 +1865,12 @@ impl Ws {
                 None => return false,
             }
         }
-        self.save_file()
+        self.save_file().await
     }
 
-    /// Writes the editor's text to its file. False when that failed.
-    fn save_file(self) -> bool {
+    /// Writes the editor's text to its file (locally or over SSH). False when
+    /// that failed.
+    async fn save_file(self) -> bool {
         let Some(path) = self
             .editing
             .with_untracked(|editing| editing.as_ref().map(|e| e.path.clone()))
@@ -1248,7 +1878,16 @@ impl Ws {
             return true;
         };
         let text = self.editor_text.with(|text| text.clone());
-        if let Err(err) = std::fs::write(&path, text.as_bytes()) {
+        let write_result = if let Some(machine) = self.active_machine_untracked() {
+            let full = path.to_string_lossy().into_owned();
+            let bytes = text.as_bytes().to_vec();
+            Self::off(move || crate::machine::remote::write_file(&machine, &full, &bytes))
+                .await
+                .map_err(|err| err.message)
+        } else {
+            std::fs::write(&path, text.as_bytes()).map_err(|err| err.to_string())
+        };
+        if let Err(err) = write_result {
             self.error.set(Some(
                 format!("Could not save {}: {err}", path.display()).into(),
             ));
@@ -1280,16 +1919,25 @@ impl Ws {
         selections.sort_by_key(|selection| selection.staged);
         selections
             .into_iter()
-            .find(|selection| selection.repo.join(&selection.path) == path)
+            .find(|selection| self.join_repo_file(&selection.repo, &selection.path) == path)
     }
 
     /// Switches between a change's diff and its working-tree file in the
     /// editor.
     pub fn edit_shown(self) {
+        let remote = self.is_remote_untracked();
         let target = match self.shown.get_untracked() {
             Some(Shown::Change(selection)) => {
-                let path = selection.repo.join(&selection.path);
-                path.is_file().then_some(Shown::File(path))
+                let path = self.join_repo_file(&selection.repo, &selection.path);
+                let deleted = self.find_repo(&selection.repo).is_some_and(|repo| {
+                    repo.status.entries.iter().any(|e| {
+                        e.path == selection.path
+                            && (e.unstaged == Some(ChangeKind::Deleted)
+                                || (e.staged == Some(ChangeKind::Deleted) && e.unstaged.is_none()))
+                    })
+                });
+                let exists = if remote { !deleted } else { path.is_file() };
+                exists.then_some(Shown::File(path))
             }
             Some(Shown::File(path)) => self.change_for(&path).map(Shown::Change),
             _ => None,
@@ -1304,8 +1952,8 @@ impl Ws {
         let Some(Shown::Change(selection)) = self.shown.get_untracked() else {
             return;
         };
-        let path = selection.repo.join(&selection.path);
-        if !path.is_file() {
+        let path = self.join_repo_file(&selection.repo, &selection.path);
+        if !self.is_remote_untracked() && !path.is_file() {
             return;
         }
         self.reveal.with(|reveal| {
@@ -1319,17 +1967,15 @@ impl Ws {
         self.open(Shown::File(path));
     }
 
-    /// Where a new terminal's shell starts: the selected repository's
+    /// Where a new terminal's shell starts: the selected local repository's
     /// folder, else the project's.
     fn terminal_start(self) -> Option<PathBuf> {
-        self.active_untracked()
+        self.local_active_untracked()
             .map(|repo| repo.path)
             .or_else(|| self.project.get_untracked())
     }
 
-    /// Shows the terminal (starting a shell in the selected repository's
-    /// folder the first time), or hides it. A running shell stays where it
-    /// is when another repository is selected.
+    /// Shows the terminal (starting a shell on the active machine), or hides it.
     pub fn toggle_terminal(self) {
         if self.project.with_untracked(Option::is_none) {
             self.error.set(Some(
@@ -1338,10 +1984,18 @@ impl Ws {
             return;
         }
         let open = !self.terminal_open.get_untracked();
-        if open && self.terminal_cwd.get_untracked().is_none() {
-            self.terminal_cwd.set(self.terminal_start());
-        }
-        if !open {
+        if open {
+            if let Some(id) = self.active_machine.get_untracked() {
+                let dir = self
+                    .active_untracked()
+                    .map(|r| r.path.to_string_lossy().into_owned());
+                super::terminal_view::open_on_machine_in(self, &id, dir);
+                return;
+            }
+            if self.terminal_cwd.get_untracked().is_none() {
+                self.terminal_cwd.set(self.terminal_start());
+            }
+        } else {
             super::terminal_view::release_keyboard(self);
         }
         self.terminal_open.set(open);
@@ -1371,9 +2025,9 @@ impl Ws {
     }
 
     fn show(self, shown: Shown) {
-        // A change of another repository selects it first (a file does
-        // not: files belong to the project).
-        if let Shown::Change(selection) = &shown
+        // A change of another repository selects it first (local multi-repo).
+        if !self.is_remote_untracked()
+            && let Shown::Change(selection) = &shown
             && self.active_untracked().map(|repo| repo.path).as_ref() != Some(&selection.repo)
         {
             self.set_active_repo(selection.repo.clone());
@@ -1425,13 +2079,16 @@ impl Ws {
     /// The file to open in a viewer, for what `shown` is about: the file
     /// itself, or the working-tree copy of a changed one. A deleted file has
     /// none and falls back to its diff.
-    fn shown_media(shown: &Shown) -> Option<(PathBuf, MediaKind)> {
+    fn shown_media(self, shown: &Shown) -> Option<(PathBuf, MediaKind)> {
         let path = match shown {
             Shown::File(path) => path.clone(),
-            Shown::Change(selection) => selection.repo.join(&selection.path),
+            Shown::Change(selection) => self.join_repo_file(&selection.repo, &selection.path),
             Shown::Commit { .. } => return None,
         };
         let kind = media::media_kind(&path).filter(|kind| !matches!(kind, MediaKind::Image(_)))?;
+        if self.is_remote_untracked() {
+            return Some((path, kind));
+        }
         path.is_file().then_some((path, kind))
     }
 
@@ -1462,7 +2119,19 @@ impl Ws {
             });
             return;
         };
-        if let Some(media) = Self::shown_media(&shown) {
+        if let Some((path, kind)) = self.shown_media(&shown) {
+            if self.is_remote_untracked() && matches!(kind, MediaKind::Audio | MediaKind::Video) {
+                batch(|| {
+                    self.media.set(None);
+                    self.preview.set(None);
+                    self.diff.set(None);
+                    self.diff_error.set(Some(
+                        "Audio and video playback is not available over SSH.".into(),
+                    ));
+                });
+                return;
+            }
+            let media = (path, kind);
             // A refresh keeps what is open (and playing).
             if self
                 .media
@@ -1480,13 +2149,13 @@ impl Ws {
             return;
         }
         self.preview.set(None);
-        let untracked_file = matches!(&shown, Shown::Change(selection) if self.repos.with_untracked(|repos| repos
-        .iter()
-        .filter(|repo| repo.path == selection.repo)
-        .flat_map(|repo| &repo.status.entries)
-        .any(|entry| {
-            entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
-        })));
+        let untracked_file = matches!(&shown, Shown::Change(selection) if self
+        .find_repo(&selection.repo)
+        .is_some_and(|repo| {
+            repo.status.entries.iter().any(|entry| {
+                entry.path == selection.path && entry.unstaged == Some(ChangeKind::Untracked)
+            })
+        }));
         if let Shown::File(path) = shown {
             self.load_file(path, generation);
             return;
@@ -1508,14 +2177,15 @@ impl Ws {
                 .commit_file(repo, hash, path)
                 .and_then(|file| file.orig_path),
             // A file staged as renamed: its old path finds the rename.
-            Shown::Change(selection) if selection.staged => self.repos.with_untracked(|repos| {
-                repos
-                    .iter()
-                    .filter(|repo| repo.path == selection.repo)
-                    .flat_map(|repo| &repo.status.entries)
-                    .find(|entry| entry.path == selection.path)
-                    .and_then(|entry| entry.orig_path.clone())
-            }),
+            Shown::Change(selection) if selection.staged => {
+                self.find_repo(&selection.repo).and_then(|repo| {
+                    repo.status
+                        .entries
+                        .into_iter()
+                        .find(|entry| entry.path == selection.path)
+                        .and_then(|entry| entry.orig_path)
+                })
+            }
             // A commit shows nothing until one of its files is picked.
             Shown::Commit { file: None, .. } => {
                 batch(|| {
@@ -1526,32 +2196,30 @@ impl Ws {
             }
             _ => None,
         };
+        let target = match &shown {
+            Shown::Change(selection) => Some(self.target_for(&selection.repo)),
+            Shown::Commit { repo, .. } => Some(self.target_for(repo)),
+            Shown::File(_) => None,
+        };
         self.task(async move {
-            let result: Result<String, String> = Self::off(move || match shown {
-                Shown::Change(selection) => if selection.staged {
-                    git::diff::staged(
-                        &selection.repo,
-                        &selection.path,
-                        orig_path.as_deref(),
-                        context,
-                    )
+            let result: Result<String, String> = Self::off(move || match (shown, target) {
+                (Shown::Change(selection), Some(target)) => if selection.staged {
+                    git::diff::staged(&target, &selection.path, orig_path.as_deref(), context)
                 } else if untracked_file {
-                    git::diff::untracked(&selection.repo, &selection.path)
+                    git::diff::untracked(&target, &selection.path)
                 } else {
-                    git::diff::unstaged(&selection.repo, &selection.path, context)
+                    git::diff::unstaged(&target, &selection.path, context)
                 }
                 .map_err(|err| err.message),
-                Shown::Commit {
-                    repo, hash, file, ..
-                } => git::diff::commit_file(
-                    &repo,
+                (Shown::Commit { hash, file, .. }, Some(target)) => git::diff::commit_file(
+                    &target,
                     &hash,
                     file.as_deref().unwrap_or_default(),
                     orig_path.as_deref(),
                     context,
                 )
                 .map_err(|err| err.message),
-                Shown::File(_) => Ok(String::new()),
+                _ => Ok(String::new()),
             })
             .await;
             if self.gens.with(|gens| gens.diff) != generation {
@@ -1590,44 +2258,55 @@ impl Ws {
                 .and_then(|file| file.orig_path),
             _ => None,
         };
+        let remote_machine = self.active_machine_untracked();
+        let target = match &shown {
+            Shown::Change(selection) => Some(self.target_for(&selection.repo)),
+            Shown::Commit { repo, .. } => Some(self.target_for(repo)),
+            Shown::File(_) => None,
+        };
         self.task(async move {
             let loaded = Self::off(
                 move || -> Result<(Option<PreviewSide>, Option<PreviewSide>), String> {
-                    let (before, after) = match &shown {
-                        Shown::File(path) => (
-                            None,
-                            Some(std::fs::read(path).map_err(|err| {
-                                format!("Could not read {}: {err}", path.display())
-                            })?),
-                        ),
-                        Shown::Change(selection) => {
-                            let (repo, path) = (&selection.repo, selection.path.as_str());
+                    let (before, after) = match (&shown, &target) {
+                        (Shown::File(path), _) => {
+                            let bytes = if let Some(machine) = &remote_machine {
+                                let full = path.to_string_lossy();
+                                crate::machine::remote::read_file(machine, &full, 32 * 1024 * 1024)
+                                    .map_err(|err| err.message)?
+                            } else {
+                                std::fs::read(path).map_err(|err| {
+                                    format!("Could not read {}: {err}", path.display())
+                                })?
+                            };
+                            (None, Some(bytes))
+                        }
+                        (Shown::Change(selection), Some(target)) => {
+                            let path = selection.path.as_str();
                             let (before, after) = if selection.staged {
                                 (media::Version::Commit("HEAD"), media::Version::Index)
                             } else {
                                 (media::Version::Index, media::Version::WorkTree)
                             };
                             (
-                                media::read_version(repo, path, before)?,
-                                media::read_version(repo, path, after)?,
+                                media::read_version(target, path, before)?,
+                                media::read_version(target, path, after)?,
                             )
                         }
                         // The parent's copy (none for a root commit), then
                         // the commit's.
-                        Shown::Commit {
-                            repo, hash, file, ..
-                        } => {
+                        (Shown::Commit { hash, file, .. }, Some(target)) => {
                             let path = file.as_deref().unwrap_or_default();
                             let parent = format!("{hash}^");
                             (
                                 media::read_version(
-                                    repo,
+                                    target,
                                     orig_path.as_deref().unwrap_or(path),
                                     media::Version::Commit(&parent),
                                 )?,
-                                media::read_version(repo, path, media::Version::Commit(hash))?,
+                                media::read_version(target, path, media::Version::Commit(hash))?,
                             )
                         }
+                        _ => (None, None),
                     };
                     Ok((
                         before.map(|bytes| PreviewSide::new(format, bytes)),
@@ -1656,12 +2335,22 @@ impl Ws {
         });
     }
 
-    /// Reads `path` into the editor. A file already open keeps its unsaved
-    /// edits; without any, it follows what is on disk.
+    /// Reads `path` into the editor (locally or over SSH). A file already open
+    /// keeps its unsaved edits; without any, it follows what is on disk.
     fn load_file(self, path: PathBuf, generation: u64) {
+        let remote_machine = self.active_machine_untracked();
         self.task(async move {
             let read = path.clone();
-            let result = Self::off(move || read_text(&read)).await;
+            let result = Self::off(move || match remote_machine {
+                Some(machine) => crate::machine::remote::read_text(
+                    &machine,
+                    &read.to_string_lossy(),
+                    crate::tree::MAX_VIEW_BYTES,
+                )
+                .map_err(|err| err.message),
+                None => read_text(&read),
+            })
+            .await;
             if self.gens.with(|gens| gens.diff) != generation {
                 return;
             }
@@ -1762,17 +2451,25 @@ impl Ws {
 
     /// Runs a git action in the background, then refreshes. A failure shows
     /// git's own message.
+    /// Runs a git action in the background, then refreshes the active machine.
+    /// A failure shows git's own message.
     pub fn run_git(self, action: impl FnOnce() -> git::Result<()> + Send + 'static) {
+        let was_remote = self.active_machine.get_untracked();
         self.task(async move {
             let result = Self::off(action).await;
             self.error.set(result.err().map(|err| err.message.into()));
-            self.refresh_status();
+            if self.active_machine.get_untracked() == was_remote {
+                self.refresh_status();
+            } else if was_remote.is_none() {
+                self.request_local_refresh(Some(RefreshScope::All));
+            }
         });
     }
 
     /// Throws away the worktree changes of `files` (path, untracked) after
     /// the user confirms. Untracked files are deleted.
     pub fn discard(self, repo: PathBuf, files: Vec<(String, bool)>) {
+        let target = self.target_for(&repo);
         let untracked_count = files.iter().filter(|(_, untracked)| *untracked).count();
         let (message, detail, confirm_label) = match files.as_slice() {
             [] => return,
@@ -1809,34 +2506,34 @@ impl Ws {
                 return;
             }
             self.picked.set(Vec::new());
-            self.run_git(move || {
+            let run_target = target.clone();
+            let result = Self::off(move || {
                 let (untracked, tracked): (Vec<_>, Vec<_>) =
                     files.into_iter().partition(|(_, untracked)| *untracked);
                 let paths = |files: Vec<(String, bool)>| -> Vec<String> {
                     files.into_iter().map(|(path, _)| path).collect()
                 };
-                git::commit::discard(&repo, &paths(tracked))?;
-                git::commit::discard_untracked(&repo, &paths(untracked))
-            });
+                git::commit::discard(&run_target, &paths(tracked))?;
+                git::commit::discard_untracked(&run_target, &paths(untracked))
+            })
+            .await;
+            self.error.set(result.err().map(|err| err.message.into()));
+            self.refresh_target(&target);
         });
     }
 
     /// Each row's path, and whether it is an untracked file.
     pub fn discard_list(self, rows: &[Selection]) -> Vec<(String, bool)> {
-        self.repos.with_untracked(|repos| {
-            rows.iter()
-                .map(|row| {
-                    let untracked = repos
-                        .iter()
-                        .filter(|repo| repo.path == row.repo)
-                        .flat_map(|repo| &repo.status.entries)
-                        .any(|entry| {
-                            entry.path == row.path && entry.unstaged == Some(ChangeKind::Untracked)
-                        });
-                    (row.path.clone(), untracked)
-                })
-                .collect()
-        })
+        rows.iter()
+            .map(|row| {
+                let untracked = self.find_repo(&row.repo).is_some_and(|repo| {
+                    repo.status.entries.iter().any(|entry| {
+                        entry.path == row.path && entry.unstaged == Some(ChangeKind::Untracked)
+                    })
+                });
+                (row.path.clone(), untracked)
+            })
+            .collect()
     }
 
     pub fn discard_rows(self, rows: Vec<Selection>) {
@@ -1852,14 +2549,21 @@ impl Ws {
         let Some(repo) = rows.first().map(|row| row.repo.clone()) else {
             return;
         };
+        let target = self.target_for(&repo);
         let paths: Vec<String> = rows.into_iter().map(|row| row.path).collect();
         self.picked.set(Vec::new());
-        self.run_git(move || {
-            if stage {
-                git::commit::stage(&repo, &paths)
-            } else {
-                git::commit::unstage(&repo, &paths)
-            }
+        let run_target = target.clone();
+        self.task(async move {
+            let result = Self::off(move || {
+                if stage {
+                    git::commit::stage(&run_target, &paths)
+                } else {
+                    git::commit::unstage(&run_target, &paths)
+                }
+            })
+            .await;
+            self.error.set(result.err().map(|err| err.message.into()));
+            self.refresh_target(&target);
         });
     }
 
@@ -1912,15 +2616,12 @@ impl Ws {
     /// A click on a tree row: plain opens a file or folder, shift and ⌘
     /// pick several rows.
     pub fn click_tree(self, path: PathBuf, is_dir: bool, modifiers: nsh_core::keymap::Modifiers) {
-        let Some(project) = self.project.get_untracked() else {
+        let Some(root) = untracked(|| self.tree_root()) else {
             return;
         };
-        let order: Vec<PathBuf> = self.tree.with_untracked(|tree| {
-            tree.rows(&project)
-                .into_iter()
-                .map(|row| row.path)
-                .collect()
-        });
+        let order: Vec<PathBuf> = self
+            .tree
+            .with_untracked(|tree| tree.rows(&root).into_iter().map(|row| row.path).collect());
         let mut picked = self.tree_picked.get_untracked();
         let result = self
             .tree_anchor
@@ -1928,7 +2629,17 @@ impl Ws {
         self.tree_picked.set(picked);
         if result == super::Picked::One {
             if is_dir {
-                self.tree.update(|tree| tree.toggle(&path));
+                if let Some(machine) = self.active_machine_untracked() {
+                    let mut should_load = false;
+                    self.tree.update(|tree| {
+                        should_load = tree.toggle_remote(&path);
+                    });
+                    if should_load {
+                        self.load_remote_dir(machine, path);
+                    }
+                } else {
+                    self.tree.update(|tree| tree.toggle(&path));
+                }
             } else {
                 self.open(Shown::File(path));
             }
@@ -1937,13 +2648,12 @@ impl Ws {
 
     /// Picks every visible row of the tree.
     pub fn pick_whole_tree(self) {
-        if let Some(project) = self.project.get_untracked() {
-            self.tree_picked.set(self.tree.with_untracked(|tree| {
-                tree.rows(&project)
-                    .into_iter()
-                    .map(|row| row.path)
-                    .collect()
-            }));
+        if let Some(root) = untracked(|| self.tree_root()) {
+            self.tree_picked.set(
+                self.tree.with_untracked(|tree| {
+                    tree.rows(&root).into_iter().map(|row| row.path).collect()
+                }),
+            );
         }
     }
 
@@ -1958,8 +2668,8 @@ impl Ws {
         }
     }
 
-    /// Moves `paths` to the Trash (Recycle Bin on Windows) after the user
-    /// confirms.
+    /// Moves `paths` to the Trash locally, or deletes them on a remote machine
+    /// after confirmation.
     pub fn move_to_trash(self, mut paths: Vec<PathBuf>) {
         // A folder takes its picked contents with it.
         let all = paths.clone();
@@ -1967,23 +2677,68 @@ impl Ws {
             !all.iter()
                 .any(|other| other != path && path.starts_with(other))
         });
-        let message = match paths.as_slice() {
-            [] => return,
-            [path] => format!("Move “{}” to the Trash?", display_name(path)),
-            _ => format!("Move {} items to the Trash?", paths.len()),
-        };
+        if paths.is_empty() {
+            return;
+        }
+        let remote_machine = self.active_machine_untracked();
         let loses_edits = self.editing.with_untracked(|editing| {
             editing.as_ref().is_some_and(|editing| {
                 editing.dirty && paths.iter().any(|path| editing.path.starts_with(path))
             })
         });
-        let detail = if loses_edits {
-            "Unsaved edits to the open file are lost."
+        let (message, detail, confirm_label) = if let Some(machine) = &remote_machine {
+            let message = match paths.as_slice() {
+                [path] => format!("Delete “{}” on {}?", display_name(path), machine.name),
+                _ => format!("Delete {} items on {}?", paths.len(), machine.name),
+            };
+            let detail = if loses_edits {
+                "Unsaved edits are lost and the files are permanently deleted. This cannot be undone."
+            } else {
+                "Deleted permanently on the remote machine. This cannot be undone."
+            };
+            (message, detail, "Delete")
         } else {
-            "You can put them back from the Trash."
+            let message = match paths.as_slice() {
+                [path] => format!("Move “{}” to the Trash?", display_name(path)),
+                _ => format!("Move {} items to the Trash?", paths.len()),
+            };
+            let detail = if loses_edits {
+                "Unsaved edits to the open file are lost."
+            } else {
+                "You can put them back from the Trash."
+            };
+            (message, detail, "Move to Trash")
         };
         self.task(async move {
-            if !confirm(message, detail.into(), "Move to Trash", true).await {
+            if !confirm(message, detail.into(), confirm_label, true).await {
+                return;
+            }
+            if let Some(machine) = remote_machine {
+                let raw: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let m = machine.clone();
+                let result =
+                    Self::off(move || crate::machine::remote::delete_paths(&m, &raw)).await;
+                if result.is_ok()
+                    && matches!(self.shown.get_untracked(), Some(Shown::File(open))
+                        if paths.iter().any(|path| open.starts_with(path)))
+                {
+                    self.shown.set(None);
+                    self.editing.set(None);
+                }
+                self.tree_picked.set(Vec::new());
+                self.error.set(
+                    result
+                        .err()
+                        .map(|err| format!("Could not delete on {}: {err}", machine.name).into()),
+                );
+                // Re-read expanded remote directories and status.
+                for dir in self.tree.with_untracked(FileTree::expanded_dirs) {
+                    self.load_remote_dir(machine.clone(), dir);
+                }
+                self.refresh_remote(false);
                 return;
             }
             // NSH asks the platform (NSFileManager, GIO, the shell's file
@@ -2017,6 +2772,8 @@ impl Ws {
         let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
             return;
         };
+        let target = self.target_for(&repo);
+        let key = self.repo_key(&repo);
         let message = self.commit_message.get_untracked().trim().to_string();
         if message.is_empty() {
             self.error.set(Some("Enter a commit message first.".into()));
@@ -2031,14 +2788,14 @@ impl Ws {
             return;
         }
         let amend = self.amend.get_untracked();
-        let (path, name) = (repo.clone(), tag.clone());
+        let (run_target, name) = (target.clone(), tag.clone());
         self.task(async move {
             let result = Self::off(move || {
                 // A tag that cannot be made stops the commit it was meant for.
                 if let Some(name) = name {
-                    git::tag::check_name(&path, &name)?;
+                    git::tag::check_name(&run_target, &name)?;
                 }
-                git::commit::commit(&path, &message, amend)
+                git::commit::commit(&run_target, &message, amend)
             })
             .await;
             match result {
@@ -2053,22 +2810,25 @@ impl Ws {
                         },
                     ));
                     // The box empties if it still writes for this
-                    // repository; otherwise its kept draft goes.
-                    if self.active_repo.get_untracked().as_ref() == Some(&repo) {
+                    // (machine, repository); otherwise its kept draft goes.
+                    let still_here = self
+                        .active_untracked()
+                        .is_some_and(|r| self.repo_key(&r.path) == key);
+                    if still_here {
                         self.amend.set(false);
                         self.commit_message.set(String::new());
                         self.commit_tag_on.set(false);
                         self.commit_tag.set(String::new());
                     } else {
-                        self.drafts.with(|drafts| drafts.remove(&repo));
+                        self.drafts.with(|drafts| drafts.remove(&key));
                     }
                     if let Some(name) = tag {
-                        self.create_tag(repo.clone(), name, None);
+                        self.create_tag_on(target.clone(), repo.clone(), name, None);
                     }
                 }
                 Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh_repo(&repo);
+            self.refresh_target(&target);
         });
     }
 
@@ -2083,11 +2843,14 @@ impl Ws {
         if !amend || !empty {
             return;
         }
+        let target = self.target_for(&repo);
+        let key = self.repo_key(&repo);
         self.task(async move {
-            let read = repo.clone();
-            let message = Self::off(move || git::commit::last_message(&read)).await;
+            let message = Self::off(move || git::commit::last_message(&target)).await;
             let still = self.amend.get_untracked()
-                && self.active_repo.get_untracked().as_ref() == Some(&repo);
+                && self
+                    .active_untracked()
+                    .is_some_and(|r| self.repo_key(&r.path) == key);
             match message {
                 Ok(message) if still => {
                     self.amend_prefill
@@ -2133,20 +2896,28 @@ impl Ws {
         if cleared {
             self.load_shown();
         }
-        if self.tab.get_untracked() == Tab::History {
-            self.load_history(false);
-        }
-        if self.tab.get_untracked() == Tab::Worktrees {
-            self.worktrees.picked.set(None);
-            super::worktrees::load(self);
+        if self.is_remote_untracked() {
+            // Switching project repo while on a remote machine loads that
+            // machine's copy of the newly selected repo.
+            self.remote_issue.set(None);
+            self.tree.set(FileTree::default());
+            self.refresh_remote(false);
+        } else {
+            if self.tab.get_untracked() == Tab::History {
+                self.load_history(false);
+            }
+            if self.tab.get_untracked() == Tab::Worktrees {
+                self.worktrees.picked.set(None);
+                super::worktrees::load(self);
+            }
+            if self.search.this_repo.get_untracked()
+                && self.search.searched.with_untracked(Option::is_some)
+            {
+                self.schedule_search(false);
+            }
         }
         // What the Machines tab inspected was of the repository left.
         super::machines::close_inspect(self);
-        if self.search.this_repo.get_untracked()
-            && self.search.searched.with_untracked(Option::is_some)
-        {
-            self.schedule_search(false);
-        }
     }
 
     /// Selects the repository before (or after) the selected one in the
@@ -2187,6 +2958,7 @@ impl Ws {
     /// Resets what belonged to the repository `previous` once `repo` is
     /// selected instead. True when what showed was of `previous` and went.
     fn switched_repo(self, previous: PathBuf, repo: &Path) -> bool {
+        let machine = self.active_machine.get_untracked();
         // The old commit's message that amend put in is not a draft; what
         // was written is, amend or not.
         let message = self.commit_message.get_untracked();
@@ -2195,13 +2967,15 @@ impl Ws {
             .with(|prefill| prefill.take())
             .is_some_and(|prefill| self.amend.get_untracked() && prefill == message);
         let keep = !prefilled && !message.trim().is_empty();
+        let prev_key = (machine.clone(), previous);
+        let next_key = (machine, repo.to_path_buf());
         let draft = self.drafts.with(|drafts| {
             if keep {
-                drafts.insert(previous, message);
+                drafts.insert(prev_key, message);
             } else {
-                drafts.remove(&previous);
+                drafts.remove(&prev_key);
             }
-            drafts.remove(repo).unwrap_or_default()
+            drafts.remove(&next_key).unwrap_or_default()
         });
         self.commit_message.set(draft);
         self.amend.set(false);
@@ -2249,111 +3023,131 @@ impl Ws {
     /// The draft commit message kept for `repo` while another is selected;
     /// the box's own for the selected one.
     pub fn draft_message(self, repo: &Path) -> String {
-        if self.active_repo.get_untracked().as_deref() == Some(repo) {
+        if self.active_untracked().is_some_and(|r| r.path == repo) {
             return self.commit_message.get_untracked();
         }
+        let key = self.repo_key(repo);
         self.drafts
-            .with(|drafts| drafts.get(repo).cloned())
+            .with(|drafts| drafts.get(&key).cloned())
             .unwrap_or_default()
     }
 
     /// `message` about `repo`, named when the project has several.
     pub fn about(self, repo: &Path, message: impl Into<String>) -> String {
         let message = message.into();
-        let name = self.repos.with_untracked(|repos| {
-            (repos.len() > 1)
-                .then(|| {
-                    repos
-                        .iter()
-                        .find(|r| r.path == repo)
-                        .map(|r| r.name.clone())
-                })
-                .flatten()
-        });
+        let name = if self.is_remote_untracked() {
+            self.active_machine_untracked().map(|m| m.name)
+        } else {
+            self.repos.with_untracked(|repos| {
+                (repos.len() > 1)
+                    .then(|| {
+                        repos
+                            .iter()
+                            .find(|r| r.path == repo)
+                            .map(|r| r.name.clone())
+                    })
+                    .flatten()
+            })
+        };
         match name {
             Some(name) => format!("{name}: {message}"),
             None => message,
         }
     }
 
-    /// The remote operation running in `repo`, if any (tracked).
+    /// The remote operation running in `repo` on the active machine, if any (tracked).
     pub fn sync_state(self, repo: &Path) -> Option<SyncKind> {
-        self.syncing.with(|syncing| syncing.get(repo).copied())
+        let key = (self.active_machine.get(), repo.to_path_buf());
+        self.syncing.with(|syncing| syncing.get(&key).copied())
+    }
+
+    /// The remote operation running in local `repo`, if any (tracked).
+    pub fn local_sync_state(self, repo: &Path) -> Option<SyncKind> {
+        let key = (None, repo.to_path_buf());
+        self.syncing.with(|syncing| syncing.get(&key).copied())
     }
 
     /// What git last said of `repo`'s fetch, pull or push (tracked).
     pub fn sync_step(self, repo: &Path) -> Option<git::Progress> {
-        self.sync_progress.with(|all| all.get(repo).cloned())
+        let key = (self.active_machine.get(), repo.to_path_buf());
+        self.sync_progress.with(|all| all.get(&key).cloned())
     }
 
     /// When `repo` last fetched, pulled or pushed (tracked).
     pub fn last_fetched(self, repo: &Path) -> Option<SystemTime> {
-        self.last_fetch.with(|last| last.get(repo).copied())
+        let key = (self.active_machine.get(), repo.to_path_buf());
+        self.last_fetch.with(|last| last.get(&key).copied())
     }
 
     /// What the sync running in `repo` says it is doing, when it is not
     /// the remote's own fetch, pull or push (tracked).
     pub fn sync_verb(self, repo: &Path) -> Option<SharedString> {
-        self.sync_verb.with(|all| all.get(repo).cloned())
+        let key = (self.active_machine.get(), repo.to_path_buf());
+        self.sync_verb.with(|all| all.get(&key).cloned())
     }
 
-    /// Marks `repo` busy with a sync of `kind` that is said as `verb` in
+    /// Marks local `repo` busy with a sync of `kind` that is said as `verb` in
     /// the bar ("Pulling from mac…"). False when it is busy already.
     pub fn start_sync(self, repo: &Path, kind: SyncKind, verb: impl Into<SharedString>) -> bool {
+        let key = (None, repo.to_path_buf());
         if self
             .syncing
-            .with_untracked(|syncing| syncing.contains_key(repo))
+            .with_untracked(|syncing| syncing.contains_key(&key))
         {
             return false;
         }
         let verb = verb.into();
         self.sync_verb.update(|all| {
-            all.insert(repo.to_path_buf(), verb);
+            all.insert(key.clone(), verb);
         });
-        self.set_syncing(repo, Some(kind));
+        self.set_syncing_key(key, Some(kind));
         true
     }
 
-    /// Tells how far the sync running in `repo` has got.
+    /// Tells how far the sync running in local `repo` has got.
     pub fn sync_progressed(self, repo: &Path, step: git::Progress) {
         self.sync_progress.update(|all| {
-            all.insert(repo.to_path_buf(), step);
+            all.insert((None, repo.to_path_buf()), step);
         });
     }
 
     /// Ends the sync [`Ws::start_sync`] started.
     pub fn finish_sync(self, repo: &Path) {
-        self.set_syncing(repo, None);
+        self.set_syncing_key((None, repo.to_path_buf()), None);
     }
 
-    fn set_syncing(self, repo: &Path, kind: Option<SyncKind>) {
+    fn set_syncing_key(self, key: RepoKey, kind: Option<SyncKind>) {
         // A new sync starts with nothing said; a finished one has no more.
         if self
             .sync_progress
-            .with_untracked(|all| all.contains_key(repo))
+            .with_untracked(|all| all.contains_key(&key))
         {
             self.sync_progress.update(|all| {
-                all.remove(repo);
+                all.remove(&key);
             });
         }
-        if kind.is_none() && self.sync_verb.with_untracked(|all| all.contains_key(repo)) {
+        if kind.is_none() && self.sync_verb.with_untracked(|all| all.contains_key(&key)) {
             self.sync_verb.update(|all| {
-                all.remove(repo);
+                all.remove(&key);
             });
         }
         self.syncing.update(|syncing| match kind {
             Some(kind) => {
-                syncing.insert(repo.to_path_buf(), kind);
+                syncing.insert(key, kind);
             }
             None => {
-                syncing.remove(repo);
+                syncing.remove(&key);
             }
         });
     }
 
     pub fn fetched_now(self, repo: &Path) {
+        self.fetched_now_key(self.repo_key(repo));
+    }
+
+    fn fetched_now_key(self, key: RepoKey) {
         self.last_fetch.update(|last| {
-            last.insert(repo.to_path_buf(), SystemTime::now());
+            last.insert(key, SystemTime::now());
         });
     }
 
@@ -2389,6 +3183,7 @@ impl Ws {
             self.history_more.set(false);
             return;
         };
+        let target = self.target_for(&repo);
         let shown = self.history.with_untracked(Vec::len);
         let (skip, limit) = if more {
             (shown, HISTORY_PAGE)
@@ -2406,11 +3201,11 @@ impl Ws {
             let result = Self::off(move || {
                 let changes = match (file, lines) {
                     (None, _) => {
-                        return git::log::log(&repo, skip, limit).map(|commits| (commits, None));
+                        return git::log::log(&target, skip, limit).map(|commits| (commits, None));
                     }
-                    (Some(path), None) => git::log::file_log(&repo, &path, skip, limit),
+                    (Some(path), None) => git::log::file_log(&target, &path, skip, limit),
                     (Some(path), Some(lines)) => match lines.head {
-                        Some(head) => git::log::line_log(&repo, &path, head, skip, limit),
+                        Some(head) => git::log::line_log(&target, &path, head, skip, limit),
                         // Lines new since HEAD: no commit has them yet.
                         None => Ok(Vec::new()),
                     },
@@ -2453,6 +3248,11 @@ impl Ws {
     /// The repository `path` is in (the innermost, when nested) and its
     /// path there, with `/` between folders as git writes it.
     pub fn repo_of(self, path: &Path) -> Option<(PathBuf, String)> {
+        if self.is_remote_untracked() {
+            let repo = self.active_untracked()?;
+            let rel = self.relative_in(&repo.path, path)?;
+            return Some((repo.path, rel));
+        }
         self.repos.with_untracked(|repos| {
             repos
                 .iter()
@@ -2472,11 +3272,10 @@ impl Ws {
     /// Whether git tracks nothing of `path` yet (a new file), as the
     /// status of its repository says.
     pub fn is_untracked(self, repo: &Path, rel: &str) -> bool {
-        self.repos.with_untracked(|repos| {
-            repos
+        self.find_repo(repo).is_some_and(|r| {
+            r.status
+                .entries
                 .iter()
-                .filter(|r| r.path == repo)
-                .flat_map(|r| &r.status.entries)
                 .any(|e| e.path == rel && e.unstaged == Some(ChangeKind::Untracked))
         })
     }
@@ -2486,7 +3285,9 @@ impl Ws {
         let Some((repo, rel)) = self.repo_of(&path) else {
             return;
         };
-        self.set_active_repo(repo.clone());
+        if !self.is_remote_untracked() {
+            self.set_active_repo(repo.clone());
+        }
         self.scope_history(repo, rel, None);
     }
 
@@ -2496,14 +3297,19 @@ impl Ws {
         let Some((repo, rel)) = self.repo_of(&path) else {
             return;
         };
-        self.set_active_repo(repo.clone());
+        if !self.is_remote_untracked() {
+            self.set_active_repo(repo.clone());
+        }
+        let target = self.target_for(&repo);
         let generation = self.rescope();
         self.task(async move {
-            let (read_repo, read_rel) = (repo.clone(), rel.clone());
+            let read_rel = rel.clone();
             let head = Self::off(move || {
                 #[cfg(test)]
-                super::workspace::test_hook::wait_while_held(&read_repo);
-                git::log::head_lines(&read_repo, &read_rel, shown)
+                if let Some(local) = target.local_path() {
+                    super::workspace::test_hook::wait_while_held(local);
+                }
+                git::log::head_lines(&target, &read_rel, shown)
             })
             .await;
             // Another file's history, or none, was asked for meanwhile.
@@ -2595,7 +3401,7 @@ impl Ws {
         let Some((path, line)) = self.return_to.get_untracked() else {
             return;
         };
-        if !path.is_file() {
+        if !self.is_remote_untracked() && !path.is_file() {
             return;
         }
         if let Some(line) = line {
@@ -2634,29 +3440,33 @@ impl Ws {
         }
         self.branch_prompt.set(None);
         let repo = prompt.repo;
+        let target = self.target_for(&repo);
         match prompt.kind {
             BranchPromptKind::Create { start } => {
-                self.run_git(move || git::branch::create(&repo, &name, start.as_deref()));
+                self.run_git(move || git::branch::create(&target, &name, start.as_deref()));
             }
             BranchPromptKind::Rename { old } => {
-                self.run_git(move || git::branch::rename(&repo, &old, &name));
+                self.run_git(move || git::branch::rename(&target, &old, &name));
             }
-            BranchPromptKind::Tag { start } => self.create_tag(repo, name, start),
+            BranchPromptKind::Tag { start } => self.create_tag_on(target, repo, name, start),
         }
     }
 
     /// Tags `start` (HEAD when `None`), then pushes the tag if the prompt
     /// said so.
-    fn create_tag(self, repo: PathBuf, name: String, start: Option<String>) {
+    fn create_tag_on(
+        self,
+        target: git::Target,
+        repo: PathBuf,
+        name: String,
+        start: Option<String>,
+    ) {
         let push = self.tag_push.get_untracked()
-            && self.repos.with_untracked(|repos| {
-                repos
-                    .iter()
-                    .any(|r| r.path == repo && !r.remotes.is_empty())
-            });
-        let (path, tag) = (repo.clone(), name.clone());
+            && self.find_repo(&repo).is_some_and(|r| !r.remotes.is_empty());
+        let (run_target, tag) = (target.clone(), name.clone());
         self.task(async move {
-            let result = Self::off(move || git::tag::create(&path, &tag, start.as_deref())).await;
+            let result =
+                Self::off(move || git::tag::create(&run_target, &tag, start.as_deref())).await;
             match result {
                 Ok(()) => {
                     self.error.set(None);
@@ -2669,7 +3479,7 @@ impl Ws {
                 }
                 Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh_repo(&repo);
+            self.refresh_target(&target);
         });
     }
 
@@ -2677,10 +3487,7 @@ impl Ws {
     /// yet would land there on no branch, so the branch goes along once the
     /// user agrees.
     pub fn push_tag(self, repo: PathBuf, name: String) {
-        let Some(repo) = self
-            .repos
-            .with_untracked(|repos| repos.iter().find(|r| r.path == repo).cloned())
-        else {
+        let Some(repo) = self.find_repo(&repo) else {
             return;
         };
         let Some(remote) = repo.push_remote().map(|remote| remote.name.clone()) else {
@@ -2696,27 +3503,33 @@ impl Ws {
             .clone()
             .filter(|branch| upstream.as_deref() == Some(&format!("{remote}/{branch}")));
         let path = repo.path;
+        let target = self.target_for(&path);
+        let key = self.repo_key(&path);
         // One remote operation at a time: its end would clear another's.
-        let busy = move |path: &Path| {
-            let busy = self
-                .syncing
-                .with_untracked(|syncing| syncing.contains_key(path));
-            if busy {
-                self.error.set(Some(
-                    self.about(path, "Wait until the fetch, pull or push running ends.")
-                        .into(),
-                ));
+        let busy = {
+            let key = key.clone();
+            let path = path.clone();
+            move || {
+                let busy = self
+                    .syncing
+                    .with_untracked(|syncing| syncing.contains_key(&key));
+                if busy {
+                    self.error.set(Some(
+                        self.about(&path, "Wait until the fetch, pull or push running ends.")
+                            .into(),
+                    ));
+                }
+                busy
             }
-            busy
         };
-        if busy(&path) {
+        if busy() {
             return;
         }
         self.task(async move {
             let ahead = match upstream.filter(|_| branch.is_some()) {
                 Some(upstream) => {
-                    let (path, tag) = (path.clone(), name.clone());
-                    Self::off(move || git::tag::ahead_of(&path, &tag, &upstream)).await
+                    let (check_target, tag) = (target.clone(), name.clone());
+                    Self::off(move || git::tag::ahead_of(&check_target, &tag, &upstream)).await
                 }
                 None => Ok(false),
             };
@@ -2742,43 +3555,53 @@ impl Ws {
                 self.toasts.push(format!("{name} was not pushed"));
                 return;
             }
-            if busy(&path) {
+            if busy() {
                 return;
             }
             let done = self.about(&path, format!("Pushed {name} to {remote}"));
-            self.set_syncing(&path, Some(SyncKind::Push));
-            let pushed = path.clone();
+            self.set_syncing_key(key.clone(), Some(SyncKind::Push));
+            let push_target = target.clone();
             let result =
-                Self::off(move || git::tag::push(&pushed, &remote, &name, branch.as_deref())).await;
-            self.set_syncing(&path, None);
+                Self::off(move || git::tag::push(&push_target, &remote, &name, branch.as_deref()))
+                    .await;
+            self.set_syncing_key(key.clone(), None);
             match result {
                 Ok(()) => {
                     self.error.set(None);
-                    self.fetched_now(&path);
+                    self.fetched_now_key(key);
                     self.toasts.push(done);
                 }
                 Err(err) => self.error.set(Some(self.about(&path, err.message).into())),
             }
-            self.refresh_repo(&path);
+            self.refresh_target(&target);
         });
     }
 
     pub fn checkout_commit(self, repo: PathBuf, hash: String) {
-        self.run_git(move || git::branch::checkout_detached(&repo, &hash));
+        let target = self.target_for(&repo);
+        self.run_git(move || git::branch::checkout_detached(&target, &hash));
     }
 
     pub fn branch_from_commit(self, repo: PathBuf, hash: String) {
-        self.set_active_repo(repo);
+        if !self.is_remote_untracked() {
+            self.set_active_repo(repo);
+        }
         self.begin_branch_prompt(BranchPromptKind::Create { start: Some(hash) });
     }
 
     pub fn tag_commit(self, repo: PathBuf, hash: String) {
-        self.set_active_repo(repo);
+        if !self.is_remote_untracked() {
+            self.set_active_repo(repo);
+        }
         self.begin_branch_prompt(BranchPromptKind::Tag { start: Some(hash) });
     }
 
     /// Every change row in sidebar order, for stepping through files.
     pub fn change_selections(self) -> Vec<Selection> {
+        if self.is_remote_untracked() {
+            let repos: Vec<Repo> = self.active_untracked().into_iter().collect();
+            return change_selections(&repos);
+        }
         self.repos.with_untracked(|repos| change_selections(repos))
     }
 
@@ -2885,9 +3708,10 @@ impl Ws {
             gens.commit_files += 1;
             gens.commit_files
         });
-        let (read_repo, read_hash) = (repo.clone(), hash.clone());
+        let target = self.target_for(&repo);
+        let read_hash = hash.clone();
         self.task(async move {
-            let result = Self::off(move || git::log::commit_files(&read_repo, &read_hash)).await;
+            let result = Self::off(move || git::log::commit_files(&target, &read_hash)).await;
             if self.gens.with(|gens| gens.commit_files) != generation {
                 return;
             }
@@ -2956,8 +3780,9 @@ impl Ws {
     /// Moves the current branch to `hash`. A hard reset destroys uncommitted
     /// work, so it asks first.
     pub fn reset_to(self, repo: PathBuf, hash: String, mode: ResetMode) {
+        let target = self.target_for(&repo);
         if mode == ResetMode::Soft {
-            self.run_git(move || git::branch::reset(&repo, mode, &hash));
+            self.run_git(move || git::branch::reset(&target, mode, &hash));
             return;
         }
         let short = super::short(&hash).to_string();
@@ -2972,7 +3797,7 @@ impl Ws {
             )
             .await
             {
-                self.run_git(move || git::branch::reset(&repo, mode, &hash));
+                self.run_git(move || git::branch::reset(&target, mode, &hash));
             }
         });
     }
@@ -2980,9 +3805,9 @@ impl Ws {
     /// Settles unsaved edits to a file of `repo` (true: fine to go on).
     pub async fn settle_unsaved_in(self, repo: &Path) -> bool {
         let mine = self.editing.with_untracked(|editing| {
-            editing
-                .as_ref()
-                .is_some_and(|e| e.dirty && e.path.starts_with(repo))
+            editing.as_ref().is_some_and(|e| {
+                e.dirty && (e.path.starts_with(repo) || self.relative_in(repo, &e.path).is_some())
+            })
         });
         !mine || self.settle_unsaved().await
     }
@@ -2991,21 +3816,17 @@ impl Ws {
     /// to resolve, not an error: the Changes tab shows them.
     pub fn merge_into_current(self, repo: PathBuf, source: String) {
         use git::merge::Outcome;
+        let target = self.target_for(&repo);
         self.task(async move {
             if !self.settle_unsaved_in(&repo).await {
                 return;
             }
             let branch = self
-                .repos
-                .with_untracked(|repos| {
-                    repos
-                        .iter()
-                        .find(|r| r.path == repo)
-                        .and_then(|r| r.status.branch.clone())
-                })
+                .find_repo(&repo)
+                .and_then(|r| r.status.branch)
                 .unwrap_or_default();
-            let (path, other) = (repo.clone(), source.clone());
-            let result = Self::off(move || git::merge::merge(&path, &other)).await;
+            let (run_target, other) = (target.clone(), source.clone());
+            let result = Self::off(move || git::merge::merge(&run_target, &other)).await;
             match result {
                 Ok(outcome) => {
                     self.error.set(None);
@@ -3025,7 +3846,7 @@ impl Ws {
                 }
                 Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh_repo(&repo);
+            self.refresh_target(&target);
         });
     }
 
@@ -3033,12 +3854,13 @@ impl Ws {
     /// middle of, once the user confirms: it throws away what resolving it
     /// had done.
     pub fn abort_operation(self, repo: PathBuf) {
-        let Some((operation, prepared)) = self.repos.with_untracked(|repos| {
-            let repo = repos.iter().find(|r| r.path == repo)?;
-            Some((repo.operation?, repo.prepared_message.clone()))
-        }) else {
+        let Some((operation, prepared)) = self
+            .find_repo(&repo)
+            .and_then(|r| Some((r.operation?, r.prepared_message)))
+        else {
             return;
         };
+        let target = self.target_for(&repo);
         let noun = operation.noun();
         self.task(async move {
             let confirmed = confirm(
@@ -3060,8 +3882,8 @@ impl Ws {
             if !confirmed {
                 return;
             }
-            let path = repo.clone();
-            let result = Self::off(move || git::merge::abort(&path, operation)).await;
+            let run_target = target.clone();
+            let result = Self::off(move || git::merge::abort(&run_target, operation)).await;
             match result {
                 Ok(()) => {
                     self.error.set(None);
@@ -3076,7 +3898,7 @@ impl Ws {
                 }
                 Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh_repo(&repo);
+            self.refresh_target(&target);
         });
     }
 
@@ -3088,9 +3910,11 @@ impl Ws {
     /// The open file of `repo`, read again from disk with its unsaved edits
     /// dropped, after git rewrote it.
     fn reload_open_file_in(self, repo: &Path) {
-        let mine = self
-            .editing
-            .with_untracked(|editing| editing.as_ref().is_some_and(|e| e.path.starts_with(repo)));
+        let mine = self.editing.with_untracked(|editing| {
+            editing.as_ref().is_some_and(|e| {
+                e.path.starts_with(repo) || self.relative_in(repo, &e.path).is_some()
+            })
+        });
         if mine {
             self.revert_file();
         }
@@ -3098,16 +3922,12 @@ impl Ws {
 
     /// The conflict of `path` in `repo`, while it has one.
     pub fn conflict_of(self, repo: &Path, path: &str) -> Option<git::status::Conflict> {
-        self.repos.with_untracked(|repos| {
-            repos
-                .iter()
-                .find(|r| r.path == repo)?
-                .status
-                .entries
-                .iter()
-                .find(|entry| entry.path == path)?
-                .conflict
-        })
+        self.find_repo(repo)?
+            .status
+            .entries
+            .into_iter()
+            .find(|entry| entry.path == path)?
+            .conflict
     }
 
     /// Resolves conflicted `path` with one side's whole file.
@@ -3115,17 +3935,19 @@ impl Ws {
         let Some(conflict) = self.conflict_of(&repo, &path) else {
             return;
         };
+        let target = self.target_for(&repo);
         let deleted = match side {
             git::merge::Side::Ours => conflict.ours_deleted,
             git::merge::Side::Theirs => conflict.theirs_deleted,
         };
-        let full = repo.join(&path);
+        let full = self.join_repo_file(&repo, &path);
         self.task(async move {
             if self.is_dirty_file(&full) && !self.settle_unsaved().await {
                 return;
             }
-            let at = repo.clone();
-            let result = Self::off(move || git::merge::take(&at, &path, side, deleted)).await;
+            let run_target = target.clone();
+            let result =
+                Self::off(move || git::merge::take(&run_target, &path, side, deleted)).await;
             match result {
                 Ok(()) => {
                     self.error.set(None);
@@ -3135,21 +3957,31 @@ impl Ws {
                 }
                 Err(err) => self.error.set(Some(self.about(&repo, err.message).into())),
             }
-            self.refresh_repo(&repo);
+            self.refresh_target(&target);
         });
     }
 
     /// Marks conflicted `path` resolved as it is: saved first when it is
     /// open with edits, and after asking when conflict markers are left.
     pub fn mark_resolved(self, repo: PathBuf, path: String) {
-        let full = repo.join(&path);
+        let target = self.target_for(&repo);
+        let remote_machine = self.active_machine_untracked();
+        let full = self.join_repo_file(&repo, &path);
         self.task(async move {
             if self.is_dirty_file(&full) && !self.save_edits().await {
                 return;
             }
             let read = full.clone();
-            let markers = Self::off(move || {
-                std::fs::read_to_string(&read).is_ok_and(|text| git::merge::has_markers(&text))
+            let markers = Self::off(move || match remote_machine {
+                Some(machine) => crate::machine::remote::read_text(
+                    &machine,
+                    &read.to_string_lossy(),
+                    crate::tree::MAX_VIEW_BYTES,
+                )
+                .is_ok_and(|text| git::merge::has_markers(&text)),
+                None => {
+                    std::fs::read_to_string(&read).is_ok_and(|text| git::merge::has_markers(&text))
+                }
             })
             .await;
             if markers
@@ -3164,14 +3996,14 @@ impl Ws {
             {
                 return;
             }
-            let at = repo.clone();
-            let result = Self::off(move || git::merge::mark_resolved(&at, &path)).await;
+            let run_target = target.clone();
+            let result = Self::off(move || git::merge::mark_resolved(&run_target, &path)).await;
             self.error.set(
                 result
                     .err()
                     .map(|err| self.about(&repo, err.message).into()),
             );
-            self.refresh_repo(&repo);
+            self.refresh_target(&target);
         });
     }
 
@@ -3193,21 +4025,39 @@ impl Ws {
         }
     }
 
-    /// Fetches, pulls or pushes `repo`, unless it is busy with one already.
+    /// Fetches, pulls or pushes `repo` on the active machine, unless it is busy
+    /// with one already.
     pub fn sync_repo(self, repo: &Path, kind: SyncKind) {
-        let Some(repo) = self
-            .repos
-            .with_untracked(|repos| repos.iter().find(|r| r.path == repo).cloned())
-        else {
+        self.sync_repo_on(repo, kind, self.active_machine_untracked());
+    }
+
+    /// Fetches, pulls or pushes local `repo`, regardless of which machine is
+    /// currently viewed.
+    pub fn sync_local_repo(self, repo: &Path, kind: SyncKind) {
+        self.sync_repo_on(repo, kind, None);
+    }
+
+    fn sync_repo_on(self, repo: &Path, kind: SyncKind, machine: Option<crate::machine::Machine>) {
+        let Some(repo) = (if machine.is_some() {
+            self.find_repo(repo)
+        } else {
+            self.repos
+                .with_untracked(|repos| repos.iter().find(|r| r.path == repo).cloned())
+        }) else {
             return;
         };
+        let path = repo.path.clone();
+        let target = match &machine {
+            Some(m) => git::Target::remote(m.clone(), path.to_string_lossy().into_owned()),
+            None => git::Target::local(&path),
+        };
+        let key = (machine.as_ref().map(|m| m.id.clone()), path.clone());
         if self
             .syncing
-            .with_untracked(|syncing| syncing.contains_key(&repo.path))
+            .with_untracked(|syncing| syncing.contains_key(&key))
         {
             return;
         }
-        let path = repo.path.clone();
         let status = &repo.status;
         let branch = status.branch.clone();
         let has_upstream = status.upstream.is_some();
@@ -3256,8 +4106,8 @@ impl Ws {
             (SyncKind::Push, None) => format!("Pushed to {remote}"),
         };
         let done = self.about(&path, done);
-        self.set_syncing(&path, Some(kind));
-        let synced = path.clone();
+        self.set_syncing_key(key.clone(), Some(kind));
+        let synced = target.clone();
         self.task(async move {
             let (sender, steps) = async_channel::unbounded::<git::Progress>();
             let work = blocking(move || {
@@ -3285,20 +4135,20 @@ impl Ws {
             // The steps end when git does.
             while let Ok(step) = steps.recv().await {
                 self.sync_progress.update(|all| {
-                    all.insert(path.clone(), step);
+                    all.insert(key.clone(), step);
                 });
             }
             let result = work.await.expect("background work panicked");
-            self.set_syncing(&path, None);
+            self.set_syncing_key(key.clone(), None);
             match result {
                 Ok(()) => {
                     self.error.set(None);
-                    self.fetched_now(&path);
+                    self.fetched_now_key(key);
                     self.toasts.push(done);
                 }
                 Err(err) => self.error.set(Some(self.about(&path, err.message).into())),
             }
-            self.refresh_repo(&path);
+            self.refresh_target(&target);
         });
     }
 
@@ -3313,7 +4163,10 @@ impl Ws {
             self.syncing.with_untracked(|syncing| {
                 repos
                     .iter()
-                    .filter(|repo| !repo.remotes.is_empty() && !syncing.contains_key(&repo.path))
+                    .filter(|repo| {
+                        !repo.remotes.is_empty()
+                            && !syncing.contains_key(&(None, repo.path.clone()))
+                    })
                     .map(|repo| (repo.path.clone(), repo.name.clone()))
                     .collect()
             })
@@ -3330,7 +4183,7 @@ impl Ws {
             self.fetch_all_count.set((0, total));
             self.syncing.update(|syncing| {
                 for (path, _) in &targets {
-                    syncing.insert(path.clone(), SyncKind::Fetch);
+                    syncing.insert((None, path.clone()), SyncKind::Fetch);
                 }
             });
         });
@@ -3354,12 +4207,13 @@ impl Ws {
                     })
                     .await;
                     self.fetch_all_count.update(|(done, _)| *done += 1);
-                    self.set_syncing(&path, None);
+                    let key = (None, path.clone());
+                    self.set_syncing_key(key.clone(), None);
                     match result {
-                        Ok(()) => self.fetched_now(&path),
+                        Ok(()) => self.fetched_now_key(key),
                         Err(err) => failed.borrow_mut().push((name, err.message)),
                     }
-                    self.refresh_repo(&path);
+                    self.request_local_refresh(Some(RefreshScope::Repos(HashSet::from([path]))));
                 }
                 running.set(running.get() - 1);
                 if running.get() > 0 {
@@ -3446,16 +4300,17 @@ impl Ws {
         let Some(repo) = self.active_untracked().map(|repo| repo.path) else {
             return;
         };
+        let target = self.target_for(&repo);
         self.task(async move {
             if confirm(
                 format!("Remove the remote “{name}”?"),
-                "Only the local link goes; the repository on the server stays.".into(),
+                "Only the link in this repository goes; the repository on the server stays.".into(),
                 "Remove",
                 true,
             )
             .await
             {
-                self.run_git(move || git::remote::remove(&repo, &name));
+                self.run_git(move || git::remote::remove(&target, &name));
             }
         });
     }
@@ -3480,6 +4335,10 @@ impl Ws {
             .cancel
             .with(|cancel| cancel.store(true, Ordering::Relaxed));
         let query = search.query.get_untracked().trim().to_string();
+        let remote_search = self.active_machine_untracked().and_then(|machine| {
+            let repo = self.active_untracked()?;
+            Some((machine, repo.path.to_string_lossy().into_owned()))
+        });
         let (Some(project), false) = (self.project.get_untracked(), query.is_empty()) else {
             batch(|| {
                 search.running.set(false);
@@ -3490,6 +4349,16 @@ impl Ws {
             });
             return;
         };
+        if self.is_remote_untracked() && remote_search.is_none() {
+            batch(|| {
+                search.running.set(false);
+                search.results.set(Results::default());
+                search.searched.set(None);
+                search.error.set(None);
+                search.active.set(None);
+            });
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         search.cancel.with(|slot| *slot = cancel.clone());
         search.running.set(true);
@@ -3502,18 +4371,38 @@ impl Ws {
             .flatten()
             .filter(|_| self.repos.with_untracked(|repos| repos.len() > 1))
             .unwrap_or_else(|| project.clone());
+        let pause = if remote_search.is_some() {
+            Duration::from_millis(280)
+        } else {
+            SEARCH_DEBOUNCE
+        };
         self.task(async move {
             if debounce {
-                timer(SEARCH_DEBOUNCE).await;
+                timer(pause).await;
                 if search.generation.with(|g| *g) != generation {
                     return;
                 }
             }
             let asked = query.clone();
-            let result = Self::off(move || {
-                #[cfg(test)]
-                super::workspace::test_hook::take_time(&project);
-                search::search_under(&project, &under, &asked, options, &cancel)
+            let result = Self::off(move || match remote_search {
+                Some((machine, root)) => {
+                    let mut res =
+                        crate::machine::remote::search_repo(&machine, &root, &asked, options)
+                            .map_err(|err| err.message)?;
+                    // Resolve each hit's full remote path so clicking opens it cleanly.
+                    for m in &mut res.names {
+                        m.path = PathBuf::from(machine.join_path(&root, &m.rel));
+                    }
+                    for f in &mut res.files {
+                        f.path = PathBuf::from(machine.join_path(&root, &f.rel));
+                    }
+                    Ok(res)
+                }
+                None => {
+                    #[cfg(test)]
+                    super::workspace::test_hook::take_time(&project);
+                    search::search_under(&project, &under, &asked, options, &cancel)
+                }
             })
             .await;
             if search.generation.with(|g| *g) != generation {

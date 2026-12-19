@@ -125,15 +125,16 @@ impl BlameState {
             }
         }
         let text = lines.then(|| ws.editor_value().to_string());
+        let target = ws.target_for(&repo);
         ws.task(async move {
-            let (read_repo, read_rel, known_last) = (repo.clone(), rel.clone(), last.clone());
+            let (read_rel, known_last) = (rel.clone(), last.clone());
             let (blame, last) = blocking(move || {
                 let last = known_last.unwrap_or_else(|| {
-                    git::log::file_log(&read_repo, &read_rel, 0, 1)
+                    git::log::file_log(&target, &read_rel, 0, 1)
                         .ok()
                         .and_then(|mut commits| (!commits.is_empty()).then(|| commits.remove(0)))
                 });
-                let blame = text.map(|text| git::blame::blame(&read_repo, &read_rel, Some(&text)));
+                let blame = text.map(|text| git::blame::blame(&target, &read_rel, Some(&text)));
                 (blame, last)
             })
             .await

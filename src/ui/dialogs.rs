@@ -180,17 +180,21 @@ fn remote_form(
         }
         busy.set(true);
         error.set(None);
-        let (repo, kind) = (repo.clone(), kind.clone());
+        let (target, kind) = (ws.target_for(&repo), kind.clone());
         ws.task(async move {
             let result = blocking(move || {
                 #[cfg(test)]
-                super::workspace::test_hook::wait_while_held(&repo);
+                if let Some(local) = target.local_path() {
+                    super::workspace::test_hook::wait_while_held(local);
+                }
                 match kind {
-                    RemoteFormKind::Add => git::remote::add(&repo, &name, &url),
+                    RemoteFormKind::Add => git::remote::add(&target, &name, &url),
                     RemoteFormKind::ChangeUrl { name: old } => {
-                        git::remote::set_url(&repo, &old, &url)
+                        git::remote::set_url(&target, &old, &url)
                     }
-                    RemoteFormKind::Rename { name: old } => git::remote::rename(&repo, &old, &name),
+                    RemoteFormKind::Rename { name: old } => {
+                        git::remote::rename(&target, &old, &name)
+                    }
                 }
             })
             .await
@@ -327,22 +331,35 @@ fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View 
                 start: (from != "HEAD").then_some(from),
             }
         };
-        let target = typed_folder(&place, &repo.path);
-        if target.exists()
-            && std::fs::read_dir(&target).is_ok_and(|mut entries| entries.next().is_some())
+        let remote = ws.is_remote_untracked();
+        let target_folder = if remote {
+            super::worktrees::typed_remote_folder(
+                &place,
+                &repo.path,
+                ws.active_machine_untracked().as_ref(),
+            )
+        } else {
+            typed_folder(&place, &repo.path)
+        };
+        if !remote
+            && target_folder.exists()
+            && std::fs::read_dir(&target_folder).is_ok_and(|mut entries| entries.next().is_some())
         {
             error.set(Some("That folder exists and has files in it.".into()));
             return;
         }
         busy.set(true);
         error.set(None);
-        let (repo_path, folder_path) = (repo.path.clone(), target.clone());
+        let git_target = ws.target_for(&repo.path);
+        let folder_path = target_folder.clone();
         let open = open_after.get_untracked();
         ws.task(async move {
             let result = blocking(move || {
                 #[cfg(test)]
-                super::workspace::test_hook::wait_while_held(&repo_path);
-                git::worktree::add(&repo_path, &folder_path, &branch)
+                if let Some(local) = git_target.local_path() {
+                    super::workspace::test_hook::wait_while_held(local);
+                }
+                git::worktree::add(&git_target, &folder_path, &branch)
             })
             .await
             .expect("git ran");
@@ -352,11 +369,17 @@ fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View 
                     if shown {
                         ws.dialog.set(None);
                     }
-                    ws.toasts
-                        .push(format!("Made the worktree “{}”", display_name(&target)));
+                    ws.toasts.push(format!(
+                        "Made the worktree “{}”",
+                        display_name(&target_folder)
+                    ));
                     ws.refresh();
                     if open {
-                        ws.shell.open_checkout(target);
+                        if remote {
+                            ws.set_remote_copy(target_folder.to_string_lossy().into_owned());
+                        } else {
+                            ws.shell.open_checkout(target_folder);
+                        }
                     }
                 }
                 Err(err) => {

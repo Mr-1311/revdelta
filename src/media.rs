@@ -100,28 +100,43 @@ pub enum Version<'a> {
 
 /// The file's bytes in `version`, or `None` where it does not exist there.
 pub fn read_version(
-    repo: &Path,
+    repo: impl git::AsTarget,
     path: &str,
     version: Version<'_>,
 ) -> Result<Option<Vec<u8>>, String> {
+    let target = repo.as_target();
     let spec = match version {
-        Version::WorkTree => {
-            let full = repo.join(path);
-            if !full.is_file() {
-                return Ok(None);
+        Version::WorkTree => match target {
+            git::TargetRef::Local(local) => {
+                let full = local.join(path);
+                if !full.is_file() {
+                    return Ok(None);
+                }
+                return std::fs::read(&full)
+                    .map(Some)
+                    .map_err(|err| format!("Could not read {path}: {err}"));
             }
-            return std::fs::read(&full)
-                .map(Some)
-                .map_err(|err| format!("Could not read {path}: {err}"));
-        }
+            git::TargetRef::Remote {
+                machine,
+                path: root,
+            } => {
+                let full = machine.join_path(root, path);
+                return crate::machine::remote::read_file_if_exists(
+                    machine,
+                    &full,
+                    32 * 1024 * 1024,
+                )
+                .map_err(|err| err.message);
+            }
+        },
         Version::Index => format!(":{path}"),
         Version::Commit(rev) => format!("{rev}:{path}"),
     };
     // Absent in that version (added, deleted, untracked) is not an error.
-    if git::run(repo, &["cat-file", "-e", &spec]).is_err() {
+    if git::run(target, &["cat-file", "-e", &spec]).is_err() {
         return Ok(None);
     }
-    git::run_bytes(repo, &["cat-file", "blob", &spec])
+    git::run_bytes(target, &["cat-file", "blob", &spec])
         .map(Some)
         .map_err(|err| err.message)
 }

@@ -1,6 +1,4 @@
-use std::path::Path;
-
-use super::{Result, run};
+use super::{AsTarget, Result, run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -93,7 +91,7 @@ impl RepoStatus {
     }
 }
 
-pub fn status(repo: &Path) -> Result<RepoStatus> {
+pub fn status(repo: impl AsTarget) -> Result<RepoStatus> {
     let out = run(
         repo,
         &[
@@ -109,7 +107,7 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
 
 /// The commits of HEAD that are on no remote branch: what publishing a
 /// branch without an upstream would push.
-pub fn unpublished(repo: &Path) -> Result<u32> {
+pub fn unpublished(repo: impl AsTarget) -> Result<u32> {
     let out = run(repo, &["rev-list", "--count", "HEAD", "--not", "--remotes"])?;
     Ok(out.trim().parse().unwrap_or(0))
 }

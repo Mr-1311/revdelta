@@ -19,28 +19,85 @@ pub struct TreeRow {
     pub depth: usize,
     pub is_dir: bool,
     pub expanded: bool,
+    pub loading: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileTree {
     expanded: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Entry>>,
+    loading: HashSet<PathBuf>,
 }
 
 impl FileTree {
-    /// Starts over with only `root` open.
+    /// Starts over with only `root` open (local filesystem).
     pub fn reset(&mut self, root: &Path) {
         self.expanded.clear();
         self.children.clear();
+        self.loading.clear();
         self.expand(root);
+    }
+
+    /// Starts over for a remote root whose entries will be supplied by
+    /// [`set_children`].
+    pub fn reset_remote(&mut self, root: &Path) {
+        self.expanded.clear();
+        self.children.clear();
+        self.loading.clear();
+        self.expanded.insert(root.to_path_buf());
+        self.loading.insert(root.to_path_buf());
     }
 
     pub fn toggle(&mut self, dir: &Path) {
         if self.expanded.remove(dir) {
             self.children.remove(dir);
+            self.loading.remove(dir);
         } else {
             self.expand(dir);
         }
+    }
+
+    /// Toggles a remote folder; returns `true` when it was just expanded and
+    /// needs its children fetched over SSH.
+    pub fn toggle_remote(&mut self, dir: &Path) -> bool {
+        if self.expanded.remove(dir) {
+            self.children.remove(dir);
+            self.loading.remove(dir);
+            false
+        } else {
+            self.expanded.insert(dir.to_path_buf());
+            self.loading.insert(dir.to_path_buf());
+            true
+        }
+    }
+
+    /// Stores asynchronously fetched children for `dir` (only if still expanded).
+    pub fn set_children(&mut self, dir: &Path, entries: Vec<(PathBuf, String, bool)>) {
+        self.loading.remove(dir);
+        if !self.expanded.contains(dir) {
+            return;
+        }
+        self.children.insert(
+            dir.to_path_buf(),
+            entries
+                .into_iter()
+                .map(|(path, name, is_dir)| Entry { path, name, is_dir })
+                .collect(),
+        );
+    }
+
+    /// Stops showing a folder as loading after a failed remote read.
+    pub fn finish_loading(&mut self, dir: &Path) {
+        self.loading.remove(dir);
+    }
+
+    pub fn is_loading(&self, dir: &Path) -> bool {
+        self.loading.contains(dir)
+    }
+
+    /// All currently expanded directories.
+    pub fn expanded_dirs(&self) -> Vec<PathBuf> {
+        self.expanded.iter().cloned().collect()
     }
 
     fn expand(&mut self, dir: &Path) {
@@ -51,6 +108,7 @@ impl FileTree {
     /// Re-reads every open folder, closing those that have disappeared.
     pub fn reload(&mut self) {
         self.expanded.retain(|dir| dir.is_dir());
+        self.loading.clear();
         self.children = self
             .expanded
             .iter()
@@ -71,12 +129,14 @@ impl FileTree {
         };
         for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
+            let loading = entry.is_dir && self.loading.contains(&entry.path);
             rows.push(TreeRow {
                 path: entry.path.clone(),
                 name: entry.name.clone(),
                 depth,
                 is_dir: entry.is_dir,
                 expanded,
+                loading,
             });
             if expanded {
                 self.push_rows(&entry.path, depth + 1, rows);
@@ -115,7 +175,7 @@ fn read_dir(dir: &Path) -> Vec<Entry> {
 }
 
 /// Largest file the viewer will load.
-const MAX_VIEW_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_VIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Reads a file for viewing, refusing what cannot be shown as text.
 pub fn read_text(path: &Path) -> Result<String, String> {

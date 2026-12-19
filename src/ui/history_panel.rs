@@ -172,7 +172,7 @@ pub fn panel(ws: Ws) -> AnyElement {
 fn file_banner(ws: Ws) -> Option<View> {
     let (repo, path) = ws.history_file.get()?;
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let file = repo.join(&path);
+    let file = ws.join_repo_file(&repo, &path);
     // "stats.rs · L42–50": the lines stay whole, the name gives way.
     let lines = ws.history_lines.get().map(|lines| match lines.shown {
         (a, b) if a == b => format!("L{a}"),
@@ -229,7 +229,7 @@ fn file_banner(ws: Ws) -> Option<View> {
                     })),
                 hint,
             ))
-            .child(file.is_file().then(|| {
+            .child((ws.is_remote() || file.is_file()).then(|| {
                 super::kit::icon_button(Icon::Pencil, "Open the File", move || {
                     ws.open(Shown::File(file.clone()))
                 })
@@ -601,7 +601,8 @@ fn commit_menu(ws: Ws, repo: PathBuf, commit: Commit) -> Vec<Entry> {
     };
     let push_tags = tags(|ws, repo, name| ws.push_tag(repo, name));
     let delete_tags = tags(|ws, repo, name| {
-        ws.run_git(move || git::tag::delete(&repo, &name));
+        let target = ws.target_for(&repo);
+        ws.run_git(move || git::tag::delete(&target, &name));
     });
     let (hash, subject) = (commit.hash.clone(), commit.subject.clone());
     let mut entries = vec![
@@ -737,9 +738,9 @@ pub fn commit_bar(ws: Ws) -> Option<View> {
     // further back than it has read) is asked of git.
     let details = signal(listed.clone());
     if listed.is_none() {
-        let (repo, hash) = (repo.clone(), hash.clone());
+        let (target, hash) = (ws.target_for(&repo), hash.clone());
         ws.task(async move {
-            let found = blocking(move || git::log::commit(&repo, &hash)).await;
+            let found = blocking(move || git::log::commit(&target, &hash)).await;
             if let Ok(Ok(Some(commit))) = found {
                 details.try_set(Some((commit.author, commit.timestamp)));
             }
@@ -1055,7 +1056,11 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
                 };
                 entries.push(
                     item(branch.name.clone(), move || {
-                        super::worktrees::open(ws, folder.clone())
+                        if ws.is_remote_untracked() {
+                            ws.set_remote_copy(folder.to_string_lossy().into_owned());
+                        } else {
+                            super::worktrees::open(ws, folder.clone());
+                        }
                     })
                     .disabled(gone)
                     .id(format!("branch-item-{}", branch.name))
@@ -1076,8 +1081,8 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
             }
             entries.push(
                 item(branch.name.clone(), move || {
-                    let (repo, name) = (path.clone(), name.clone());
-                    ws.run_git(move || git::branch::switch(&repo, &name))
+                    let (target, name) = (ws.target_for(&path), name.clone());
+                    ws.run_git(move || git::branch::switch(&target, &name))
                 })
                 .checked(branch.current)
                 .id(format!("branch-item-{}", branch.name)),
@@ -1122,8 +1127,8 @@ pub fn branch_menu(ws: Ws) -> AnyElement {
             .map(|branch| {
                 let (repo, name) = (repo.path.clone(), branch.name.clone());
                 item(branch.name.clone(), move || {
-                    let (repo, name) = (repo.clone(), name.clone());
-                    ws.run_git(move || git::branch::delete(&repo, &name))
+                    let (target, name) = (ws.target_for(&repo), name.clone());
+                    ws.run_git(move || git::branch::delete(&target, &name))
                 })
             })
             .collect();

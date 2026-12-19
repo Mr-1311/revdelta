@@ -64,6 +64,12 @@ pub struct Shell {
     /// What each machine (by id) had waiting for each repository, as last
     /// read: the New Tab page's badges.
     pub machine_waiting: Signal<HashMap<String, HashMap<PathBuf, Waiting>>>,
+    /// Window-wide reachability of each machine (by id), shared across all
+    /// open project tabs so an offline machine does not time out per tab.
+    pub machine_reach: Signal<HashMap<String, super::machines::Reach>>,
+    /// When each machine (by id) was last seen offline, in Unix seconds, for
+    /// cross-tab backoff of automatic probes.
+    pub machine_offline_at: Stored<HashMap<String, i64>>,
     /// The window has the keyboard's focus: the user is at it.
     pub focused: Signal<bool>,
 }
@@ -87,6 +93,8 @@ impl Shell {
             machines: signal(store.machines.clone()),
             machine_seen: signal(store.machine_seen.clone()),
             machine_waiting: signal(store.machine_waiting.clone()),
+            machine_reach: signal(HashMap::new()),
+            machine_offline_at: stored(HashMap::new()),
             focused: signal(true),
             appearance: signal(store.appearance),
             soft_wrap: signal(store.soft_wrap),

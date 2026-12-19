@@ -138,11 +138,15 @@ impl Default for TerminalState {
 /// answer. A machine's session that is open already shows again, started
 /// anew if it had ended.
 pub fn open_on_machine(ws: Ws, id: &str) {
+    open_on_machine_in(ws, id, copy_of(ws, id));
+}
+
+/// Opens a terminal on machine `id` in `dir` (its home when `None`).
+pub fn open_on_machine_in(ws: Ws, id: &str, dir: Option<String>) {
     if machines::machine_of(ws.shell, id).is_none() {
         return;
     }
     let state = ws.terminal;
-    let dir = copy_of(ws, id);
     let key = SessionKey::Machine(id.to_string());
     let opened = state
         .remotes
@@ -208,16 +212,19 @@ fn show(ws: Ws, key: &SessionKey) {
 }
 
 /// Where machine `id` has its copy of the selected repository: the one
-/// the Machines tab shows, else the first one found there before.
+/// selected in the top bar or the Machines tab, else the first one found.
 fn copy_of(ws: Ws, id: &str) -> Option<String> {
-    let repo = untracked(|| ws.active())?.path;
-    untracked(|| machines::known(ws, &repo, id).copy).or_else(|| {
-        ws.shell.read_store(|store| {
-            store
-                .machine_copies(id, &repo)
-                .and_then(|copies| copies.first().cloned())
+    let repo = untracked(|| ws.local_active())?.path;
+    ws.remote_copy
+        .with_untracked(|map| map.get(&(id.to_string(), repo.clone())).cloned())
+        .or_else(|| untracked(|| machines::known(ws, &repo, id).copy))
+        .or_else(|| {
+            ws.shell.read_store(|store| {
+                store
+                    .machine_copies(id, &repo)
+                    .and_then(|copies| copies.first().cloned())
+            })
         })
-    })
 }
 
 /// The last folder of `dir`, a path on a machine of either kind.

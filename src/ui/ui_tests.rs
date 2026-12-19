@@ -31,6 +31,55 @@ struct Ui {
     app: Headless,
     store: PathBuf,
     _config: tempfile::TempDir,
+    /// The window's engine thread, once a job ran on it.
+    engine: Option<std::thread::ThreadId>,
+}
+
+/// The panics of engine threads, by thread. The engine carries on after
+/// one, but a release build (`panic = "abort"`) dies: the test that caused
+/// it fails when its window closes.
+static ENGINE_PANICS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records the panics of engine threads in [`ENGINE_PANICS`].
+fn watch_engine_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            if thread.name() == Some("nsh-engine") {
+                ENGINE_PANICS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((thread.id(), info.to_string()));
+            }
+            before(info);
+        }));
+    });
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(engine) = self.engine else {
+            return;
+        };
+        let panics: Vec<String> = ENGINE_PANICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(thread, _)| *thread == engine)
+            .map(|(_, panic)| panic.clone())
+            .collect();
+        assert!(
+            panics.is_empty(),
+            "the window panicked (a release build would crash):\n{}",
+            panics.join("\n")
+        );
+    }
 }
 
 /// Opens `project` in a window of its own, with a store of its own.
@@ -67,12 +116,14 @@ fn start_on(os: Os, project: Option<&Path>, config: tempfile::TempDir, home: Opt
     engine.ui_sets = vec![nsh_base::registry(), crate::registry()];
     engine.environment.os = os;
     engine.environment.apple_keyboard = os == Os::MacOs;
+    watch_engine_panics();
     let mut app = Headless::start(engine).unwrap();
     app.first_render().unwrap();
     Ui {
         app,
         store,
         _config: config,
+        engine: None,
     }
 }
 
@@ -90,10 +141,11 @@ impl Ui {
         let (tx, rx) = std::sync::mpsc::channel();
         sender
             .send_blocking(Box::new(move |shell| {
-                tx.send(f(shell)).ok();
+                tx.send((f(shell), std::thread::current().id())).ok();
             }))
             .unwrap();
-        let answer = rx.recv_timeout(PATIENCE).expect("the job ran");
+        let (answer, engine) = rx.recv_timeout(PATIENCE).expect("the job ran");
+        self.engine = Some(engine);
         self.app.idle(Duration::from_millis(30)).ok();
         answer
     }

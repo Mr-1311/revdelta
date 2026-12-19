@@ -16,7 +16,19 @@ use nsh_platform_windows as platform;
 fn main() -> impl std::process::Termination {
     use revdelta::store::{Appearance, Store};
 
-    env_logger::init();
+    // Warnings and errors (or what RUST_LOG asks for) to stderr and to a
+    // rolling file in the app's data folder, which keeps a crash's panic.
+    let mut logging = nsh_engine::logging::LogOptions::default();
+    logging.directory = nsh_engine::logging::log_dir(revdelta::APP_ID);
+    logging.output = Some(Box::new(|record| {
+        eprintln!(
+            "{:>5} {}: {}",
+            record.level(),
+            record.target(),
+            record.args()
+        );
+    }));
+    nsh_engine::logging::install(logging);
     let open = std::env::args_os()
         .nth(1)
         .and_then(|path| std::fs::canonicalize(path).ok())

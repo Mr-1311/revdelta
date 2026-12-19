@@ -173,6 +173,15 @@ pub fn open_on_machine(ws: Ws, id: &str) {
 /// here shows in its place.
 pub fn close_on_machine(ws: Ws, id: &str) {
     let state = ws.terminal;
+    let key = SessionKey::Machine(id.to_string());
+    if let Some(session) = state.session(&key) {
+        // Hung up while the session is whole, and the keyboard taken from
+        // it before its view goes.
+        session.hang_up();
+        if session.focused.get_untracked() {
+            dismiss_keyboard();
+        }
+    }
     if state
         .shown
         .with_untracked(|shown| *shown == SessionKey::Machine(id.to_string()))
@@ -287,6 +296,15 @@ impl Session {
         });
         let (program, args) = crate::machine::ssh::terminal_command(&machine, dir.as_deref());
         Ok(Program::Command(program, args))
+    }
+
+    /// Stops reading the program's output and hangs it up, if the session
+    /// still has them: safe to call once its values are gone.
+    fn hang_up(self) {
+        if let Some(Some(task)) = self.events.try_with(Option::take) {
+            task.cancel();
+        }
+        self.pty.try_with(Option::take);
     }
 
     /// Starts (or restarts) the program, at the terminal's size.
@@ -583,23 +601,26 @@ fn session_view(ws: Ws, key: SessionKey, cwd: PathBuf) -> View {
     });
     state.made.update(|made| *made += 1);
     let area = element_ref();
-    area.on_focus_in(move || session.focused.set(true));
-    area.on_focus_out(move || session.focused.set(false));
+    // The platform may report the focus leaving after the session is gone.
+    area.on_focus_in(move || {
+        session.focused.try_set(true);
+    });
+    area.on_focus_out(move || {
+        session.focused.try_set(false);
+    });
     effect(move || {
         if session.focused.get() {
             bind_keys(session);
         }
     });
     let gone = key.clone();
+    // Cleanups run after the session's own values are dropped (which hangs
+    // its program up too): only what may outlive them is touched.
     cleanup(move || {
         state
             .live
             .try_with(|live| live.retain(|(made, _)| *made != gone));
-        if let Some(task) = session.events.with(Option::take) {
-            task.cancel();
-        }
-        // Hangs the shell or ssh up.
-        session.pty.replace(None);
+        session.hang_up();
     });
     let (test_id, input_label) = match (&machine, &name) {
         (Some(id), Some(name)) => (
@@ -650,7 +671,9 @@ fn session_view(ws: Ws, key: SessionKey, cwd: PathBuf) -> View {
                         session.resized(clamp(*columns), clamp(*lines));
                     }
                 })
-                .on_title_change(move |title: &SharedString| session.title.set(Some(title.clone())))
+                .on_title_change(move |title: &SharedString| {
+                    session.title.try_set(Some(title.clone()));
+                })
                 .flex_1()
                 .px_2()
                 .py_1(),

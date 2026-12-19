@@ -18,13 +18,15 @@ base64 = "0.22"
 # Local dates for the Stats tab: commits bucketed by the machine's own time.
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dirs = "7.0.0"
-env_logger = "0.11"
 hayro = "0.8"
 # Project search: walks the tree as git would (skipping ignored files).
 ignore = "0.4.33"
 # Image sizes, and pictures the system cannot draw (PNM) turned into PNG.
 image = { version = "0.25", default-features = false, features = ["png", "pnm"] }
 log = "0.4"
+# The logger: a rolling file in the app's data folder, where a panic is
+# written too (a Mac app opened from Finder has its stderr nowhere).
+nsh-engine = { version = "=0.10.1", default-features = false }
 # Markdown's syntax tree, the one NSH's rich editor reads files with: what a
 # file has that the editor cannot keep (front matter, HTML) is found in it.
 markdown = "=1.0.0"
@@ -69,7 +71,6 @@ nsh-platform-windows = { version = "=0.10.1", default-features = false, features
 winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
-nsh-engine = { version = "=0.10.1", default-features = false }
 nsh-testing = { version = "=0.10.1", default-features = false }
 tempfile = "3.27.0"
 

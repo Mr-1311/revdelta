@@ -16,6 +16,12 @@ use nsh_platform_windows as platform;
 fn main() -> impl std::process::Termination {
     use revdelta::store::{Appearance, Store};
 
+    // Started by ssh to answer its password prompt, when the user sets up
+    // a machine with its password: no window.
+    if let Some(code) = revdelta::machine::access::answer_askpass() {
+        std::process::exit(code);
+    }
+
     // Warnings and errors (or what RUST_LOG asks for) to stderr and to a
     // rolling file in the app's data folder, which keeps a crash's panic.
     let mut logging = nsh_engine::logging::LogOptions::default();

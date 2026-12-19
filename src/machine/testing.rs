@@ -13,11 +13,17 @@ use super::Machine;
 /// key, or shows another host key; user `refused` is turned away as
 /// Tailscale SSH turns away a user its policy does not allow; one starting with `chatty` prints a
 /// greeting first, as a `~/.bashrc` may; one starting with `slow` takes a
-/// second to answer.
+/// second to answer. One starting with `unknown` shows a host key never
+/// seen: refused, unless a known-hosts file of the caller's own is given
+/// (`UserKnownHostsFile`), which gets the key.
 const SHIM: &str = r#"#!/bin/sh
+khf=
 while [ $# -gt 0 ]; do
   case $1 in
     --) shift; break ;;
+    -o)
+      case $2 in UserKnownHostsFile=*) khf=${2#UserKnownHostsFile=}; khf=${khf#\"}; khf=${khf%\"} ;; esac
+      shift 2 ;;
     -[BbcDEeFIiJLlmOoPpQRSWw]) shift 2 ;;
     -*) shift ;;
     *) break ;;
@@ -35,6 +41,14 @@ case $dest in
   changed*)
     echo '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2
     echo '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2
+    echo 'Host key verification failed.' >&2
+    exit 255 ;;
+  unknown*)
+    if [ -n "$khf" ]; then
+      echo "$dest ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIImbt1dspdkHMVZqJ3fojkCm3PHyvsQQON39nWm72u/K" >> "$khf"
+      exit 0
+    fi
+    echo "No ED25519 host key is known for $dest and you have requested strict checking." >&2
     echo 'Host key verification failed.' >&2
     exit 255 ;;
   chatty*) echo 'Welcome! You have new mail.' ;;

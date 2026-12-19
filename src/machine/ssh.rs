@@ -25,7 +25,7 @@ pub(crate) static TEST_PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLo
 
 /// The ssh program to run, and whether it is the system's own: another
 /// one (`REVDELTA_SSH`, for tests) shares no connections.
-fn program() -> (OsString, bool) {
+pub(crate) fn program() -> (OsString, bool) {
     #[cfg(test)]
     if let Some(shim) = TEST_PROGRAM.get() {
         return (shim.clone().into_os_string(), false);
@@ -85,7 +85,7 @@ fn control_path() -> Option<String> {
 }
 
 /// Makes `dir` the user's alone; whether it is.
-fn private(dir: &std::path::Path) -> bool {
+pub(crate) fn private(dir: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -220,12 +220,36 @@ pub(crate) fn run(
     stdin: Option<&[u8]>,
     limit: Duration,
 ) -> Result<Output> {
+    let (program, real) = program();
+    run_with(
+        target,
+        &program,
+        options(real, true),
+        &[],
+        command,
+        stdin,
+        limit,
+    )
+}
+
+/// [`run`] with `args` for ssh's options instead of the usual ones, and
+/// `envs` added to its environment: a first connection, which must check
+/// a host key or sign in with a password ([`super::access`]).
+pub(crate) fn run_with(
+    target: &str,
+    program: &OsString,
+    args: Vec<String>,
+    envs: &[(&str, OsString)],
+    command: &str,
+    stdin: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Output> {
     check_target(target)?;
     let _slot = Slot::take(target);
     let deadline = Instant::now() + limit;
-    let (program, real) = program();
-    let mut child = crate::app::background_command(&program)
-        .args(options(real, true))
+    let mut child = crate::app::background_command(program)
+        .args(args)
+        .envs(envs.iter().map(|(key, value)| (*key, value)))
         .arg("-T")
         .arg(target)
         .arg(command)

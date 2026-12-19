@@ -113,6 +113,21 @@ fn step_once(shell: Shell, step: &str) {
         "machine-ours" => ws.machines.ours_open.set(true),
         "machine-details" => ws.machines.details.set(true),
         "add-machine" => super::machines::add_machine(ws, String::new(), String::new()),
+        // The Add Machine dialog for `<target>`, connected to once: what
+        // it asks of the user shows.
+        "set-up-machine" => {
+            let target = argument.to_string();
+            ws.task(async move {
+                let asked = crate::machine::Machine::new("Demo", &target, &[]);
+                let connected = blocking(move || crate::machine::remote::connect(&asked))
+                    .await
+                    .expect("background work panicked");
+                match connected {
+                    Err(err) => super::machines::set_up_machine(ws, String::new(), target, err),
+                    Ok(_) => super::machines::add_machine(ws, String::new(), target),
+                }
+            });
+        }
         "change" => {
             let index = argument.parse().unwrap_or(0);
             if let Some(selection) = ws.change_selections().into_iter().nth(index) {

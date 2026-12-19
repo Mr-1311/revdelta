@@ -3731,6 +3731,7 @@ dependencies = [
  "rodio",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "usvg 0.46.0",
  "winresource",

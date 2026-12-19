@@ -352,6 +352,14 @@ pub enum Dialog {
     AddMachine {
         name: String,
         target: String,
+        /// Why connecting to it failed already, when it asks the user
+        /// something (a host key to trust, a key to put there).
+        error: Option<crate::machine::MachineError>,
+    },
+    /// Getting into machine `id`, added already, which will not let
+    /// RevDelta in yet ([`super::machine_access`]).
+    MachineAccess {
+        id: String,
     },
 }
 

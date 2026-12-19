@@ -42,6 +42,8 @@ regex = "1.13"
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-wav", "symphonia-pcm", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-ogg"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Host key fingerprints (SHA256:…), as ssh shows them.
+sha2 = "0.11"
 usvg = { version = "0.46", default-features = false }
 
 # Each desktop's own backend: AppKit, GTK 4, Win32. No QuickJS: the app is

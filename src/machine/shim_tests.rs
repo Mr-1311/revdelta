@@ -85,6 +85,7 @@ fn failures_say_what_kind_they_are() {
         ("offline-box", ErrorKind::Offline),
         ("denied-box", ErrorKind::Auth),
         ("changed-box", ErrorKind::HostKey),
+        ("unknown-box", ErrorKind::HostKey),
     ] {
         let machine = Machine::new("x", target, &[]);
         let err = remote::connect(&machine).unwrap_err();
@@ -826,4 +827,24 @@ fn git_target_remote_operations_work_across_modules() {
         .is_ok()
     );
     let _ = progress_seen;
+}
+
+#[test]
+fn a_new_host_key_is_read_without_being_trusted() {
+    testing::install_shim();
+    let new = remote::connect(&Machine::new("x", "unknown-box", &[])).unwrap_err();
+    assert!(!super::access::host_key_changed(&new), "{new}");
+    let changed = remote::connect(&Machine::new("x", "changed-box", &[])).unwrap_err();
+    assert!(super::access::host_key_changed(&changed), "{changed}");
+    let key = super::access::read_host_key("unknown-box").unwrap();
+    assert_eq!(
+        key.prints,
+        vec![(
+            "ED25519".to_string(),
+            "SHA256:ClR3/ysziNdI4YCLfySKgvbXNVyN3px94QVm8KScc4g".to_string()
+        )]
+    );
+    // Unreachable: why, not an empty key.
+    let err = super::access::read_host_key("offline-box").unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Offline, "{err}");
 }

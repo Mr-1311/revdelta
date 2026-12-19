@@ -6,7 +6,8 @@
 //! `~/.ssh/config` and Tailscale's list of peers. Every call that does goes
 //! through [`ssh`], which runs the system's `ssh` (`REVDELTA_SSH` names
 //! another program) in batch mode, so a machine that would ask for a
-//! password or a new host key fails with an error saying so instead.
+//! password or a new host key fails with an error saying so instead:
+//! [`access`] asks the user those in the app, once.
 //!
 //! A machine's git runs by the absolute path learned when connecting
 //! ([`remote::connect`]), never through a login shell, whose profile could
@@ -18,6 +19,7 @@
 //! the branch lists and the Stats never see them, so the diff code that
 //! reads this repository's commits reads theirs too.
 
+pub mod access;
 mod command;
 pub mod discover;
 pub mod fetch;
@@ -174,6 +176,13 @@ pub fn unique_id(name: &str, existing: &[Machine]) -> String {
         .expect("some number is free")
 }
 
+/// A number that differs from one call to the next, for a file's name.
+pub(crate) fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos())
+}
+
 /// Why a call to a machine failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -182,9 +191,9 @@ pub enum ErrorKind {
     Offline,
     /// The machine answered but did not let us in without a password.
     Auth,
-    /// The machine's host key is unknown here, or changed: the user must
-    /// check it in a terminal (`ssh <target>`); it is never accepted for
-    /// them.
+    /// The machine's host key is unknown here, or changed. A new one is
+    /// shown for the user to trust ([`access`]); a changed one is never
+    /// accepted for them.
     HostKey,
     /// The machine has no git where we looked.
     GitMissing,

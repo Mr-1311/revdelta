@@ -74,7 +74,7 @@ W 'os=windows';W 'system=Windows';W "home=$env:USERPROFILE";W "git=$g";W "versio
 /// `zsh` and `fish` print it and run `sh -s`, which reads [`UNIX_PROBE`];
 /// `cmd.exe` prints it all with `%OS%` filled in (`Windows_NT`), and
 /// PowerShell prints each word on a line of its own.
-const POLYGLOT: &str = "echo revdelta-probe %OS% ; sh -s";
+pub(super) const POLYGLOT: &str = "echo revdelta-probe %OS% ; sh -s";
 
 /// Connects to `machine` and learns what it is: one call on Unix; on
 /// Windows a second one, unless `machine.os` already says Windows.
@@ -119,7 +119,7 @@ pub fn connect(machine: &Machine) -> Result<Probe> {
 }
 
 /// Whether the polyglot line was read by `cmd.exe` or PowerShell.
-fn answered_windows(text: &str) -> bool {
+pub(super) fn answered_windows(text: &str) -> bool {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     lines
         .iter()

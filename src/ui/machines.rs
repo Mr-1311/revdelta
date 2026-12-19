@@ -1724,7 +1724,27 @@ fn inspect_machine(inspect: Option<&Inspect>) -> Option<&str> {
 /// Opens the Add Machine dialog, its fields filled in with `name` and
 /// `target`.
 pub fn add_machine(ws: Ws, name: String, target: String) {
-    ws.dialog.set(Some(Dialog::AddMachine { name, target }));
+    ws.dialog.set(Some(Dialog::AddMachine {
+        name,
+        target,
+        error: None,
+    }));
+}
+
+/// Opens the Add Machine dialog for the machine at `target`, which failed
+/// to connect with `error`, showing what the user can do about it there.
+pub fn set_up_machine(ws: Ws, name: String, target: String, error: MachineError) {
+    ws.dialog.set(Some(Dialog::AddMachine {
+        name,
+        target,
+        error: Some(error),
+    }));
+}
+
+/// Opens the dialog that gets RevDelta into machine `id`, added already.
+pub fn set_up_access(ws: Ws, id: &str) {
+    ws.dialog
+        .set(Some(Dialog::MachineAccess { id: id.to_string() }));
 }
 
 /// Connects to the machine at `target`, called `name` (its host when
@@ -1843,20 +1863,23 @@ pub fn explain(machine: &Machine, err: &MachineError, copy: Option<&str>) -> (St
                 .to_string(),
         ),
         ErrorKind::Auth => (
-            format!("Can't sign in to {name} without a password"),
+            format!("{name} didn't accept your ssh key"),
             format!(
-                "It signs in as “{user}”: that must be your user name on {name}. RevDelta signs in with \
-                 ssh keys only, never a password: put your public key in {name}'s \
-                 ~/.ssh/authorized_keys (“ssh-copy-id {target}” does it), or load your key into \
-                 your ssh agent."
+                "It signs in as “{user}”: that must be your user name on {name}. Set Up Access \
+                 puts your key on {name} with its password, once (as “ssh-copy-id {target}” \
+                 does)."
+            ),
+        ),
+        ErrorKind::HostKey if crate::machine::access::host_key_changed(err) => (
+            format!("{name}'s host key changed"),
+            format!(
+                "It isn't the key {name} showed before, so RevDelta won't trust it for you. If \
+                 you know why (it was reinstalled), check it with “ssh {target}” in a terminal."
             ),
         ),
         ErrorKind::HostKey => (
-            format!("{name}'s host key isn't trusted yet, or it changed"),
-            format!(
-                "Check it with “ssh {target}” in a terminal and accept it there if it is right. \
-                 RevDelta never accepts a host key for you."
-            ),
+            format!("{name}'s host key isn't trusted yet"),
+            "Set Up Access shows its fingerprint, for you to trust it.".to_string(),
         ),
         ErrorKind::GitMissing => (
             format!("Connected to {name}, but git wasn't found"),

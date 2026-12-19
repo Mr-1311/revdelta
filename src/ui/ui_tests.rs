@@ -4601,6 +4601,65 @@ fn a_machine_that_refuses_the_key_offers_ssh_in_a_terminal() {
 
 #[cfg(unix)]
 #[test]
+fn a_machine_that_refuses_the_key_sets_up_access_in_a_dialog() {
+    let (_dir, root) = nested_repo();
+    crate::machine::testing::install_shim();
+    let mut machine = crate::machine::Machine::new("Box", "denied-box", &[]);
+    machine.git = Some("/usr/bin/git".into());
+    // A Unix machine that gets in, to go through; a Windows one can't be.
+    let mut linux = crate::machine::Machine::new("Linux", "linux-box", &[machine.clone()]);
+    linux.os = Some(crate::machine::RemoteOs::Unix);
+    let mut windows = crate::machine::Machine::new("Windows", "win-box", &[machine.clone()]);
+    windows.os = Some(crate::machine::RemoteOs::Windows);
+    let mut ui = open_with_machines(&root, vec![machine, linux, windows]);
+    ui.press("id:tab-machines");
+    ui.press("id:machine-set-up-access");
+    ui.app.wait_for("text:Set Up Access to Box").unwrap();
+    ui.app.wait_for("id:machine-password").unwrap();
+    assert!(
+        ui.app
+            .screen()
+            .matches("role:button[Through Linux]")
+            .unwrap()
+    );
+    assert!(
+        !ui.app
+            .screen()
+            .matches("role:button[Through Windows]")
+            .unwrap()
+    );
+    assert!(!ui.app.screen().matches("role:button[Through Box]").unwrap());
+    // Nothing to sign in with yet.
+    ui.press("id:machine-set-up-key");
+    ui.app.wait_for("text:Type its password first.").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_host_key_is_shown_to_trust_and_a_changed_one_is_not() {
+    let (_dir, root) = nested_repo();
+    crate::machine::testing::install_shim();
+    let mut ui = open(&root);
+    ui.ws(|ws| super::machines::add_machine(ws, String::new(), "unknown-box".into()));
+    ui.press("role:button[Connect and Add]");
+    ui.app
+        .wait_for("text:First connection to unknown-box")
+        .unwrap();
+    ui.app
+        .wait_for("text:SHA256:ClR3/ysziNdI4YCLfySKgvbXNVyN3px94QVm8KScc4g")
+        .unwrap();
+    assert!(ui.app.screen().matches("id:machine-trust-host").unwrap());
+    // A key that changed is warned of, never offered.
+    ui.ws(|ws| super::machines::add_machine(ws, String::new(), "changed-box".into()));
+    ui.press("role:button[Connect and Add]");
+    ui.app
+        .wait_for("text:changed-box's host key changed")
+        .unwrap();
+    assert!(!ui.app.screen().matches("id:machine-trust-host").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
 fn an_offline_machine_has_no_terminal() {
     let (_dir, root) = nested_repo();
     crate::machine::testing::install_shim();
@@ -4778,12 +4837,17 @@ fn a_machine_is_added_with_its_user_apart_from_its_host() {
         &copy.parent().unwrap().display().to_string(),
     );
     ui.press("role:button[Connect and Add]");
-    // Turned away for its user: said so, not that the machine is offline.
+    // Turned away for its user: said so, not that the machine is offline,
+    // and a password offered to put the key there.
     ui.app
-        .wait_for("text:/^Can't sign in to box without a password\\. It signs in as “refused”/")
+        .wait_for("text:/^box didn't accept your ssh key for “refused”/")
         .unwrap();
+    ui.app.wait_for("id:machine-password").unwrap();
     assert!(ui.shell(|shell| shell.machines.with_untracked(Vec::is_empty)));
-    // The User field has the keyboard: with the right user, it is added.
+    // The password takes the keyboard as it shows; then, with the right
+    // user, the machine is added.
+    std::thread::sleep(Duration::from_millis(150));
+    ui.type_into("id:machine-user", "");
     ui.key("cmd+a");
     ui.type_into("id:machine-user", "me");
     ui.press("role:button[Connect and Add]");

@@ -734,11 +734,29 @@ fn banner(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyElem
                 } else {
                     buttons = buttons.child(retry());
                 }
-                // The terminal's ssh asks for what batch mode refuses: a
-                // password, or whether to trust the host key.
+                // Asked in the app: a host key to trust, a key to put
+                // there with the machine's password.
+                let changed = crate::machine::access::host_key_changed(&err);
+                if super::machine_access::offers(&err) && !changed {
+                    let opened = id.clone();
+                    buttons = buttons.child(
+                        btn(
+                            Tone::Primary,
+                            Size::Tiny,
+                            Some(Icon::KeyRound),
+                            Some("Set Up Access…".into()),
+                            move || machines::set_up_access(ws, &opened),
+                        )
+                        .test_id("machine-set-up-access"),
+                    );
+                }
+                // The terminal's ssh, for what is left: a host key that
+                // changed, or signing in by hand.
                 let fix = match err.kind {
                     ErrorKind::Auth => Some(("Open SSH in Terminal", "machine-open-ssh")),
-                    ErrorKind::HostKey => Some(("Verify in Terminal", "machine-verify-host")),
+                    ErrorKind::HostKey if changed => {
+                        Some(("Verify in Terminal", "machine-verify-host"))
+                    }
                     _ => None,
                 };
                 if let Some((label, test_id)) = fix {
@@ -1661,19 +1679,32 @@ fn suggestion(ws: Ws, candidate: Candidate) -> View {
                             .text_xs()
                             .text_color(c("yellow")),
                     )
-                    .child(view().flex_row().child(btn(
-                        Tone::Ghost,
-                        Size::Tiny,
-                        Some(Icon::Pencil),
-                        Some("Edit…".into()),
-                        move || {
-                            machines::add_machine(
-                                ws,
-                                candidate.name.clone(),
-                                candidate.target.clone(),
-                            )
-                        },
-                    ))),
+                    .child(view().flex_row().child({
+                        // What the machine asks of the user is asked in
+                        // the dialog.
+                        let set_up = super::machine_access::offers(&err)
+                            && !crate::machine::access::host_key_changed(&err);
+                        let (which, label) = if set_up {
+                            (Icon::KeyRound, "Set Up Access…")
+                        } else {
+                            (Icon::Pencil, "Edit…")
+                        };
+                        btn(
+                            Tone::Ghost,
+                            Size::Tiny,
+                            Some(which),
+                            Some(label.into()),
+                            move || {
+                                let (name, target) =
+                                    (candidate.name.clone(), candidate.target.clone());
+                                if set_up {
+                                    machines::set_up_machine(ws, name, target, err.clone());
+                                } else {
+                                    machines::add_machine(ws, name, target);
+                                }
+                            },
+                        )
+                    })),
             )
         }))
         .child(

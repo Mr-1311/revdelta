@@ -25,13 +25,30 @@ pub fn overlay(ws: Ws) -> AnyElement {
         let dialog = ws.dialog.get()?;
         let close = move || ws.dialog.set(None);
         // Machines are added whatever the project holds.
-        if let Dialog::AddMachine { name, target } = dialog {
+        if let Dialog::AddMachine {
+            name,
+            target,
+            error,
+        } = dialog
+        {
             return Some(
                 modal(
                     "Add Machine",
                     DIALOG_WIDTH,
                     close,
-                    machine_form(ws, name, target),
+                    machine_form(ws, name, target, error),
+                )
+                .into_element(),
+            );
+        }
+        if let Dialog::MachineAccess { id } = dialog {
+            let machine = super::machines::machine_of(ws.shell, &id)?;
+            return Some(
+                modal(
+                    format!("Set Up Access to {}", machine.name),
+                    DIALOG_WIDTH,
+                    close,
+                    access_form(ws, machine),
                 )
                 .into_element(),
             );
@@ -69,7 +86,7 @@ pub fn overlay(ws: Ws) -> AnyElement {
                 worktree_form(ws, repo, start),
             )
             .into_element(),
-            Dialog::AddMachine { .. } => return None,
+            Dialog::AddMachine { .. } | Dialog::MachineAccess { .. } => return None,
             Dialog::Github => {
                 let taken = ws.active_remote_names();
                 modal(
@@ -469,9 +486,15 @@ fn worktree_form(ws: Ws, repo: crate::app::Repo, start: Option<String>) -> View 
 /// Adds a machine: what to call it, how ssh reaches it, and where on it
 /// repositories are; it is connected to before it is added, so a wrong
 /// destination or a missing key shows here.
-fn machine_form(ws: Ws, name: String, target: String) -> View {
+fn machine_form(
+    ws: Ws,
+    name: String,
+    target: String,
+    failed: Option<crate::machine::MachineError>,
+) -> View {
+    use super::machine_access;
     use super::machines::{join_target, split_target, this_user};
-    use crate::machine::{ErrorKind, Machine};
+    use crate::machine::{ErrorKind, Machine, MachineError};
     let typed_target = !target.is_empty();
     let (user, host) = split_target(&target);
     let name = signal(name);
@@ -480,7 +503,15 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
     let roots = signal(String::new());
     let error = signal(None::<SharedString>);
     let busy = signal(false);
-    let user_ref = element_ref();
+    // What the machine asks of the user, when connecting failed for it:
+    // the destination tried, and why.
+    let need = signal(
+        failed
+            .filter(machine_access::offers)
+            .map(|err| (target.trim().to_string(), err)),
+    );
+    // The user's key was put on the machine just now.
+    let keyed = signal(false);
     let submit = std::rc::Rc::new(move || {
         if busy.get_untracked() {
             return;
@@ -501,6 +532,7 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
             .collect();
         busy.set(true);
         error.set(None);
+        need.set(None);
         ws.task(async move {
             let result =
                 super::machines::connect_and_add(ws.shell, named.clone(), reached.clone(), folders)
@@ -514,7 +546,27 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
                     ws.set_tab(super::state::Tab::Machines);
                     super::machines::added(ws, &id);
                 }
+                Err(err) if machine_access::offers(&err) => {
+                    // The key is there, yet refused: what is left is the
+                    // user's to look into.
+                    if err.kind == ErrorKind::Auth && keyed.get_untracked() {
+                        let host = super::machines::name_from_target(&reached);
+                        error.try_set(Some(
+                            format!(
+                                "Your key is on {host} now, but it still didn't let RevDelta in \
+                                 with it. If your key has a passphrase, add it to your ssh agent \
+                                 (ssh-add); otherwise check that {host} allows signing in with a \
+                                 key.\n{}",
+                                err.message
+                            )
+                            .into(),
+                        ));
+                    }
+                    keyed.try_set(false);
+                    need.try_set(Some((reached, err)));
+                }
                 Err(err) => {
+                    keyed.try_set(false);
                     let machine =
                         Machine::new(&super::machines::name_from_target(&reached), &reached, &[]);
                     let (title, detail) = super::machines::explain(&machine, &err, None);
@@ -524,16 +576,27 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
                         format!("{title}. {detail}\n{}", err.message)
                     };
                     error.try_set(Some(words.into()));
-                    // A refused sign-in is most often the wrong user.
-                    if open && err.kind == ErrorKind::Auth {
-                        user_ref.focus();
-                    }
                 }
             }
         });
     });
     let first = element_ref();
     set_timeout(std::time::Duration::from_millis(50), move || first.focus());
+    let again = submit.clone();
+    let asked = dynamic(move || {
+        let (target, err): (String, MachineError) = need.get()?;
+        let again = again.clone();
+        let done: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+            if need
+                .get_untracked()
+                .is_some_and(|(_, err)| err.kind == ErrorKind::Auth)
+            {
+                keyed.set(true);
+            }
+            again();
+        });
+        machine_access::panel(ws, target, err, None, done)
+    });
     let (on_name, on_host, on_user, on_roots, on_button) = (
         submit.clone(),
         submit.clone(),
@@ -554,7 +617,6 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
         .placeholder(here.clone())
         .test_id("machine-user")
         .label("User")
-        .element_ref(&user_ref)
         .on_submit(move |_: &str| on_user());
     // The field to type in first: the host, unless a suggestion gave it.
     let (name_field, host_field) = if typed_target {
@@ -589,9 +651,12 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
         )
         .child(text(user_hint).text_xs().text_color(c("muted-foreground")))
         .child(
-            text("It must let you in with an ssh key, without a password.")
-                .text_xs()
-                .text_color(c("muted-foreground")),
+            text(
+                "RevDelta signs in with your ssh key. If the machine doesn't have it yet, you can \
+                 set that up here with its password.",
+            )
+            .text_xs()
+            .text_color(c("muted-foreground")),
         )
         .child(labeled(
             "Name",
@@ -609,6 +674,7 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
                     .into(),
             ),
         ))
+        .child(asked)
         .child(error_line(error))
         .child(buttons(
             move || ws.dialog.set(None),
@@ -617,6 +683,65 @@ fn machine_form(ws: Ws, name: String, target: String) -> View {
             || false,
             move || on_button(),
         ))
+}
+
+/// Gets RevDelta into `machine`, added already, which refused it: what
+/// it asks of the user, then connecting again.
+fn access_form(ws: Ws, machine: crate::machine::Machine) -> AnyElement {
+    use super::machines::Reach;
+    let id = machine.id.clone();
+    dynamic(move || {
+        let failed = match super::machines::reach(ws, &id) {
+            Some(Reach::Failed(err)) if super::machine_access::offers(&err) => Some(err),
+            _ => None,
+        };
+        let close = move || ws.dialog.set(None);
+        let Some(err) = failed else {
+            // Connected meanwhile, or failing for another reason, which
+            // the Machines tab shows.
+            return Some(
+                view()
+                    .gap_3()
+                    .child(
+                        text(format!("{} has nothing to set up now.", machine.name))
+                            .text_sm()
+                            .text_color(c("muted-foreground")),
+                    )
+                    .child(view().flex_row().justify_end().child(btn(
+                        Tone::Primary,
+                        Size::Medium,
+                        None,
+                        Some("Done".into()),
+                        close,
+                    )))
+                    .into_element(),
+            );
+        };
+        let retried = id.clone();
+        let done: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+            ws.dialog.set(None);
+            super::machines::retry(ws, &retried, None);
+        });
+        Some(
+            view()
+                .gap_3()
+                .child(super::machine_access::panel(
+                    ws,
+                    machine.target.clone(),
+                    err,
+                    Some(id.clone()),
+                    done,
+                ))
+                .child(view().flex_row().justify_end().child(btn(
+                    Tone::Ghost,
+                    Size::Medium,
+                    None,
+                    Some("Cancel".into()),
+                    close,
+                )))
+                .into_element(),
+        )
+    })
 }
 
 const NONE: &str = "None";

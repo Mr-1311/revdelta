@@ -1,13 +1,20 @@
-# Pushing a version tag (v1.2.3, or v1.2.3-rc.1 for a prerelease) builds every
-# platform and publishes a GitHub release. Running it by hand (Actions →
-# Release → Run workflow) builds the same files and keeps them as the run's
-# artifacts: nothing is published.
+# Builds every platform and publishes the version in Cargo.toml as a GitHub
+# release, whose tag it makes at the end: a run that fails leaves none.
+#
+#   gh workflow run release.yml
+#
+# It runs on main, not on a pushed tag, for its cache: what a run on main
+# saved, the next one gets, while a tag's is only that tag's. With the
+# libraries built already, only RevDelta itself is compiled.
 name: Release
 
 on:
-  push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release (off, the files are only kept with the run)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,11 +32,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Check the tag against the manifests
+      - name: Check the version
         id: version
         env:
-          EVENT: ${{ github.event_name }}
-          TAG: ${{ github.ref_name }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           nsh_version=$(jq -r .version nsh.json)
@@ -37,13 +43,13 @@ jobs:
             echo "::error::nsh.json says $nsh_version, Cargo.toml says $version"
             exit 1
           fi
-          if [[ "$EVENT" == push ]]; then
-            if [[ "$TAG" != "v$version" ]]; then
-              echo "::error::Tag $TAG does not match Cargo.toml's $version"
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Releases are made from main, not $GITHUB_REF"
               exit 1
             fi
-            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-              echo "::error::Tag $TAG is not on main"
+            if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+              echo "::error::v$version is tagged already: raise the version first"
               exit 1
             fi
           fi
@@ -70,9 +76,35 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
 
+      # The libraries, built: most of a build's time, and the same from one
+      # release to the next. The key is what they are built from: the
+      # compiler and the manifests, without RevDelta's own version.
+      - name: Key of the built libraries
+        id: libraries
+        run: |
+          key=$({
+            rustc -vV
+            sed '/^version = "/d' Cargo.toml
+            tr -d '\r' < Cargo.lock | sed '/^name = "revdelta"$/,/^$/d'
+          } | tr -d '\r' | git hash-object --stdin)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Built libraries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: release-${{ matrix.name }}-${{ steps.libraries.outputs.key }}
+          restore-keys: release-${{ matrix.name }}-
+
       # macOS is the tested platform: the suite has not run on the others yet.
       - name: Test
         if: runner.os == 'macOS'
+        env:
+          # Nobody debugs these: less to compile, and to keep.
+          CARGO_PROFILE_DEV_DEBUG: "false"
+          CARGO_INCREMENTAL: "0"
         run: cargo test --locked
 
       - name: Bundle for macOS
@@ -159,7 +191,7 @@ jobs:
 
   release:
     needs: [version, build]
-    if: github.event_name == 'push'
+    if: inputs.publish
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -184,14 +216,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.version.outputs.version }}
         run: |
           prerelease=()
           if [[ "$TAG" == *-* ]]; then
             prerelease=(--prerelease)
           fi
+          # Notes since the last release, not since a tag that never was one.
+          last=$(gh release view --json tagName --jq .tagName)
           gh release create "$TAG" dist/* \
-            --verify-tag \
+            --target "$GITHUB_SHA" \
             --title "RevDelta $TAG" \
             --generate-notes \
+            --notes-start-tag "$last" \
             "${prerelease[@]}"

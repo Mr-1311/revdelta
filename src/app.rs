@@ -111,8 +111,12 @@ pub fn display_name(path: &Path) -> String {
 }
 
 /// What each tab of `projects` is called: the folder's name, with its parent
-/// when another project has the same name.
-pub fn tab_titles(projects: &[PathBuf]) -> Vec<String> {
+/// when another project has the same name; one only on another machine with
+/// that machine's name (`machine_name`, by id) instead.
+pub fn tab_titles(
+    projects: &[PathBuf],
+    machine_name: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     projects
         .iter()
         .map(|project| {
@@ -122,6 +126,24 @@ pub fn tab_titles(projects: &[PathBuf]) -> Vec<String> {
                 .filter(|other| display_name(other) == name)
                 .count()
                 > 1;
+            if shared && let Some((id, path)) = crate::project::split(project) {
+                let on = machine_name(id).unwrap_or_else(|| id.to_string());
+                // Two on one machine are told by their folders too.
+                let twice = projects.iter().any(|other| {
+                    other != project
+                        && display_name(other) == name
+                        && crate::project::split(other).is_some_and(|(of, _)| of == id)
+                });
+                let above = path
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .nth(1)
+                    .filter(|above| twice && !above.is_empty());
+                return match above {
+                    Some(above) => format!("{above}/{name} ({on})"),
+                    None => format!("{name} ({on})"),
+                };
+            }
             match project.parent().filter(|_| shared) {
                 Some(parent) => format!("{}/{name}", display_name(parent)),
                 None => name,
@@ -404,7 +426,20 @@ mod tests {
     #[test]
     fn tabs_of_the_same_name_show_their_parents() {
         let projects = ["/a/app", "/b/app", "/c/site"].map(PathBuf::from);
-        assert_eq!(tab_titles(&projects), ["a/app", "b/app", "site"]);
+        assert_eq!(tab_titles(&projects, |_| None), ["a/app", "b/app", "site"]);
+        // One on another machine is told by it.
+        let projects = [
+            PathBuf::from("/a/app"),
+            PathBuf::from("machine:mac//Users/me/app"),
+            PathBuf::from(r"machine:pc/D:\one\app"),
+            PathBuf::from(r"machine:pc/D:\two\app"),
+            PathBuf::from("machine:mac//Users/me/site"),
+        ];
+        let named = |id: &str| (id == "mac").then(|| "Mac".to_string());
+        assert_eq!(
+            tab_titles(&projects, named),
+            ["a/app", "app (Mac)", "one/app (pc)", "two/app (pc)", "site"]
+        );
     }
 
     #[test]

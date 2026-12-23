@@ -184,7 +184,11 @@ pub fn panel(ws: Ws) -> AnyElement {
                     empty_state(
                         Icon::Laptop,
                         "Not available on this machine",
-                        Some("Use the banner above to retry or return to This Machine.".into()),
+                        Some(if ws.home().is_some() {
+                            "Use the banner above to try again.".into()
+                        } else {
+                            "Use the banner above to retry or return to This Machine.".into()
+                        }),
                     )
                     .into_element()
                 } else {

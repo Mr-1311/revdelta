@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::machine::Machine;
+use crate::machine::remote::Identity;
+use crate::project::{self, RemoteProject};
 
 /// Which theme the app uses.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub struct Waiting {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Store {
+    /// The projects added: folders here, and those only on another machine
+    /// by their address ([`RemoteProject`]).
     pub projects: Vec<PathBuf>,
     pub last_project: Option<PathBuf>,
     /// The projects open in tabs, in the order of the tabs.
@@ -63,6 +67,10 @@ pub struct Store {
     /// What each machine (by id) had waiting for each repository here (by
     /// path), as last read.
     pub machine_waiting: HashMap<String, HashMap<PathBuf, Waiting>>,
+    /// What tells the copies of each project that is only on another
+    /// machine (by address) from other repositories: there is no copy here
+    /// to ask.
+    pub remote_identity: HashMap<PathBuf, Identity>,
 }
 
 impl Default for Store {
@@ -83,6 +91,7 @@ impl Default for Store {
             machine_repos: HashMap::new(),
             machine_chosen: HashMap::new(),
             machine_waiting: HashMap::new(),
+            remote_identity: HashMap::new(),
         }
     }
 }
@@ -144,20 +153,57 @@ impl Store {
         self.last_project = Some(project.to_path_buf());
     }
 
+    /// Adds a project that is only on another machine, whose copies
+    /// `identity` tells, and returns its address.
+    pub fn remember_remote(&mut self, project: &RemoteProject, identity: Identity) -> PathBuf {
+        let address = project.address();
+        self.remember(&address);
+        self.remote_identity.insert(address.clone(), identity);
+        address
+    }
+
+    /// The projects that are only on machine `id`.
+    pub fn projects_on(&self, id: &str) -> Vec<PathBuf> {
+        self.projects
+            .iter()
+            .filter(|project| project::split(project).is_some_and(|(on, _)| on == id))
+            .cloned()
+            .collect()
+    }
+
+    /// Forgets the projects on machines that are no longer added: nothing
+    /// says how to reach them.
+    pub fn drop_unreachable(&mut self) {
+        let lost: Vec<PathBuf> = self
+            .projects
+            .iter()
+            .chain(&self.open_tabs)
+            .chain(&self.last_project)
+            .filter(|project| {
+                project::split(project).is_some_and(|(id, _)| self.machine(id).is_none())
+            })
+            .cloned()
+            .collect();
+        for project in lost {
+            self.forget(&project);
+        }
+    }
+
     pub fn forget(&mut self, project: &Path) {
         self.projects.retain(|known| known != project);
         self.open_tabs.retain(|open| open != project);
         self.selected_repo.remove(project);
         self.stats_span.remove(project);
+        self.remote_identity.remove(project);
         for copies in self.machine_repos.values_mut() {
-            copies.retain(|repo, _| !repo.starts_with(project));
+            copies.retain(|repo, _| !project::holds(project, repo));
         }
         for chosen in self.machine_chosen.values_mut() {
-            chosen.retain(|repo, _| !repo.starts_with(project));
+            chosen.retain(|repo, _| !project::holds(project, repo));
         }
         self.machine_chosen.retain(|_, chosen| !chosen.is_empty());
         for waiting in self.machine_waiting.values_mut() {
-            waiting.retain(|repo, _| !repo.starts_with(project));
+            waiting.retain(|repo, _| !project::holds(project, repo));
         }
         self.machine_waiting
             .retain(|_, waiting| !waiting.is_empty());
@@ -183,9 +229,13 @@ impl Store {
         self.machines.last_mut().expect("just added")
     }
 
-    /// Forgets machine `id` and what was learned of it. Its fetched refs
-    /// stay in each repository until `machine::fetch::remove_refs`.
+    /// Forgets machine `id`, what was learned of it and the projects that
+    /// are only on it. Its fetched refs stay in each repository until
+    /// `machine::fetch::remove_refs`.
     pub fn remove_machine(&mut self, id: &str) {
+        for project in self.projects_on(id) {
+            self.forget(&project);
+        }
         self.machines.retain(|machine| machine.id != id);
         self.machine_seen.remove(id);
         self.machine_repos.remove(id);
@@ -219,12 +269,19 @@ impl Store {
         Some(copies)
     }
 
-    /// The copy of the repository at `repo` the user chose on machine `id`.
-    pub fn chosen_copy(&self, id: &str, repo: &Path) -> Option<&str> {
+    /// The copy of the repository at `repo` the user chose on machine `id`:
+    /// for a project added from that machine, the folder it was added at
+    /// until another is chosen.
+    pub fn chosen_copy<'a>(&'a self, id: &str, repo: &'a Path) -> Option<&'a str> {
         self.machine_chosen
             .get(id)
             .and_then(|chosen| chosen.get(repo))
             .map(String::as_str)
+            .or_else(|| {
+                project::split(repo)
+                    .filter(|(on, _)| *on == id)
+                    .map(|(_, path)| path)
+            })
     }
 
     /// Remembers `copy` as the one the user chose on machine `id` for the
@@ -255,8 +312,21 @@ impl Store {
     }
 
     /// Remembers where machine `id` has its copies of the repository at
-    /// `repo` (none found is remembered too).
+    /// `repo` (none found is remembered too). A project added from that
+    /// machine whose folder is not among them has moved to the first.
     pub fn set_machine_copies(&mut self, id: &str, repo: &Path, paths: Vec<String>) {
+        let known = self
+            .machine_chosen
+            .get(id)
+            .is_some_and(|chosen| chosen.contains_key(repo));
+        if !known
+            && project::is_remote(repo)
+            && let Some(home) = self.chosen_copy(id, repo)
+            && let Some(first) = paths.first().cloned()
+            && !paths.iter().any(|path| path == home)
+        {
+            self.set_chosen_copy(id, repo, Some(first));
+        }
         self.machine_repos
             .entry(id.to_string())
             .or_default()
@@ -463,6 +533,54 @@ mod tests {
         assert!(store.machine_waiting.is_empty());
         store.remove_machine(&mac);
         assert!(store.machine_seen.is_empty() && store.machine(&mac).is_none());
+    }
+
+    #[test]
+    fn projects_on_another_machine_go_with_it_and_follow_their_folder() {
+        // Older files have none.
+        let mut store: Store = serde_json::from_str(r#"{"projects": ["/p"]}"#).unwrap();
+        let mac = store.add_machine("Mac", "me@mac").id.clone();
+        let identity = Identity {
+            urls: vec!["github.com/me/app".into()],
+            roots: vec!["abc".into()],
+        };
+        let app = store.remember_remote(&RemoteProject::new(&mac, "/dev/app"), identity.clone());
+        let inside = store.remember_remote(&RemoteProject::new(&mac, "/dev/app/lib"), identity);
+        store.open_tabs = vec![PathBuf::from("/p"), app.clone()];
+        let text = serde_json::to_string(&store).unwrap();
+        assert_eq!(serde_json::from_str::<Store>(&text).unwrap(), store);
+
+        // Its copy there is the folder it was added at, unasked.
+        assert_eq!(store.chosen_copy(&mac, &app), Some("/dev/app"));
+        assert_eq!(store.chosen_copy("pc", &app), None);
+        store.set_machine_copies(&mac, &app, vec!["/old/app".into(), "/dev/app".into()]);
+        assert_eq!(
+            store.machine_copies(&mac, &app),
+            Some(vec!["/dev/app".to_string(), "/old/app".to_string()])
+        );
+        // None found: it stays, to be chosen by hand.
+        store.set_machine_copies(&mac, &app, Vec::new());
+        assert_eq!(store.chosen_copy(&mac, &app), Some("/dev/app"));
+        // Moved: it is followed.
+        store.set_machine_copies(&mac, &app, vec!["/new/app".into()]);
+        assert_eq!(store.chosen_copy(&mac, &app), Some("/new/app"));
+
+        // Another project's address below it is not its own.
+        store.set_chosen_copy(&mac, &inside, Some("/x".into()));
+        store.forget(&app);
+        assert_eq!(store.chosen_copy(&mac, &inside), Some("/x"));
+        assert_eq!(store.projects_on(&mac), std::slice::from_ref(&inside));
+
+        store.remove_machine(&mac);
+        assert_eq!(store.projects, [PathBuf::from("/p")]);
+        assert!(store.remote_identity.is_empty() && store.machine_chosen.is_empty());
+
+        // A file naming a machine that is gone.
+        store.projects.push(inside.clone());
+        store.open_tabs = vec![inside];
+        store.drop_unreachable();
+        assert_eq!(store.projects, [PathBuf::from("/p")]);
+        assert!(store.open_tabs.is_empty());
     }
 
     #[test]

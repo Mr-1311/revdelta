@@ -31,8 +31,9 @@ use crate::git::log::{Commit, CommitFile};
 use crate::git::status::{ChangeKind, FileEntry};
 use crate::machine::discover::Candidate;
 use crate::machine::fetch::{self, PullOutcome};
-use crate::machine::remote::{self, RemoteStatus};
+use crate::machine::remote::{self, Identity, RemoteRepo, RemoteStatus};
 use crate::machine::{self, ErrorKind, Machine, MachineError, RemoteOs};
+use crate::project::{self, RemoteProject};
 use crate::store::Waiting;
 
 /// How many commits each list shows.
@@ -280,7 +281,12 @@ pub fn known(ws: Ws, repo: &Path, id: &str) -> Known {
 /// Whether machine `id` answered the last call (tracked); `None` before
 /// it was asked.
 pub fn reach(ws: Ws, id: &str) -> Option<Reach> {
-    ws.machines.reach.with(|reach| reach.get(id).cloned())
+    reach_of(ws.shell, id)
+}
+
+/// [`reach`], for a page that is no project's (tracked).
+pub fn reach_of(shell: Shell, id: &str) -> Option<Reach> {
+    shell.machine_reach.with(|reach| reach.get(id).cloned())
 }
 
 /// When machine `id` last answered, in Unix seconds (tracked).
@@ -495,7 +501,7 @@ pub fn name_from_target(target: &str) -> String {
 pub fn follow(ws: Ws) {
     // Only a change of the path counts: every refresh reads the
     // repositories anew.
-    let repo = computed(move || ws.local_active().map(|repo| repo.path));
+    let repo = computed(move || ws.anchor().map(|repo| repo.path));
     effect(move || {
         let shown = ws.on_screen.get();
         let repo = repo.get();
@@ -566,7 +572,7 @@ pub fn probe(ws: Ws, how: How) {
 /// the copy's state, fetches its commits when its HEAD is not here, and
 /// counts the commits each side lacks.
 pub fn probe_machine(ws: Ws, id: &str, how: How) {
-    if let Some(repo) = untracked(|| ws.local_active()) {
+    if let Some(repo) = untracked(|| ws.anchor()) {
         probe_machine_in(ws, &repo.path, id, how);
     }
 }
@@ -621,12 +627,12 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
     state.probing.update(|probing| {
         probing.insert(key.clone());
     });
-    let path = repo.to_path_buf();
+    let wanted = Wanted::of(ws.shell, repo);
     let asked = copy.clone();
     let force_find = how.find;
     ws.task(async move {
         let (learned, result) =
-            blocking(move || read(&path, machine, copies, chosen, asked, force_find))
+            blocking(move || read(&wanted, machine, copies, chosen, asked, force_find))
                 .await
                 .expect("background work panicked");
         if !forget_if_removed(ws.shell, &key.0, &key.1).await {
@@ -638,7 +644,7 @@ pub fn probe_machine_in(ws: Ws, repo: &Path, id: &str, how: How) {
         // One asked for meanwhile runs now, if its repository still shows.
         let next = state.again.with(|again| again.remove(&key));
         if let Some(next) = next
-            && untracked(|| ws.local_active()).is_some_and(|repo| repo.path == key.0)
+            && untracked(|| ws.anchor()).is_some_and(|repo| repo.path == key.0)
         {
             probe_machine(ws, &key.1, next.and(How::FORCED));
         }
@@ -652,6 +658,10 @@ async fn forget_if_removed(shell: Shell, repo: &Path, id: &str) -> bool {
     if machine_of(shell, id).is_some() {
         return false;
     }
+    // A project that is not here has none.
+    if project::is_remote(repo) {
+        return true;
+    }
     let (repo, id) = (repo.to_path_buf(), id.to_string());
     blocking(move || {
         let _ = fetch::remove_refs(&repo, &id, None);
@@ -659,6 +669,51 @@ async fn forget_if_removed(shell: Shell, repo: &Path, id: &str) -> bool {
     .await
     .expect("background work panicked");
     true
+}
+
+/// The repository whose copies are looked for on a machine: one here, or
+/// a project that is only on another machine, which is told by what was
+/// learned of it there.
+#[derive(Debug, Clone)]
+pub(crate) struct Wanted {
+    /// The repository here, or the project's address: what its copies are
+    /// kept by.
+    key: PathBuf,
+    /// Where the project is, when it is not here, and what tells its
+    /// copies.
+    remote: Option<(RemoteProject, Identity)>,
+}
+
+impl Wanted {
+    pub fn of(shell: Shell, repo: &Path) -> Self {
+        Self {
+            key: repo.to_path_buf(),
+            remote: RemoteProject::parse(repo).map(|project| {
+                let identity = shell.read_store(|store| store.remote_identity.get(repo).cloned());
+                (project, identity.unwrap_or_default())
+            }),
+        }
+    }
+
+    /// The repository here; none for a project that is not.
+    fn local(&self) -> Option<&Path> {
+        self.remote.is_none().then_some(self.key.as_path())
+    }
+
+    /// Whether the project was added from `machine`: it is there, and
+    /// nowhere it must be looked for.
+    fn is_home(&self, machine: &Machine) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|(project, _)| project.machine == machine.id)
+    }
+
+    fn identity(&self) -> machine::Result<Identity> {
+        match &self.remote {
+            Some((_, identity)) => Ok(identity.clone()),
+            None => remote::identity(&self.key),
+        }
+    }
 }
 
 /// What one read of a machine found.
@@ -677,12 +732,14 @@ struct Read {
     fetched_now: bool,
     /// Its commits were ever fetched.
     fetched: bool,
+    /// What tells the project's copies, read from the machine it is on.
+    identity: Option<Identity>,
 }
 
 /// Reads machine `machine`'s copy of `repo`, off the engine's thread. What
 /// connecting learned comes back even when what follows fails.
 fn read(
-    repo: &Path,
+    repo: &Wanted,
     mut machine: Machine,
     copies: Option<Vec<String>>,
     chosen: Option<String>,
@@ -709,7 +766,7 @@ fn read(
     )
 }
 
-fn git_missing() -> MachineError {
+pub(super) fn git_missing() -> MachineError {
     MachineError {
         kind: ErrorKind::GitMissing,
         message: "git was not found on the machine's PATH or where package managers put it".into(),
@@ -717,7 +774,7 @@ fn git_missing() -> MachineError {
 }
 
 fn read_copy(
-    repo: &Path,
+    wanted: &Wanted,
     machine: &Machine,
     copies: Option<Vec<String>>,
     chosen: Option<String>,
@@ -725,7 +782,7 @@ fn read_copy(
     force_find: bool,
 ) -> machine::Result<Read> {
     let mut read = Read::default();
-    let located = locate(repo, machine, copies, chosen, force_find)?;
+    let located = locate(wanted, machine, copies, chosen, force_find)?;
     read.copies = located.copies;
     read.found = located.found;
     read.copy = copy
@@ -735,6 +792,19 @@ fn read_copy(
         return Ok(read);
     };
     let status = remote::status(machine, &copy)?;
+    if let Some((_, identity)) = &wanted.remote
+        && wanted.is_home(machine)
+        && (force_find || identity.roots.is_empty())
+    {
+        read.identity = remote::find_repos_in(machine, std::slice::from_ref(&copy))
+            .ok()
+            .and_then(|found| found.repos.first().map(Identity::of));
+    }
+    // Only a repository here has commits to count against.
+    let Some(repo) = wanted.local() else {
+        read.status = Some(status);
+        return Ok(read);
+    };
     let head_ref = fetch::head_ref(&machine.id, &copy);
     read.fetched = has_commit(repo, &head_ref);
     // Their HEAD counts as it is when it is here already (fetched before,
@@ -785,20 +855,21 @@ pub(crate) struct Located {
     pub found: Option<(Vec<String>, Vec<String>)>,
 }
 
-/// The copies of `repo` on `machine`: `known` (from earlier), else those
+/// The copies of `wanted` on `machine`: `known` (from earlier), else those
 /// found by looking through its folders, which `force` does whatever is
 /// known; `chosen`, the one the user chose, comes first, and is enough
-/// without looking.
+/// without looking. A project added from this machine whose folder is gone
+/// is where it was found instead.
 /// Blocking: run on a background thread.
 pub(crate) fn locate(
-    repo: &Path,
+    wanted: &Wanted,
     machine: &Machine,
     known: Option<Vec<String>>,
     chosen: Option<String>,
     force: bool,
 ) -> machine::Result<Located> {
-    let first = |mut copies: Vec<String>| {
-        if let Some(chosen) = &chosen {
+    let first = |mut copies: Vec<String>, chosen: Option<&String>| {
+        if let Some(chosen) = chosen {
             copies.retain(|copy| copy != chosen);
             copies.insert(0, chosen.clone());
         }
@@ -807,20 +878,28 @@ pub(crate) fn locate(
     if !force {
         if let Some(known) = known {
             return Ok(Located {
-                copies: first(known),
+                copies: first(known, chosen.as_ref()),
                 found: None,
             });
         }
         if chosen.is_some() {
             return Ok(Located {
-                copies: first(Vec::new()),
+                copies: first(Vec::new(), chosen.as_ref()),
                 found: None,
             });
         }
     }
-    let (found, searched) = find_copies(repo, machine, force)?;
+    let (found, searched) = find_copies(wanted, machine, force)?;
+    let added_at = |path: &String| {
+        wanted
+            .remote
+            .as_ref()
+            .is_some_and(|(project, _)| project.machine == machine.id && project.path == *path)
+    };
+    let chosen =
+        chosen.filter(|chosen| !added_at(chosen) || found.is_empty() || found.contains(chosen));
     Ok(Located {
-        copies: first(found.clone()),
+        copies: first(found.clone(), chosen.as_ref()),
         found: Some((found, searched)),
     })
 }
@@ -844,7 +923,47 @@ pub enum Verdict {
 /// another repository, or copies inside it (three folders deep), or none.
 /// A folder given as `~/…` is in the machine's home.
 /// Blocking: run on a background thread.
-pub fn check_folder(repo: &Path, machine: &Machine, folder: &str) -> machine::Result<Verdict> {
+pub(crate) fn check_folder(
+    wanted: &Wanted,
+    machine: &Machine,
+    folder: &str,
+) -> machine::Result<Verdict> {
+    let identity = wanted.identity()?;
+    let held = look_in(machine, folder)?;
+    if let Some(itself) = held.itself {
+        let same = !remote::matching(&identity, std::slice::from_ref(&itself)).is_empty();
+        return Ok(if same {
+            Verdict::Same(itself.path)
+        } else {
+            Verdict::Other(itself.path)
+        });
+    }
+    let inside: Vec<String> = remote::matching(&identity, &held.inside)
+        .into_iter()
+        .map(|copy| copy.path.clone())
+        .collect();
+    Ok(if inside.is_empty() {
+        Verdict::Nothing {
+            others: held.inside.len(),
+        }
+    } else {
+        Verdict::Inside(inside)
+    })
+}
+
+/// The repositories a folder on a machine holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The folder itself, when it is one.
+    pub itself: Option<RemoteRepo>,
+    /// Those in it, three folders deep, when it is not.
+    pub inside: Vec<RemoteRepo>,
+}
+
+/// The repositories `folder` on `machine` holds. A folder given as `~/…`
+/// is in the machine's home; one that is not there is an error.
+/// Blocking: run on a background thread.
+pub fn look_in(machine: &Machine, folder: &str) -> machine::Result<Held> {
     // Without a separator at its end, unless it is a top (`/`, `D:\`).
     let folder = folder.trim();
     let trimmed = folder.trim_end_matches(['/', '\\']);
@@ -872,43 +991,32 @@ pub fn check_folder(repo: &Path, machine: &Machine, folder: &str) -> machine::Re
             a == b
         }
     };
-    let identity = remote::identity(repo)?;
-    if let Some(itself) = found
+    let itself = found
         .repos
         .iter()
         .find(|found| same_path(&found.path, &looked))
-    {
-        let same = !remote::matching(&identity, std::slice::from_ref(itself)).is_empty();
-        return Ok(if same {
-            Verdict::Same(itself.path.clone())
+        .cloned();
+    Ok(Held {
+        inside: if itself.is_some() {
+            Vec::new()
         } else {
-            Verdict::Other(itself.path.clone())
-        });
-    }
-    let inside: Vec<String> = remote::matching(&identity, &found.repos)
-        .into_iter()
-        .map(|copy| copy.path.clone())
-        .collect();
-    Ok(if inside.is_empty() {
-        Verdict::Nothing {
-            others: found.repos.len(),
-        }
-    } else {
-        Verdict::Inside(inside)
+            found.repos
+        },
+        itself,
     })
 }
 
-/// The copies of `repo` on `machine`, the likeliest main one first: in a
+/// The copies of `wanted` on `machine`, the likeliest main one first: in a
 /// folder of the same name, then the shortest path; and the folders looked
 /// through.
 pub(crate) fn find_copies(
-    repo: &Path,
+    wanted: &Wanted,
     machine: &Machine,
     force: bool,
 ) -> machine::Result<(Vec<String>, Vec<String>)> {
     let found = remote::find_repos_cached(machine, force)?;
-    let identity = remote::identity(repo)?;
-    let name = crate::app::display_name(repo);
+    let identity = wanted.identity()?;
+    let name = crate::app::display_name(&wanted.key);
     let mut copies: Vec<String> = remote::matching(&identity, &found.repos)
         .into_iter()
         .map(|copy| copy.path.clone())
@@ -965,6 +1073,12 @@ fn apply(
             if let Some(copies) = searched {
                 store.set_machine_copies(id, repo, copies);
             }
+            if let Ok(read) = &result
+                && let Some(identity) = read.identity.clone()
+                && store.projects.contains(repo)
+            {
+                store.remote_identity.insert(repo.clone(), identity);
+            }
             // For the New Tab page, which never asks a machine.
             if store.machine(id).is_some() {
                 match &result {
@@ -988,34 +1102,7 @@ fn apply(
             }
         });
     }
-    let reach = match &result {
-        Err(err) if err.kind == ErrorKind::Offline => Reach::Offline,
-        Err(err)
-            if matches!(
-                err.kind,
-                ErrorKind::Auth | ErrorKind::HostKey | ErrorKind::GitMissing
-            ) =>
-        {
-            Reach::Failed(err.clone())
-        }
-        _ => Reach::Online,
-    };
-    ws.shell.machine_offline_at.with(|all| match &reach {
-        Reach::Offline => {
-            all.insert(id.clone(), now);
-        }
-        _ => {
-            all.remove(id);
-        }
-    });
-    if state
-        .reach
-        .with_untracked(|all| all.get(id) != Some(&reach))
-    {
-        state.reach.update(|all| {
-            all.insert(id.clone(), reach);
-        });
-    }
+    note_reach(ws.shell, id, result.as_ref().err());
     state.known.update(|known| {
         let entry = known.entry(key.clone()).or_default();
         entry.tried_at = Some(now);
@@ -1056,6 +1143,32 @@ fn apply(
             Err(_) => {}
         }
     });
+}
+
+/// Notes how machine `id` answered, for every tab: `err` is why a call to
+/// it failed, if it did.
+pub fn note_reach(shell: Shell, id: &str, err: Option<&MachineError>) {
+    let reach = match err {
+        Some(err) if err.kind == ErrorKind::Offline => Reach::Offline,
+        Some(err) if concerns_machine(err) => Reach::Failed(err.clone()),
+        _ => Reach::Online,
+    };
+    shell.machine_offline_at.with(|all| match &reach {
+        Reach::Offline => {
+            all.insert(id.to_string(), machine::now());
+        }
+        _ => {
+            all.remove(id);
+        }
+    });
+    if shell
+        .machine_reach
+        .with_untracked(|all| all.get(id) != Some(&reach))
+    {
+        shell.machine_reach.update(|all| {
+            all.insert(id.to_string(), reach);
+        });
+    }
 }
 
 /// Whether `err` concerns the whole machine, not one copy.
@@ -1175,7 +1288,7 @@ pub fn recount(ws: Ws, repos: Vec<PathBuf>) {
 /// Shows copy `copy` of machine `id`, one of those found, in place of the
 /// one shown, remembered as the user's choice, and reads it.
 pub fn pick_copy(ws: Ws, id: &str, copy: String) {
-    let Some(repo) = untracked(|| ws.local_active()) else {
+    let Some(repo) = untracked(|| ws.anchor()) else {
         return;
     };
     choose_copy(ws, id, &repo.path, copy);
@@ -1201,9 +1314,17 @@ pub fn choose_copy(ws: Ws, id: &str, repo: &Path, copy: String) {
             }
         });
         if tab.active_machine.get_untracked().as_deref() == Some(id)
-            && untracked(|| tab.local_active()).is_some_and(|local| local.path == repo)
+            && untracked(|| tab.anchor()).is_some_and(|shown| shown.path == repo)
         {
-            tab.set_remote_copy(copy.clone());
+            let shown = tab
+                .remote_copy
+                .with_untracked(|all| all.get(&(id.to_string(), repo.to_path_buf())).cloned());
+            if shown.as_ref() == Some(&copy) {
+                // There again, perhaps, after it was gone.
+                tab.refresh_remote(false);
+            } else {
+                tab.set_remote_copy(copy.clone());
+            }
         }
     }
     probe_machine_in(ws, repo, id, How::FORCED);
@@ -1348,6 +1469,10 @@ pub async fn save_machine(
         });
     }
     if moved || refolded {
+        // The New Tab page looks through it again.
+        shell.listings.update(|all| {
+            all.remove(&id);
+        });
         for tab in shell.workspaces() {
             tab.machines.known.update(|known| {
                 for ((_, of), entry) in known.iter_mut() {
@@ -1959,27 +2084,48 @@ pub fn retry(ws: Ws, id: &str, git: Option<String>) {
         });
     }
     probe_machine(ws, id, How::FORCED);
+    if ws.active_machine.get_untracked().as_deref() == Some(id) {
+        ws.refresh_remote(false);
+    }
 }
 
 /// Forgets machine `id` once the user confirms, with the commits fetched
-/// from it into the open projects' repositories.
-pub fn remove(ws: Ws, id: String) {
-    let Some(machine) = machine_of(ws.shell, &id) else {
+/// from it into the open projects' repositories. The projects that are
+/// only on it leave the list, which the user is told first.
+pub fn remove(shell: Shell, id: String) {
+    let Some(machine) = machine_of(shell, &id) else {
         return;
     };
-    let shell = ws.shell;
     shell.task(async move {
+        let only_there = shell.read_store(|store| store.projects_on(&id));
+        let mut detail = format!(
+            "RevDelta forgets {} and deletes the commits it fetched from it. Nothing on {} changes.",
+            machine.name, machine.name
+        );
+        if !only_there.is_empty() {
+            let names: Vec<String> = only_there
+                .iter()
+                .map(|project| crate::app::display_name(project))
+                .collect();
+            detail.push_str(&format!(
+                "\n\n{} only there, and {} your projects: {}.",
+                if names.len() == 1 {
+                    "This project is"
+                } else {
+                    "These projects are"
+                },
+                if names.len() == 1 { "leaves" } else { "leave" },
+                names.join(", ")
+            ));
+        }
         let asked = confirm(
             format!("Remove {}?", machine.name),
-            format!(
-                "RevDelta forgets {} and deletes the commits it fetched from it. Nothing on {} changes.",
-                machine.name, machine.name
-            ),
+            detail,
             "Remove Machine",
             true,
         )
         .await;
-        if !asked {
+        if !asked || !shell.close_projects(&only_there).await {
             return;
         }
         let mut repos: HashSet<PathBuf> = shell.read_store(|store| {
@@ -2009,6 +2155,7 @@ pub fn remove(ws: Ws, id: String) {
         shell.machine_reach.update(|reach| {
             reach.remove(&id);
         });
+        shell.forget_listing(&id);
         for tab in shell.workspaces() {
             if tab.active_machine.get_untracked().as_deref() == Some(id.as_str()) {
                 tab.set_active_machine(None, None);
@@ -2029,9 +2176,7 @@ pub fn remove(ws: Ws, id: String) {
             }
         }
         // In the tab that shows now: the one asked from may be closed.
-        if let Some(shown) = shell.current() {
-            shown.toasts.push(format!("Removed {}", machine.name));
-        }
+        shell.toast(format!("Removed {}", machine.name));
     });
 }
 
@@ -2621,21 +2766,27 @@ pub fn bar_button(ws: Ws) -> AnyElement {
 }
 
 fn menu_entries(ws: Ws) -> Vec<Entry> {
-    let local_repo = ws.local_active();
+    let local_repo = ws.anchor();
     let active_id = ws.active_machine.get();
-    let local_detail = local_repo.as_ref().map(|repo| {
-        let mut parts = vec![super::repos::branch_name(repo)];
-        let changed = repo.status.entries.len();
-        if changed > 0 {
-            parts.push(format!("{changed} changed"));
-        }
-        parts.join(" · ")
-    });
+    let not_here = ws.home().is_some();
+    let local_detail = if not_here {
+        Some("no copy".to_string())
+    } else {
+        ws.local_active().map(|repo| {
+            let mut parts = vec![super::repos::branch_name(&repo)];
+            let changed = repo.status.entries.len();
+            if changed > 0 {
+                parts.push(format!("{changed} changed"));
+            }
+            parts.join(" · ")
+        })
+    };
     let mut entries = vec![
         Entry::Label("Switch Machine".into()),
         item("This Machine", move || ws.set_active_machine(None, None))
             .icon(Icon::HardDrive)
             .checked(active_id.is_none())
+            .disabled(not_here)
             .id("machine-menu-local")
             .detail(move || {
                 let label = local_detail.clone().unwrap_or_default();

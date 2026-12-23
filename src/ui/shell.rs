@@ -11,11 +11,14 @@ use std::time::Duration;
 use nsh_core::element::create_root;
 use nsh_core::prelude::*;
 
-use super::kit::confirm;
-use super::state::Ws;
+use super::kit::{Toasts, confirm};
+use super::remote_repos::Listing;
+use super::state::{Dialog, Ws};
 use crate::app::display_name;
 use crate::discover::discover_home;
 use crate::machine::Machine;
+use crate::machine::remote::Identity;
+use crate::project::{self, RemoteProject};
 use crate::store::{Appearance, Store, Waiting};
 
 /// A tab: a project, or the New Tab page.
@@ -75,6 +78,15 @@ pub struct Shell {
     pub machine_offline_at: Stored<HashMap<String, i64>>,
     /// The window has the keyboard's focus: the user is at it.
     pub focused: Signal<bool>,
+    /// The machine (by id) whose repositories the New Tab page lists; this
+    /// one when none.
+    pub source: Signal<Option<String>>,
+    /// The repositories found on each machine (by id) the user picked there.
+    pub listings: Signal<HashMap<String, Listing>>,
+    /// The dialog over the New Tab page, which is no project's.
+    pub dialog: Signal<Option<Dialog>>,
+    /// And its toasts.
+    pub toasts: Toasts,
 }
 
 impl Shell {
@@ -86,9 +98,11 @@ impl Shell {
         home: Option<PathBuf>,
         watch: bool,
     ) -> Self {
-        let store = store_path.as_deref().map(Store::load).unwrap_or_default();
+        let mut store = store_path.as_deref().map(Store::load).unwrap_or_default();
+        store.drop_unreachable();
         let mut tabs = store.tabs_to_restore();
-        tabs.retain(|path| path.is_dir());
+        // One on another machine comes back whether that is on or not.
+        tabs.retain(|path| project::is_remote(path) || path.is_dir());
         let open = open.filter(|path| path.is_dir());
         let show = open.clone().or_else(|| store.last_project.clone());
         let shell = Self {
@@ -100,6 +114,10 @@ impl Shell {
             machine_reach: signal(HashMap::new()),
             machine_offline_at: stored(HashMap::new()),
             focused: signal(true),
+            source: signal(None),
+            listings: signal(HashMap::new()),
+            dialog: signal(None),
+            toasts: Toasts::new(),
             appearance: signal(store.appearance),
             soft_wrap: signal(store.soft_wrap),
             line_age: signal(store.line_age),
@@ -366,8 +384,66 @@ impl Shell {
             .with_untracked(|pages| pages.iter().filter_map(|page| page.ws).collect())
     }
 
-    /// Asks for a folder and opens it as a project.
+    /// Adds the repository at `project`, on another machine, whose copies
+    /// `identity` tells, and shows it.
+    pub fn open_remote(self, project: &RemoteProject, identity: Identity) {
+        let mut address = PathBuf::new();
+        self.update_store(|store| address = store.remember_remote(project, identity));
+        self.open(address);
+    }
+
+    /// Shows `project` with `repo` selected as machine `id` has it, at
+    /// `copy` there.
+    pub fn open_copy(self, project: PathBuf, repo: PathBuf, id: &str, copy: String) {
+        // Picked by hand: it is the one shown from now on, unless it is
+        // already.
+        let shown = self.read_store(|store| {
+            store
+                .machine_copies(id, &repo)
+                .is_some_and(|copies| copies.first() == Some(&copy))
+        });
+        if !shown {
+            self.update_store(|store| store.set_chosen_copy(id, &repo, Some(copy.clone())));
+        }
+        self.open(project);
+        if let Some(ws) = self.current() {
+            // Before its repositories are read, the selection waits for them.
+            if ws.home().is_none() {
+                ws.set_active_repo(repo);
+            }
+            ws.set_active_machine(Some(id.to_string()), Some(copy));
+        }
+    }
+
+    /// Says `message` in the tab that shows.
+    pub fn toast(self, message: impl Into<SharedString>) {
+        self.current()
+            .map_or(self.toasts, |ws| ws.toasts)
+            .push(message);
+    }
+
+    /// Forgets what was found on machine `id`, which was removed.
+    pub fn forget_listing(self, id: &str) {
+        if self
+            .source
+            .with_untracked(|source| source.as_deref() == Some(id))
+        {
+            self.source.set(None);
+        }
+        self.listings.update(|all| {
+            all.remove(id);
+        });
+    }
+
+    /// Asks for a folder and opens it as a project: here, or on the machine
+    /// the New Tab page that shows lists.
     pub fn add_project(self) {
+        if self.current().is_none()
+            && let Some(id) = self.source.get_untracked()
+        {
+            self.dialog.set(Some(Dialog::BrowseMachine { id }));
+            return;
+        }
         self.task(async move {
             let dialog = nsh_core::file_dialog::OpenDialog::folders()
                 .title("Add Project")
@@ -475,6 +551,31 @@ impl Shell {
                 }
             }
         });
+    }
+
+    /// Closes the tabs of `projects`, once every one's unsaved edits are
+    /// settled. False when the user kept one: none is closed then.
+    pub async fn close_projects(self, projects: &[PathBuf]) -> bool {
+        let pages: Vec<Page> = self.pages.with_untracked(|pages| {
+            pages
+                .iter()
+                .filter(|page| {
+                    page.project
+                        .as_ref()
+                        .is_some_and(|project| projects.contains(project))
+                })
+                .cloned()
+                .collect()
+        });
+        for page in &pages {
+            if !self.may_close(page).await {
+                return false;
+            }
+        }
+        for page in pages {
+            self.drop_page(page.id);
+        }
+        true
     }
 
     /// Forgets `project` and closes its tab.

@@ -15,6 +15,7 @@ pub mod github;
 pub mod machine;
 pub mod media;
 pub mod pdf;
+pub mod project;
 pub mod search;
 pub mod store;
 pub mod terminal;

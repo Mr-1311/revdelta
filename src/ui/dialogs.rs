@@ -2,15 +2,17 @@
 //! renaming one, and creating a GitHub repository to push to. Also the
 //! title bar's menu of remotes, which opens them.
 
+use std::future::Future;
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, Size, Toggled as _, Tone, btn, c, checkbox_row, dropdown, field, icon, item, line,
-    modal, sub,
+    Entry, Size, Toasts, Toggled as _, Tone, btn, c, checkbox_row, dropdown, field, icon, item,
+    line, modal, sub,
 };
+use super::shell::Shell;
 use super::state::{Dialog, RemoteFormKind, Ws};
 use super::workspace::menu_button;
 use crate::app::display_name;
@@ -19,11 +21,51 @@ use crate::github::{self, Cli, License, NewRepo};
 
 const DIALOG_WIDTH: f32 = 520.0;
 
+/// What a dialog shows over: a project's tab, or the New Tab page, where
+/// only those about machines do.
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub shell: Shell,
+    /// The project's state; none over the New Tab page.
+    pub ws: Option<Ws>,
+    pub dialog: Signal<Option<Dialog>>,
+    pub toasts: Toasts,
+}
+
+impl Host {
+    pub fn tab(ws: Ws) -> Self {
+        Self {
+            shell: ws.shell,
+            ws: Some(ws),
+            dialog: ws.dialog,
+            toasts: ws.toasts,
+        }
+    }
+
+    pub fn window(shell: Shell) -> Self {
+        Self {
+            shell,
+            ws: None,
+            dialog: shell.dialog,
+            toasts: shell.toasts,
+        }
+    }
+
+    /// Runs `future` as a task of what the dialog is over.
+    pub fn task(self, future: impl Future<Output = ()> + 'static) {
+        match self.ws {
+            Some(ws) => ws.task(future),
+            None => self.shell.task(future),
+        }
+    }
+}
+
 /// The dialog shown over the window, if any.
-pub fn overlay(ws: Ws) -> AnyElement {
+pub fn overlay(host: Host) -> AnyElement {
+    use super::copy_chooser::{self, Purpose};
     dynamic(move || {
-        let dialog = ws.dialog.get()?;
-        let close = move || ws.dialog.set(None);
+        let dialog = host.dialog.get()?;
+        let close = move || host.dialog.set(None);
         // Machines are added whatever the project holds.
         if let Dialog::AddMachine {
             name,
@@ -36,13 +78,13 @@ pub fn overlay(ws: Ws) -> AnyElement {
                     "Add Machine",
                     DIALOG_WIDTH,
                     close,
-                    machine_form(ws, name, target, error, None),
+                    machine_form(host, name, target, error, None),
                 )
                 .into_element(),
             );
         }
         if let Dialog::EditMachine { id, folders_first } = dialog {
-            let machine = super::machines::machine_of(ws.shell, &id)?;
+            let machine = super::machines::machine_of(host.shell, &id)?;
             let title = format!("Edit {}", machine.name);
             return Some(
                 modal(
@@ -50,7 +92,7 @@ pub fn overlay(ws: Ws) -> AnyElement {
                     DIALOG_WIDTH,
                     close,
                     machine_form(
-                        ws,
+                        host,
                         machine.name.clone(),
                         machine.target.clone(),
                         None,
@@ -64,8 +106,20 @@ pub fn overlay(ws: Ws) -> AnyElement {
                 .into_element(),
             );
         }
+        if let Dialog::BrowseMachine { id } = dialog {
+            let machine = super::machines::machine_of(host.shell, &id)?;
+            return Some(
+                modal(
+                    format!("Add a Project from {}", machine.name),
+                    DIALOG_WIDTH,
+                    close,
+                    copy_chooser::form(host, machine, Purpose::Project),
+                )
+                .into_element(),
+            );
+        }
         if let Dialog::ChooseCopy { id, repo } = dialog {
-            let machine = super::machines::machine_of(ws.shell, &id)?;
+            let machine = super::machines::machine_of(host.shell, &id)?;
             let title = format!(
                 "Choose {}'s Folder on {}",
                 display_name(&repo),
@@ -76,23 +130,24 @@ pub fn overlay(ws: Ws) -> AnyElement {
                     title,
                     DIALOG_WIDTH,
                     close,
-                    super::copy_chooser::form(ws, machine, repo),
+                    copy_chooser::form(host, machine, Purpose::Copy(repo)),
                 )
                 .into_element(),
             );
         }
         if let Dialog::MachineAccess { id } = dialog {
-            let machine = super::machines::machine_of(ws.shell, &id)?;
+            let machine = super::machines::machine_of(host.shell, &id)?;
             return Some(
                 modal(
                     format!("Set Up Access to {}", machine.name),
                     DIALOG_WIDTH,
                     close,
-                    access_form(ws, machine),
+                    access_form(host, machine),
                 )
                 .into_element(),
             );
         }
+        let ws = host.ws?;
         let repo = untracked(|| ws.active())?;
         Some(match dialog {
             Dialog::Remote(kind) => {
@@ -129,7 +184,8 @@ pub fn overlay(ws: Ws) -> AnyElement {
             Dialog::AddMachine { .. }
             | Dialog::MachineAccess { .. }
             | Dialog::EditMachine { .. }
-            | Dialog::ChooseCopy { .. } => return None,
+            | Dialog::ChooseCopy { .. }
+            | Dialog::BrowseMachine { .. } => return None,
             Dialog::Github => {
                 let taken = ws.active_remote_names();
                 modal(
@@ -540,7 +596,7 @@ struct Editing {
 /// connected to before it is kept, so a wrong one or a missing key shows
 /// here.
 fn machine_form(
-    ws: Ws,
+    host: Host,
     name: String,
     target: String,
     failed: Option<crate::machine::MachineError>,
@@ -550,9 +606,9 @@ fn machine_form(
     use super::machines::{join_target, split_target, this_user};
     use crate::machine::{ErrorKind, Machine, MachineError};
     let typed_target = !target.is_empty();
-    let (user, host) = split_target(&target);
+    let (user, address) = split_target(&target);
     let name = signal(name);
-    let host = signal(host);
+    let address = signal(address);
     let user = signal(user);
     let edited = editing.as_ref().map(|editing| editing.id.clone());
     let is_edit = edited.is_some();
@@ -580,14 +636,14 @@ fn machine_form(
         if busy.get_untracked() {
             return;
         }
-        if host.get_untracked().trim().is_empty() {
+        if address.get_untracked().trim().is_empty() {
             error.set(Some(
                 "Give the host: its name or address, or an alias from ~/.ssh/config.".into(),
             ));
             return;
         }
         let named = name.get_untracked();
-        let reached = join_target(&user.get_untracked(), &host.get_untracked());
+        let reached = join_target(&user.get_untracked(), &address.get_untracked());
         let folders: Vec<String> = roots
             .get_untracked()
             .split([',', '\n'])
@@ -598,10 +654,10 @@ fn machine_form(
         error.set(None);
         need.set(None);
         let edited = edited.clone();
-        ws.task(async move {
+        host.task(async move {
             let result = match edited {
                 Some(id) => super::machines::save_machine(
-                    ws.shell,
+                    host.shell,
                     id.clone(),
                     named.clone(),
                     reached.clone(),
@@ -610,7 +666,7 @@ fn machine_form(
                 .await
                 .map(|()| None),
                 None => super::machines::connect_and_add(
-                    ws.shell,
+                    host.shell,
                     named.clone(),
                     reached.clone(),
                     folders,
@@ -622,11 +678,16 @@ fn machine_form(
             match result {
                 Ok(added) => {
                     if open {
-                        ws.dialog.set(None);
+                        host.dialog.set(None);
                     }
-                    if let Some(id) = added {
-                        ws.set_tab(super::state::Tab::Machines);
-                        super::machines::added(ws, &id);
+                    match (added, host.ws) {
+                        (Some(id), Some(ws)) => {
+                            ws.set_tab(super::state::Tab::Machines);
+                            super::machines::added(ws, &id);
+                        }
+                        // On the New Tab page its repositories show next.
+                        (Some(id), None) => host.shell.source.set(Some(id)),
+                        (None, _) => {}
                     }
                 }
                 Err(err) if machine_access::offers(&err) => {
@@ -679,7 +740,7 @@ fn machine_form(
             }
             again();
         });
-        machine_access::panel(ws, target, err, edited_id.clone(), done)
+        machine_access::panel(host, target, err, edited_id.clone(), done)
     });
     let (on_name, on_host, on_user, on_roots, on_button) = (
         submit.clone(),
@@ -692,7 +753,7 @@ fn machine_form(
         .test_id("machine-name")
         .label("Name")
         .on_submit(move |_: &str| on_name());
-    let host_field = field(host, "mac.local")
+    let host_field = field(address, "mac.local")
         .test_id("machine-host")
         .label("Host")
         .on_submit(move |_: &str| on_host());
@@ -768,7 +829,7 @@ fn machine_form(
         .child(asked)
         .child(error_line(error))
         .child(buttons(
-            move || ws.dialog.set(None),
+            move || host.dialog.set(None),
             action,
             busy,
             || false,
@@ -778,15 +839,15 @@ fn machine_form(
 
 /// Gets RevDelta into `machine`, added already, which refused it: what
 /// it asks of the user, then connecting again.
-fn access_form(ws: Ws, machine: crate::machine::Machine) -> AnyElement {
+fn access_form(host: Host, machine: crate::machine::Machine) -> AnyElement {
     use super::machines::Reach;
     let id = machine.id.clone();
     dynamic(move || {
-        let failed = match super::machines::reach(ws, &id) {
+        let failed = match super::machines::reach_of(host.shell, &id) {
             Some(Reach::Failed(err)) if super::machine_access::offers(&err) => Some(err),
             _ => None,
         };
-        let close = move || ws.dialog.set(None);
+        let close = move || host.dialog.set(None);
         let Some(err) = failed else {
             // Connected meanwhile, or failing for another reason, which
             // the Machines tab shows.
@@ -810,14 +871,17 @@ fn access_form(ws: Ws, machine: crate::machine::Machine) -> AnyElement {
         };
         let retried = id.clone();
         let done: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
-            ws.dialog.set(None);
-            super::machines::retry(ws, &retried, None);
+            host.dialog.set(None);
+            match host.ws {
+                Some(ws) => super::machines::retry(ws, &retried, None),
+                None => super::remote_repos::list(host.shell, &retried, true),
+            }
         });
         Some(
             view()
                 .gap_3()
                 .child(super::machine_access::panel(
-                    ws,
+                    host,
                     machine.target.clone(),
                     err,
                     Some(id.clone()),

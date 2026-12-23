@@ -25,6 +25,7 @@ mod menu_bar;
 pub mod new_tab;
 pub mod pdf_view;
 pub mod preview;
+pub mod remote_repos;
 pub mod repos;
 pub mod search_panel;
 pub mod shell;

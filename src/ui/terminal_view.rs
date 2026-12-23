@@ -74,7 +74,7 @@ impl SessionKey {
         self
     }
 
-    /// The first shell here, which can't be closed.
+    /// The first shell here.
     fn is_first_here(&self) -> bool {
         *self == Self::LOCAL
     }
@@ -99,12 +99,25 @@ pub struct Opened {
     pub dir: Option<String>,
 }
 
+impl Opened {
+    /// The first shell here.
+    pub fn here() -> Self {
+        Self {
+            key: SessionKey::LOCAL,
+            dir: None,
+        }
+    }
+}
+
 /// The drawer's sessions, part of a project's [`Ws`]: each tab has its own.
 #[derive(Clone, Copy)]
 pub struct TerminalState {
-    /// The sessions, in the order their tabs show: the first shell here,
-    /// then the others in the order they were opened.
+    /// The sessions, in the order their tabs show: the first shell here (on
+    /// the project's machine, when it is only there), then the others in the
+    /// order they were opened.
     pub opened: Signal<Vec<Opened>>,
+    /// The one that is always there, and can't be closed.
+    first: Stored<SessionKey>,
     /// The session the drawer shows.
     pub shown: Signal<SessionKey>,
     /// The sessions made, so one can be found by its key.
@@ -115,16 +128,19 @@ pub struct TerminalState {
 }
 
 impl TerminalState {
-    pub fn new() -> Self {
+    pub fn new(first: Opened) -> Self {
         Self {
-            opened: signal(vec![Opened {
-                key: SessionKey::LOCAL,
-                dir: None,
-            }]),
-            shown: signal(SessionKey::LOCAL),
+            first: stored(first.key.clone()),
+            shown: signal(first.key.clone()),
+            opened: signal(vec![first]),
             live: stored(Vec::new()),
             made: signal(0),
         }
+    }
+
+    /// Whether session `key` is the one that can't be closed.
+    fn is_first(self, key: &SessionKey) -> bool {
+        self.first.with(|first| first == key)
     }
 
     fn session(self, key: &SessionKey) -> Option<Session> {
@@ -202,12 +218,6 @@ impl TerminalState {
 pub fn release_keyboard(ws: Ws) {
     if ws.terminal.has_keyboard() {
         dismiss_keyboard();
-    }
-}
-
-impl Default for TerminalState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -292,12 +302,12 @@ pub fn new_on_active_machine(ws: Ws) {
 }
 
 /// Closes session `key`, which hangs its program up; the tab before it
-/// shows in its place. The first shell here stays.
+/// shows in its place. The first one stays.
 pub fn close(ws: Ws, key: &SessionKey) {
-    if key.is_first_here() {
+    let state = ws.terminal;
+    if state.is_first(key) {
         return;
     }
-    let state = ws.terminal;
     if let Some(session) = state.session(key) {
         // Hung up while the session is whole, and the keyboard taken from
         // it before its view goes.
@@ -311,7 +321,9 @@ pub fn close(ws: Ws, key: &SessionKey) {
             let at = all.iter().position(|opened| opened.key == *key)?;
             all[..at].last().map(|opened| opened.key.clone())
         });
-        state.shown.set(before.unwrap_or(SessionKey::LOCAL));
+        state
+            .shown
+            .set(before.unwrap_or_else(|| state.first.with(|first| first.clone())));
     }
     state
         .opened
@@ -336,7 +348,7 @@ fn show(ws: Ws, key: &SessionKey) {
 /// Where machine `id` has its copy of the selected repository: the one
 /// selected in the top bar or the Machines tab, else the first one found.
 fn copy_of(ws: Ws, id: &str) -> Option<String> {
-    let repo = untracked(|| ws.local_active())?.path;
+    let repo = ws.anchor_untracked()?.path;
     ws.remote_copy
         .with_untracked(|map| map.get(&(id.to_string(), repo.clone())).cloned())
         .or_else(|| untracked(|| machines::known(ws, &repo, id).copy))
@@ -991,14 +1003,17 @@ fn new_entries(ws: Ws) -> Vec<Entry> {
         .map(|repo| display_name(&repo.path))
         .or_else(|| ws.project.get_untracked().map(|dir| display_name(&dir)))
         .unwrap_or_default();
-    let mut entries = vec![
-        Entry::Label("New Terminal".into()),
-        item("This Machine", move || new_session(ws, None, None))
-            .icon(Icon::HardDrive)
-            .id("terminal-new-local")
-            .detail(move || detail(here.clone())),
-        Entry::Separator,
-    ];
+    let mut entries = vec![Entry::Label("New Terminal".into())];
+    // A project that is only on another machine has no folder here.
+    if ws.home().is_none() {
+        entries.push(
+            item("This Machine", move || new_session(ws, None, None))
+                .icon(Icon::HardDrive)
+                .id("terminal-new-local")
+                .detail(move || detail(here.clone())),
+        );
+        entries.push(Entry::Separator);
+    }
     for machine in ws.shell.machines.get_untracked() {
         let id = machine.id.clone();
         let dir = copy_of(ws, &id);
@@ -1139,6 +1154,7 @@ fn local_tab(ws: Ws, key: SessionKey, here: String) -> AnyElement {
 /// its ssh ended.
 fn remote_tab(ws: Ws, key: SessionKey, id: String) -> AnyElement {
     let state = ws.terminal;
+    let first = state.is_first(&key);
     let machine = machines::machine_of(ws.shell, &id);
     let name = machine
         .as_ref()
@@ -1197,7 +1213,7 @@ fn remote_tab(ws: Ws, key: SessionKey, id: String) -> AnyElement {
         );
     super::kit::tip_live(
         tab(ws, key.clone())
-            .pr(px(3.0))
+            .pr(px(if first { 8.0 } else { 3.0 }))
             .label(format!("Terminal on {numbered}"))
             .test_id(&format!("terminal-tab-{}", key.slug()))
             .style_when(ended, |s| s.opacity(0.6))
@@ -1205,7 +1221,7 @@ fn remote_tab(ws: Ws, key: SessionKey, id: String) -> AnyElement {
             .child(pill)
             .child(dot())
             .child(line(folder).text_xs().text_color(c("foreground")))
-            .child(close_button(ws, key, what)),
+            .child((!first).then(|| close_button(ws, key, what))),
         hint,
         Placement::Top,
     )

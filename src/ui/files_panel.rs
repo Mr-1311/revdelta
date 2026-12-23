@@ -64,11 +64,17 @@ pub fn panel(ws: Ws) -> AnyElement {
             }
             return empty_state(
                 Icon::Folder,
-                format!("No copy on {name}"),
-                Some(
-                    "Switch back to This Machine or choose another machine from the top bar."
-                        .into(),
-                ),
+                if ws.home().is_some() {
+                    format!("Can't show {name}'s files")
+                } else {
+                    format!("No copy on {name}")
+                },
+                Some(if ws.home().is_some() {
+                    "Try again from the banner above, or choose another machine from the top bar."
+                        .into()
+                } else {
+                    "Switch back to This Machine or choose another machine from the top bar.".into()
+                }),
             )
             .into_element();
         }

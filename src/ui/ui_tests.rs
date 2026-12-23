@@ -5343,3 +5343,412 @@ fn an_added_machine_is_edited_in_place_and_looks_in_its_new_folders() {
     ui.app.wait_for("text:/offline/").unwrap();
     assert_eq!(Store::load(&ui.store).machines[0].target, "shim-host");
 }
+
+// --- Projects only on another machine ----------------------------------------
+
+/// Opens a window with no project, on `store`: the New Tab page shows, and
+/// nothing is found here.
+#[cfg(unix)]
+fn start_with(store: Store) -> Ui {
+    let config = tempfile::tempdir().unwrap();
+    store.save(&config.path().join("projects.json")).unwrap();
+    let home = config.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    start(None, config, Some(&home))
+}
+
+#[cfg(unix)]
+fn with_machines(machines: Vec<crate::machine::Machine>) -> Store {
+    Store {
+        machines,
+        ..Store::default()
+    }
+}
+
+/// The address of the project at `path` on machine `id`.
+#[cfg(unix)]
+fn address(id: &str, path: &Path) -> PathBuf {
+    crate::project::RemoteProject::new(id, path.to_str().unwrap()).address()
+}
+
+/// A store with the repository at `copy` added from `machine`, its tab
+/// open, as an earlier run left it.
+#[cfg(unix)]
+fn added_from(machine: crate::machine::Machine, copy: &Path) -> Store {
+    let project = address(&machine.id, copy);
+    Store {
+        projects: vec![project.clone()],
+        open_tabs: vec![project.clone()],
+        last_project: Some(project),
+        ..with_machines(vec![machine])
+    }
+}
+
+#[cfg(unix)]
+fn until_shown_there(ui: &mut Ui) {
+    ui.until("the machine's copy shows", |ws| ws.active().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_only_on_a_machine_is_added_and_worked_on_like_any_other() {
+    use super::terminal_view::SessionKey;
+    let (_dir, _root, copy, machine) = machine_and_copy();
+    write(&copy, "a.txt", "an unlikely word\n");
+    commit_all(&copy, "made there");
+    write(&copy, "dirty.txt", "dirty\n");
+    // Its worktrees are listed with it, not as projects.
+    let linked = copy.parent().unwrap().join("app-linked");
+    git::run(
+        &copy,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut ui = start_with(with_machines(vec![machine]));
+
+    // Nothing is asked of the machine until it is picked.
+    ui.app.wait_for("text:No new repositories").unwrap();
+    assert!(ui.shell(|shell| shell.listings.with_untracked(|all| all.is_empty())));
+    ui.press("id:source-shim");
+    ui.app.wait_for("text:Found on Shim").unwrap();
+    ui.app.wait_for("id:found-app").unwrap();
+    assert_eq!(ui.app.screen().count("id:found-app-linked").unwrap(), 0);
+    ui.type_into("id:new-tab-filter", "nothing like it");
+    ui.app.wait_for("text:No repositories").unwrap();
+    ui.app.clear("id:new-tab-filter").unwrap();
+
+    ui.press("id:found-app");
+    let project = address("shim", &copy);
+    until_shown_there(&mut ui);
+    assert_eq!(ui.tabs(), [Some(project.clone())]);
+    let store = Store::load(&ui.store);
+    assert_eq!(store.projects, std::slice::from_ref(&project));
+    assert!(!store.remote_identity[&project].roots.is_empty());
+
+    // Its changes, committed there.
+    ui.press("text:Stage All");
+    ui.until("staged there", |ws| {
+        ws.active()
+            .is_some_and(|repo| repo.status.entries.iter().all(|e| e.staged.is_some()))
+    });
+    ui.type_into("id:commit-message", "Committed from here");
+    ui.ws(|ws| ws.commit());
+    ui.until("committed", |ws| {
+        ws.active()
+            .is_some_and(|repo| repo.status.entries.is_empty())
+    });
+    assert_eq!(last_subject(&copy), "Committed from here");
+
+    ui.press("id:tab-history");
+    ui.until("its history shows", |ws| {
+        ws.history
+            .with(|h| h.iter().any(|commit| commit.subject == "made there"))
+    });
+    ui.press("id:tab-files");
+    ui.press("id:tree-a.txt");
+    ui.until("its file opens", |ws| {
+        ws.editing.with(|editing| {
+            editing
+                .as_ref()
+                .is_some_and(|editing| editing.saved == "an unlikely word\n")
+        })
+    });
+    ui.press("id:tab-search");
+    ui.type_into("id:search-field", "unlikely word");
+    ui.until("its text is found", |ws| {
+        ws.search
+            .results
+            .with(|results| results.files.iter().any(|file| file.rel == "a.txt"))
+    });
+    ui.press("id:tab-worktrees");
+    ui.until("its worktrees are listed", |ws| {
+        ws.active().is_some_and(|repo| repo.worktrees.len() == 2)
+    });
+
+    // This machine has no copy to switch to, nor to pull into.
+    ui.ws(|ws| ws.set_active_machine(None, None));
+    ui.press("id:tab-machines");
+    ui.app.wait_for("id:machine-tree").unwrap();
+    assert_eq!(ui.app.screen().count("id:machine-pull").unwrap(), 0);
+    assert_eq!(ui.app.screen().count("id:machine-versus").unwrap(), 0);
+    assert_eq!(
+        ui.ws(|ws| ws.active_machine.get_untracked()).as_deref(),
+        Some("shim")
+    );
+
+    // Its terminal is there too, and there is no other to go back to.
+    ui.press("label:Terminal");
+    ui.until("the terminal runs there", |ws| {
+        ws.terminal.running(&SessionKey::on("shim"))
+    });
+    assert_eq!(ui.app.screen().count("id:terminal-close-shim").unwrap(), 0);
+    assert_eq!(ui.app.screen().count("id:terminal-tab-local").unwrap(), 0);
+    ui.type_into("label:Terminal input on Shim", "pwd; echo in$((1+1))");
+    ui.key("enter");
+    until_terminal_shows(&mut ui, SessionKey::on("shim"), "in2");
+    let shown = ui.ws(|ws| super::terminal_view::text_of(ws, &SessionKey::on("shim")));
+    let flat: String = shown.split_whitespace().collect();
+    assert!(flat.contains(copy.to_str().unwrap()), "{shown}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_on_a_machine_comes_back_on_launch_and_waits_for_the_machine() {
+    let (_dir, _root, copy, machine) = machine_and_copy();
+    let (_here, here) = project();
+    let mut store = added_from(machine, &copy);
+    store.projects.push(here.clone());
+    store.open_tabs.push(here.clone());
+    store.last_project = Some(here.clone());
+    let mut ui = start_with(store);
+    ui.until("the project here loads", |ws| !ws.loading.get_untracked());
+    let there = address("shim", &copy);
+    assert_eq!(ui.tabs(), [Some(there.clone()), Some(here)]);
+    // Its tab does not show: the machine's copy was not read.
+    assert!(ui.shell(|shell| {
+        shell.workspaces()[0]
+            .remote_repos
+            .with_untracked(|repos| repos.is_empty())
+    }));
+    ui.key("ctrl+1");
+    until_shown_there(&mut ui);
+    // What tells its copies is learned again when the store lost it.
+    let deadline = Instant::now() + PATIENCE;
+    while Store::load(&ui.store)
+        .remote_identity
+        .get(&there)
+        .is_none_or(|identity| identity.roots.is_empty() || identity.urls.is_empty())
+    {
+        assert!(Instant::now() < deadline, "its identity was not learned");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Offline: the tab is there all the same, and says so.
+    crate::machine::testing::install_shim();
+    let down = crate::machine::Machine::new("Down", "offline-box", &[]);
+    let mut ui = start_with(added_from(down, Path::new("/srv/app")));
+    ui.app.wait_for("text:Down is offline").unwrap();
+    assert_eq!(ui.app.screen().count("id:remote-banner-local").unwrap(), 0);
+    assert_eq!(ui.tabs(), [Some(address("down", Path::new("/srv/app")))]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machines_copy_of_a_project_here_opens_as_that_project() {
+    let (_dir, root, copy, machine) = machine_and_copy();
+    let mut store = with_machines(vec![machine]);
+    store.projects = vec![root.clone()];
+    let mut ui = start_with(store);
+    ui.press("id:source-shim");
+    ui.app.wait_for("text:/^Copy of /").unwrap();
+    ui.press("id:found-app");
+    until_shown_there(&mut ui);
+    assert_eq!(ui.tabs(), [Some(root.clone())]);
+    let expected = copy.clone();
+    ui.until("it shows the machine's copy", move |ws| {
+        ws.active().is_some_and(|repo| repo.path == expected)
+    });
+    assert_eq!(Store::load(&ui.store).projects, std::slice::from_ref(&root));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_the_search_misses_is_added_by_its_folder() {
+    let (dir, _root, copy, machine) = machine_that_misses_the_copy();
+    let nothing = dir.path().canonicalize().unwrap().join("empty");
+    let mut ui = start_with(with_machines(vec![machine]));
+    ui.press("id:source-shim");
+    ui.app.wait_for("text:No repositories found").unwrap();
+    ui.app.wait_for("id:source-folders").unwrap();
+    // ⌘O and Browse go to the machine that is picked.
+    ui.press("id:new-tab-browse");
+    ui.app.wait_for("text:Add a Project from Shim").unwrap();
+    retype(&mut ui, "id:copy-path", &nothing.display().to_string());
+    ui.press("id:copy-use");
+    ui.app
+        .wait_for("text:There's no git repository in this folder.")
+        .unwrap();
+    // A folder of repositories offers those in it.
+    let above = copy.parent().unwrap().display().to_string();
+    retype(&mut ui, "id:copy-path", &above);
+    ui.press("id:copy-use");
+    ui.press("id:copy-use-found");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs() != [Some(address("shim", &copy))] {
+        assert!(Instant::now() < deadline, "it was not added");
+    }
+    until_shown_there(&mut ui);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_whose_folder_moved_on_its_machine_is_found_again_or_chosen() {
+    let (_dir, _root, copy, machine) = machine_and_copy();
+    let gone = copy.with_file_name("was-here");
+    let mut store = added_from(machine, &gone);
+    let project = address("shim", &gone);
+    store.remote_identity.insert(
+        project.clone(),
+        crate::machine::remote::identity(&copy).unwrap(),
+    );
+    let mut ui = start_with(store);
+    ui.app.wait_for("id:remote-banner-choose").unwrap();
+    ui.press("text:Look Again");
+    until_shown_there(&mut ui);
+    let store = Store::load(&ui.store);
+    // The same project, at its new place from now on.
+    assert_eq!(store.projects, std::slice::from_ref(&project));
+    assert_eq!(store.chosen_copy("shim", &project), copy.to_str());
+
+    // Moved where no search looks: chosen by hand.
+    let away = copy.parent().unwrap().with_file_name("away");
+    std::fs::rename(&copy, &away).unwrap();
+    ui.ws(|ws| ws.refresh());
+    ui.press("id:remote-banner-choose");
+    retype(&mut ui, "id:copy-path", &away.display().to_string());
+    ui.press("id:copy-use");
+    let expected = away.clone();
+    ui.until("the folder chosen shows", move |ws| {
+        ws.remote_issue.with(Option::is_none)
+            && ws.active().is_some_and(|repo| repo.path == expected)
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_on_one_machine_shows_its_copy_on_another() {
+    let (dir, _root, copy, mac) = machine_and_copy();
+    let base = dir.path().canonicalize().unwrap();
+    let second = base.join("second");
+    std::fs::create_dir(&second).unwrap();
+    let theirs = second.join("app");
+    git::run(
+        &base,
+        &[
+            "clone",
+            "-q",
+            base.join("elsewhere/app").to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    write(&theirs, "theirs.txt", "x\n");
+    let mut pc = mac.clone();
+    pc.id = "pc".into();
+    pc.name = "PC".into();
+    pc.target = "pc-host".into();
+    pc.roots = vec![second.display().to_string()];
+    let mut store = added_from(mac, &copy);
+    store.machines.push(pc);
+    store.remote_identity.insert(
+        address("shim", &copy),
+        crate::machine::remote::identity(&copy).unwrap(),
+    );
+    let mut ui = start_with(store);
+    until_shown_there(&mut ui);
+    ui.press("id:machines-button");
+    ui.press("id:machine-menu-pc");
+    let expected = theirs.clone();
+    ui.until("the other machine's copy shows", move |ws| {
+        ws.active().is_some_and(|repo| repo.path == expected)
+    });
+    ui.press("id:tab-changes");
+    ui.app.wait_for("id:change-u-theirs.txt").unwrap();
+
+    // Its machine is where it goes back to once the other is removed.
+    ui.shell(|shell| super::machines::remove(shell, "pc".into()));
+    ui.answer_dialog("Remove Machine");
+    let expected = copy.clone();
+    ui.until("back where it is", move |ws| {
+        ws.active().is_some_and(|repo| repo.path == expected)
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_machine_says_which_projects_go_with_it() {
+    let (_dir, _root, copy, machine) = machine_and_copy();
+    let mut ui = start_with(added_from(machine, &copy));
+    until_shown_there(&mut ui);
+    ui.shell(|shell| {
+        shell.new_tab();
+        shell.source.set(Some("shim".into()));
+    });
+    // Once the page has settled: its field takes the keyboard as it shows,
+    // which closes a menu.
+    ui.app.wait_for("text:No new repositories").unwrap();
+    ui.app.wait_for("id:source-refresh").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    ui.app.answer_dialogs_myself();
+    ui.press("id:source-more");
+    ui.press("id:source-remove");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.app.pending_dialog().is_none() {
+        assert!(Instant::now() < deadline, "nothing was asked");
+        ui.app.next_change(Duration::from_millis(50)).unwrap();
+    }
+    let asked = format!("{:?}", ui.app.pending_dialog());
+    assert!(
+        asked.contains("only there") && asked.contains("app"),
+        "{asked}"
+    );
+    ui.answer_dialog("Remove Machine");
+    ui.app.wait_for_gone("id:source-shim", PATIENCE).unwrap();
+    assert_eq!(ui.tabs(), [None]);
+    let store = Store::load(&ui.store);
+    assert!(store.projects.is_empty() && store.machines.is_empty());
+    assert!(copy.join(".git").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_that_cannot_be_looked_through_says_what_to_do() {
+    crate::machine::testing::install_shim();
+    let machines = vec![
+        crate::machine::Machine::new("Down", "offline-box", &[]),
+        crate::machine::Machine::new("Shut", "denied-box", &[]),
+    ];
+    let mut ui = start_with(with_machines(machines));
+    ui.press("id:source-down");
+    ui.app.wait_for("text:Down is offline").unwrap();
+    ui.press("id:source-retry");
+    ui.app.wait_for("text:Down is offline").unwrap();
+    ui.press("id:source-shut");
+    ui.press("id:source-access");
+    ui.app.wait_for("text:Set Up Access to Shut").unwrap();
+    ui.app.wait_for("id:machine-password").unwrap();
+    ui.press("text:Cancel");
+    // And back here, at once.
+    ui.press("id:source-here");
+    ui.app.wait_for("text:Found in Your Home Folder").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_added_on_the_new_tab_page_shows_its_repositories() {
+    let (_dir, _root, copy, _machine) = machine_and_copy();
+    let mut ui = start_with(Store::default());
+    ui.press("id:source-add");
+    ui.type_into("id:machine-host", "new-box");
+    ui.type_into(
+        "id:machine-roots",
+        &copy.parent().unwrap().display().to_string(),
+    );
+    ui.press("role:button[Connect and Add]");
+    ui.app.wait_for("text:Found on new-box").unwrap();
+    ui.app.wait_for("id:found-app").unwrap();
+    // Edited, it is looked through again.
+    ui.press("id:source-more");
+    ui.press("id:source-edit");
+    ui.app.wait_for("text:Edit new-box").unwrap();
+    retype(&mut ui, "id:machine-roots", "~/nowhere-at-all");
+    ui.press("role:button[Save]");
+    ui.app.wait_for("text:No repositories found").unwrap();
+}

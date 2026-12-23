@@ -39,6 +39,35 @@ fn step_once(shell: Shell, step: &str) {
             }
             return;
         }
+        // `source 0`: the New Tab page lists the first machine's
+        // repositories (`source`: this one's); `offer app` opens that one
+        // of them; `browse` chooses a folder where it looks.
+        "source" => {
+            let id = argument.parse::<usize>().ok().and_then(|index| {
+                shell
+                    .machines
+                    .with_untracked(|all| all.get(index).map(|machine| machine.id.clone()))
+            });
+            return shell.source.set(id);
+        }
+        "offer" => {
+            let Some(id) = shell.source.get_untracked() else {
+                return log::warn!("demo step needs a source: {step}");
+            };
+            let offer = shell.listings.with_untracked(|all| {
+                let offers = &all.get(&id)?.listed.as_ref()?.offers;
+                offers
+                    .iter()
+                    .find(|offer| crate::app::display_name(offer.repo.path.as_ref()) == argument)
+                    .cloned()
+            });
+            if let Some(offer) = offer {
+                super::remote_repos::open(shell, &id, offer);
+            }
+            return;
+        }
+        "browse" => return shell.add_project(),
+        "wait" => return,
         "wrap" => return shell.toggle_soft_wrap(),
         "light" => return shell.set_appearance(Appearance::Light),
         "dark" => return shell.set_appearance(Appearance::Dark),

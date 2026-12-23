@@ -13,6 +13,7 @@ use nsh_core::element::desktop::{self, set_quit_mode};
 use nsh_core::geometry::{Axis, size};
 use nsh_core::prelude::*;
 
+use super::dialogs::Host;
 use super::icons::Icon;
 use super::kit::{
     Clip, Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block,
@@ -131,14 +132,15 @@ fn window_content(
         .child(dynamic(move || {
             // Follows the tab that shows.
             let _ = (shell.active.get(), shell.pages.with(Vec::len));
-            untracked(|| shell.current()).map(|ws| {
+            let over = untracked(|| shell.current()).map_or_else(|| Host::window(shell), Host::tab);
+            Some(
                 view()
                     .absolute()
                     .inset_0()
                     .pointer_events(PointerEvents::BoxNone)
-                    .child(dialogs::overlay(ws))
-                    .child(ws.toasts.view())
-            })
+                    .child(dialogs::overlay(over))
+                    .child(over.toasts.view()),
+            )
         }))
 }
 
@@ -936,13 +938,31 @@ fn error_banner(ws: Ws, error: SharedString) -> View {
 
 /// Banner shown above the workspace when viewing a remote machine that is
 /// offline, has an auth/host-key/git error, or does not have a copy of this
-/// repository. Always offers a 1-click return to This Machine.
+/// repository, with what can be done about it. Always offers a 1-click return
+/// to This Machine, or to the machine the project is on when it is not here.
 fn remote_banner(ws: Ws) -> Option<View> {
     use super::state::RemoteViewIssue;
+    use crate::machine::ErrorKind;
     if ws.tab.get() == Tab::Machines {
         return None;
     }
     let issue = ws.remote_issue.get()?;
+    let id = ws.active_machine.get()?;
+    // The copy is not where it was: its folder can be chosen.
+    let lost = match &issue {
+        RemoteViewIssue::NotFound { .. } => true,
+        RemoteViewIssue::Error { error, .. } => error.kind == ErrorKind::NoRepository,
+        RemoteViewIssue::Offline { .. } => false,
+    };
+    // The machine asks something of the user, or has no git to be found:
+    // the Machines tab takes its path.
+    let access = matches!(
+        &issue,
+        RemoteViewIssue::Error { error, .. }
+            if super::machine_access::offers(error)
+                && !crate::machine::access::host_key_changed(error)
+    );
+    let details = matches!(&issue, RemoteViewIssue::Error { .. }) && !access && !lost;
     let (which, color, title, action) = match issue {
         RemoteViewIssue::Offline { machine_name } => (
             Icon::Clock,
@@ -961,7 +981,12 @@ fn remote_banner(ws: Ws) -> Option<View> {
         ),
         RemoteViewIssue::Error { machine, error } => {
             let (title, _) = super::machines::explain(&machine, &error, None);
-            (Icon::TriangleAlert, "yellow", title, Some(("Retry", false)))
+            let action = if lost {
+                ("Look Again", true)
+            } else {
+                ("Retry", false)
+            };
+            (Icon::TriangleAlert, "yellow", title, Some(action))
         }
     };
     let mut row = view()
@@ -996,16 +1021,63 @@ fn remote_banner(ws: Ws) -> Option<View> {
             move || ws.refresh_remote(force_find),
         ));
     }
-    row = row.child(
-        btn(
-            Tone::Outline,
+    if lost && let Some(repo) = ws.anchor() {
+        let id = id.clone();
+        row = row.child(
+            btn(
+                Tone::Secondary,
+                Size::Tiny,
+                Some(Icon::FolderOpen),
+                Some("Choose Folder…".into()),
+                move || super::machines::choose_folder(ws, &id, &repo.path),
+            )
+            .test_id("remote-banner-choose"),
+        );
+    }
+    if access {
+        let id = id.clone();
+        row = row.child(
+            btn(
+                Tone::Primary,
+                Size::Tiny,
+                Some(Icon::KeyRound),
+                Some("Set Up Access…".into()),
+                move || super::machines::set_up_access(ws, &id),
+            )
+            .test_id("remote-banner-access"),
+        );
+    }
+    if details {
+        let id = id.clone();
+        row = row.child(btn(
+            Tone::Secondary,
             Size::Tiny,
-            Some(Icon::HardDrive),
-            Some("This Machine".into()),
-            move || ws.set_active_machine(None, None),
-        )
-        .test_id("remote-banner-local"),
-    );
+            Some(Icon::Monitor),
+            Some("Show Details".into()),
+            move || {
+                ws.machines.picked.set(Some(id.clone()));
+                ws.set_tab(Tab::Machines);
+            },
+        ));
+    }
+    let back = match ws.home() {
+        None => Some((Icon::HardDrive, "This Machine".to_string())),
+        Some(home) if home.machine == id => None,
+        Some(home) => super::machines::machine_of(ws.shell, &home.machine)
+            .map(|machine| (super::machines::os_icon(&machine), machine.name)),
+    };
+    if let Some((which, name)) = back {
+        row = row.child(
+            btn(
+                Tone::Outline,
+                Size::Tiny,
+                Some(which),
+                Some(name.into()),
+                move || ws.set_active_machine(None, None),
+            )
+            .test_id("remote-banner-local"),
+        );
+    }
     Some(row)
 }
 

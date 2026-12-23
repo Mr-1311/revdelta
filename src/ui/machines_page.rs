@@ -118,7 +118,7 @@ fn row(ws: Ws, machine: Machine) -> View {
         })
         .child(row_icon(os_icon(&machine), c("muted-foreground")))
         .child(dynamic(move || {
-            let repo = ws.local_active()?.path;
+            let repo = ws.anchor()?.path;
             Some(row_text(ws, &repo, &shown))
         }))
 }
@@ -252,6 +252,9 @@ fn footer(ws: Ws) -> View {
         .child(
             line(move || {
                 let host = machines::this_destination(ws);
+                if ws.home().is_some() {
+                    return format!("This machine: {host} · no copy");
+                }
                 let Some(repo) = ws.local_active() else {
                     return format!("This machine: {host}");
                 };
@@ -282,7 +285,7 @@ pub fn page(ws: Ws) -> AnyElement {
     let shape = computed(move || {
         (
             ws.shell.machines.with(Vec::is_empty),
-            ws.local_active().map(|repo| repo.path),
+            ws.anchor().map(|repo| repo.path),
             // Edited (renamed, moved), the page is made anew.
             picked(ws).map(|machine| (machine.id, machine.name, machine.target, machine.roots)),
             ws.machines.inspect.with(Option::is_some),
@@ -487,7 +490,7 @@ fn copy_picker(ws: Ws, id: String, known: Memo<Known>) -> AnyElement {
             )
             .child(icon(Icon::ChevronDown, 11.0, c("primary")));
         let id = id.clone();
-        let repo = untracked(|| ws.local_active())?.path;
+        let repo = ws.anchor_untracked()?.path;
         Some(tip(
             view().child(dropdown(trigger, move || {
                 let mut entries = vec![Entry::Label("Copies of this repository".into())];
@@ -556,6 +559,7 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
         let name = machine.name.clone();
         let count = known.incoming();
         let id = machine.id.clone();
+        let here = ws.home().is_none();
         let has_remote = ws
             .local_active()
             .is_some_and(|repo| !repo.remotes.is_empty());
@@ -651,8 +655,12 @@ fn actions(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyEle
                 .items_center()
                 .gap_1p5()
                 .child(browse)
-                .child(pull)
-                .child(push)
+                // With no copy here there is nothing to pull into.
+                .children(
+                    here.then(|| [pull.into_element(), push.into_element()])
+                        .into_iter()
+                        .flatten(),
+                )
                 .child(terminal)
                 .child(view().flex_1())
                 .child(refresh),
@@ -684,13 +692,18 @@ fn more_menu(ws: Ws, repo: PathBuf, machine: Machine) -> View {
             let known = untracked(|| machines::known(ws, &repo, &id));
             let can_fetch = untracked(|| blocked(ws, &repo, &machine, &known)).is_none();
             let chosen = machines::chosen_copy(ws, &repo, &id).is_some();
-            let mut entries = vec![
-                item("Fetch Only", {
-                    let id = fetched.clone();
-                    move || machines::fetch_only(ws, id.clone())
-                })
-                .icon(Icon::RefreshCw)
-                .disabled(!can_fetch),
+            let mut entries = Vec::new();
+            if ws.home().is_none() {
+                entries.push(
+                    item("Fetch Only", {
+                        let id = fetched.clone();
+                        move || machines::fetch_only(ws, id.clone())
+                    })
+                    .icon(Icon::RefreshCw)
+                    .disabled(!can_fetch),
+                );
+            }
+            entries.extend([
                 item("Look for the Repository Again", {
                     let id = looked.clone();
                     move || machines::look_again(ws, &id)
@@ -702,7 +715,7 @@ fn more_menu(ws: Ws, repo: PathBuf, machine: Machine) -> View {
                 })
                 .icon(Icon::FolderOpen)
                 .id("machine-menu-choose-folder"),
-            ];
+            ]);
             if chosen {
                 entries.push(
                     item("Forget the Chosen Folder", {
@@ -723,7 +736,7 @@ fn more_menu(ws: Ws, repo: PathBuf, machine: Machine) -> View {
                 .id("machine-edit"),
                 item("Remove Machine…", {
                     let id = removed.clone();
-                    move || machines::remove(ws, id.clone())
+                    move || machines::remove(ws.shell, id.clone())
                 })
                 .icon(Icon::Trash)
                 .id("machine-remove"),
@@ -968,7 +981,7 @@ fn banner(ws: Ws, repo: &Path, machine: &Machine, known: Memo<Known>) -> AnyElem
 
 /// Where a search looked on `machine`, as words: the folders it named
 /// (`searched`), else the ones it is set to look in.
-fn searched_words(machine: &Machine, searched: Option<&[String]>) -> String {
+pub(super) fn searched_words(machine: &Machine, searched: Option<&[String]>) -> String {
     let name = &machine.name;
     let folders = match searched {
         Some(folders) if !folders.is_empty() => folders.to_vec(),
@@ -1120,6 +1133,7 @@ fn cards(ws: Ws, machine: &Machine, known: Memo<Known>) -> AnyElement {
         let known = known.get();
         let status = known.status.clone()?;
         let now = ws.machines.clock.get();
+        let here = ws.home().is_none();
         let mut versus = card("VS THIS MACHINE").test_id("machine-versus");
         match known.apart {
             Some(apart) => {
@@ -1216,7 +1230,7 @@ fn cards(ws: Ws, machine: &Machine, known: Memo<Known>) -> AnyElement {
                 .flex_wrap()
                 .gap_3()
                 .items_start()
-                .child(versus)
+                .child(here.then_some(versus))
                 .child(tree),
         )
     })

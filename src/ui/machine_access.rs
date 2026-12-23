@@ -9,10 +9,10 @@ use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
+use super::dialogs::Host;
 use super::icons::Icon;
 use super::kit::{Size, Tone, btn, c, field, icon, mono, tok};
 use super::machines::name_from_target;
-use super::state::Ws;
 use crate::machine::access::{self, NewHostKey};
 use crate::machine::{ErrorKind, Machine, MachineError, RemoteOs};
 
@@ -26,7 +26,7 @@ pub fn offers(err: &MachineError) -> bool {
 /// added already, which cannot be gone through to reach itself. `done`
 /// runs once the machine should let RevDelta in: it connects again.
 pub fn panel(
-    ws: Ws,
+    over: Host,
     target: String,
     err: MachineError,
     skip: Option<String>,
@@ -35,8 +35,8 @@ pub fn panel(
     let host = name_from_target(&target);
     match err.kind {
         ErrorKind::HostKey if access::host_key_changed(&err) => Some(changed_key(&host, &target)),
-        ErrorKind::HostKey => Some(new_key(ws, host, target, done)),
-        ErrorKind::Auth => Some(set_up_key(ws, host, target, skip, done)),
+        ErrorKind::HostKey => Some(new_key(over, host, target, done)),
+        ErrorKind::Auth => Some(set_up_key(over, host, target, skip, done)),
         _ => None,
     }
 }
@@ -115,12 +115,12 @@ enum Reading {
 
 /// A host key seen for the first time: its fingerprint, and a button to
 /// trust it.
-fn new_key(ws: Ws, host: String, target: String, done: Rc<dyn Fn()>) -> AnyElement {
+fn new_key(over: Host, host: String, target: String, done: Rc<dyn Fn()>) -> AnyElement {
     let reading = signal(Reading::Busy);
     let busy = signal(false);
     let error = signal(None::<SharedString>);
     let asked = target.clone();
-    ws.task(async move {
+    over.task(async move {
         let read = blocking(move || access::read_host_key(&asked))
             .await
             .expect("background work panicked");
@@ -139,7 +139,7 @@ fn new_key(ws: Ws, host: String, target: String, done: Rc<dyn Fn()>) -> AnyEleme
         busy.set(true);
         error.set(None);
         let done = done.clone();
-        ws.task(async move {
+        over.task(async move {
             let trusted = blocking(move || access::trust(&key))
                 .await
                 .expect("background work panicked");
@@ -237,7 +237,7 @@ fn new_key(ws: Ws, host: String, target: String, done: Rc<dyn Fn()>) -> AnyEleme
 /// The machine refused the user's key: sign in once with its password to
 /// put the key there, or go through another machine that gets in.
 fn set_up_key(
-    ws: Ws,
+    over: Host,
     host: String,
     target: String,
     skip: Option<String>,
@@ -247,7 +247,7 @@ fn set_up_key(
     let busy = signal(None::<String>);
     let error = signal(None::<SharedString>);
     // Through another machine: a Unix one, which runs ssh to it.
-    let helpers: Vec<Machine> = ws.shell.machines.with_untracked(|all| {
+    let helpers: Vec<Machine> = over.shell.machines.with_untracked(|all| {
         all.iter()
             .filter(|machine| machine.os != Some(RemoteOs::Windows))
             .filter(|machine| Some(&machine.id) != skip.as_ref())
@@ -277,7 +277,7 @@ fn set_up_key(
             }));
             error.set(None);
             let (target, done) = (target.clone(), done.clone());
-            ws.task(async move {
+            over.task(async move {
                 let installed = blocking(move || match how {
                     How::Password => {
                         access::install_with_password(&target, &secret.unwrap_or_default())
@@ -292,7 +292,7 @@ fn set_up_key(
                 match installed {
                     Ok(installed) => {
                         if installed.key.made {
-                            ws.toasts.push(format!(
+                            over.toasts.push(format!(
                                 "Made a new ssh key at {}",
                                 installed.key.path.display()
                             ));

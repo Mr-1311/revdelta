@@ -10,9 +10,11 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{Entry, c, icon, icon_button, item, line, row_icon, spacer, tok, with_menu};
+use super::machines::{machine_of, os_icon};
 use super::shell::{Page, Shell};
 use super::workspace::{reveal, reveal_label};
 use crate::app::tab_titles;
+use crate::project;
 
 /// The title bar's height, which the window's own buttons center in.
 pub const TITLE_BAR: f32 = 40.0;
@@ -145,7 +147,13 @@ fn title_of(shell: Shell, id: u64) -> String {
             .iter()
             .filter_map(|page| page.project.clone())
             .collect();
-        let titles = tab_titles(&projects);
+        let titles = shell.machines.with(|all| {
+            tab_titles(&projects, |id| {
+                all.iter()
+                    .find(|machine| machine.id == id)
+                    .map(|machine| machine.name.clone())
+            })
+        });
         pages
             .iter()
             .filter(|page| page.project.is_some())
@@ -179,6 +187,10 @@ fn tab(
     };
     let changes = page.ws.map(|ws| {
         computed(move || {
+            // Only on another machine: its copy that shows, once read.
+            if ws.home().is_some() {
+                return ws.active().map_or(0, |repo| repo.status.entries.len());
+            }
             ws.repos.with(|repos| {
                 repos
                     .iter()
@@ -187,10 +199,13 @@ fn tab(
             })
         })
     });
-    let which = if page.project.is_some() {
-        Icon::Folder
-    } else {
-        Icon::Plus
+    let which = match &page.project {
+        Some(project) => match project::split(project) {
+            // The machine it is on.
+            Some((on, _)) => machine_of(shell, on).map_or(Icon::Monitor, |on| os_icon(&on)),
+            None => Icon::Folder,
+        },
+        None => Icon::Plus,
     };
     // How far the tab is from the slot it sits in as the pointer moves it.
     let offset = move || {
@@ -381,9 +396,12 @@ fn tab_menu(shell: Shell, id: u64) -> Vec<Entry> {
             .disabled(shell.pages.with_untracked(Vec::len) < 2),
     ];
     if let Some(project) = project {
-        let revealed = project.clone();
         entries.push(Entry::Separator);
-        entries.push(item(reveal_label(), move || reveal(&revealed)).icon(Icon::FolderOpen));
+        // Nothing of it to reveal here when it is on another machine.
+        if !project::is_remote(&project) {
+            let revealed = project.clone();
+            entries.push(item(reveal_label(), move || reveal(&revealed)).icon(Icon::FolderOpen));
+        }
         entries.push(
             item("Remove from List", move || {
                 shell.remove_project(project.clone())

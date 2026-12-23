@@ -5,17 +5,31 @@
 //! folder is checked before it is kept: a copy of the repository is kept
 //! at once; another repository only once the user says so; a folder that
 //! holds the copy further in offers it.
+//!
+//! The same form chooses a repository of a machine to add as a project
+//! ([`Purpose::Project`]).
 
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
 
+use super::dialogs::Host;
 use super::icons::Icon;
 use super::kit::{Size, Tone, btn, c, field, icon, line, list_row, mono, row_icon};
-use super::machines::{self, Verdict};
-use super::state::Ws;
+use super::machines::{self, Verdict, Wanted};
 use crate::app::display_name;
+use crate::machine::remote::RemoteRepo;
 use crate::machine::{Machine, MachineError, RemoteOs};
+use crate::project::short_path;
+
+/// What the folder is chosen for.
+#[derive(Clone)]
+pub enum Purpose {
+    /// The machine's copy of this one of the tab's repositories.
+    Copy(PathBuf),
+    /// A repository to add as a project.
+    Project,
+}
 
 /// The folders of the folder shown, as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +45,13 @@ enum Listing {
 enum Check {
     Checking(String),
     Found(Verdict),
+    /// No repository itself, for a project to add: those in it.
+    Holds(Vec<RemoteRepo>),
     Failed(String),
 }
+
+/// How many of the repositories in a folder are offered.
+const HELD: usize = 8;
 
 /// How paths are spelled on the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,11 +140,16 @@ fn is_drive(dir: &str) -> bool {
         && bytes.get(2).is_none_or(|b| *b == b'\\' || *b == b'/')
 }
 
-/// The chooser of `repo`'s copy on `machine`.
-pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
+/// The chooser of a folder on `machine`.
+pub fn form(host: Host, machine: Machine, purpose: Purpose) -> View {
     let paths = Paths::of(&machine);
     let home = machine.home.clone();
-    let shown = untracked(|| machines::known(ws, &repo, &machine.id).copy);
+    let shown = match &purpose {
+        Purpose::Copy(repo) => host
+            .ws
+            .and_then(|ws| untracked(|| machines::known(ws, repo, &machine.id).copy)),
+        Purpose::Project => None,
+    };
     // Where it starts: beside the copy shown, else in the home folder.
     let start = shown
         .as_deref()
@@ -155,7 +179,7 @@ pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
         check.set(None);
         listing.set(Listing::Reading);
         let machine = reader.clone();
-        ws.task(async move {
+        host.task(async move {
             let named = machine.clone();
             let read = blocking(move || {
                 if to.is_empty() {
@@ -193,7 +217,7 @@ pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
     go(start);
 
     let checker = machine.clone();
-    let checked_repo = repo.clone();
+    let chosen_for = purpose.clone();
     let use_folder = std::rc::Rc::new(move |folder: String| {
         let folder = paths.expand(&folder, checker.home.as_deref());
         if folder.is_empty() {
@@ -203,17 +227,47 @@ pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
             return;
         }
         check.set(Some(Check::Checking(folder.clone())));
-        let (machine, repo) = (checker.clone(), checked_repo.clone());
-        ws.task(async move {
+        let machine = checker.clone();
+        let repo = match chosen_for.clone() {
+            Purpose::Copy(repo) => repo,
+            Purpose::Project => {
+                host.task(async move {
+                    let (named, id) = (machine.clone(), machine.id.clone());
+                    let held = blocking(move || machines::look_in(&machine, &folder))
+                        .await
+                        .expect("background work panicked");
+                    match held {
+                        // Closed meanwhile: nothing is added any more.
+                        _ if !check.try_set(None) => {}
+                        Ok(held) => match held.itself {
+                            Some(repo) => {
+                                host.dialog.set(None);
+                                super::remote_repos::open_chosen(host.shell, id, repo);
+                            }
+                            None => {
+                                check.try_set(Some(Check::Holds(held.inside)));
+                            }
+                        },
+                        Err(err) => {
+                            check.try_set(Some(Check::Failed(words(&named, &err))));
+                        }
+                    }
+                });
+                return;
+            }
+        };
+        host.task(async move {
             let named = machine.clone();
-            let (asked, id) = (repo.clone(), machine.id.clone());
+            let (asked, id) = (Wanted::of(host.shell, &repo), machine.id.clone());
             let verdict = blocking(move || machines::check_folder(&asked, &machine, &folder))
                 .await
                 .expect("background work panicked");
             match verdict {
                 Ok(Verdict::Same(copy)) => {
-                    ws.dialog.set(None);
-                    machines::choose_copy(ws, &id, &repo, copy);
+                    host.dialog.set(None);
+                    if let Some(ws) = host.ws {
+                        machines::choose_copy(ws, &id, &repo, copy);
+                    }
                 }
                 Ok(verdict) => {
                     check.try_set(Some(Check::Found(verdict)));
@@ -225,21 +279,30 @@ pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
         });
     });
 
-    let repo_name = display_name(&repo);
     let name = machine.name.clone();
+    let (intro, action) = match &purpose {
+        Purpose::Copy(repo) => (
+            format!(
+                "Pick the folder of {}'s copy on {name}, or paste its path. RevDelta \
+                 remembers it for this project, whatever a search finds.",
+                display_name(repo)
+            ),
+            "Use This Folder",
+        ),
+        Purpose::Project => (
+            format!(
+                "Pick a repository's folder on {name}, or paste its path. It stays there: \
+                 RevDelta shows it here and works on it over ssh."
+            ),
+            "Add Project",
+        ),
+    };
     let first = element_ref();
     set_timeout(std::time::Duration::from_millis(50), move || first.focus());
     let (go_typed, use_typed) = (go.clone(), use_folder.clone());
     view()
         .gap_3()
-        .child(
-            text(format!(
-                "Pick the folder of {repo_name}'s copy on {name}, or paste its path. RevDelta \
-                 remembers it for this project, whatever a search finds."
-            ))
-            .text_sm()
-            .text_color(c("muted-foreground")),
-        )
+        .child(text(intro).text_sm().text_color(c("muted-foreground")))
         .child(
             field(typed, "")
                 .element_ref(&first)
@@ -253,7 +316,13 @@ pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
         )
         .child(places(paths, machine.home.clone(), dir, go.clone()))
         .child(folders(paths, dir, listing, go))
-        .child(verdict_view(ws, &repo, &machine, check, use_folder.clone()))
+        .child(verdict_view(
+            host,
+            purpose,
+            &machine,
+            check,
+            use_folder.clone(),
+        ))
         .child(
             view()
                 .flex_row()
@@ -264,14 +333,14 @@ pub fn form(ws: Ws, machine: Machine, repo: PathBuf) -> View {
                     Size::Medium,
                     None,
                     Some("Cancel".into()),
-                    move || ws.dialog.set(None),
+                    move || host.dialog.set(None),
                 ))
                 .child(
                     btn(
                         Tone::Primary,
                         Size::Medium,
                         None,
-                        Some("Use This Folder".into()),
+                        Some(action.into()),
                         move || use_typed(typed.get_untracked()),
                     )
                     .disabled(move || {
@@ -438,18 +507,20 @@ fn note(lead: Option<AnyElement>, words: String, color: &'static str) -> AnyElem
 /// What checking the folder found, when it is not kept at once: another
 /// repository, the copy further in, nothing; or why it could not be read.
 fn verdict_view(
-    ws: Ws,
-    repo: &std::path::Path,
+    host: Host,
+    purpose: Purpose,
     machine: &Machine,
     check: Signal<Option<Check>>,
     use_folder: std::rc::Rc<dyn Fn(String)>,
 ) -> AnyElement {
-    let repo = repo.to_path_buf();
-    let repo_name = display_name(&repo);
-    let id = machine.id.clone();
+    let repo_name = match &purpose {
+        Purpose::Copy(repo) => display_name(repo),
+        Purpose::Project => String::new(),
+    };
+    let machine = machine.clone();
     dynamic(move || {
         let check = check.get()?;
-        let (repo, id) = (repo.clone(), id.clone());
+        let (purpose, id) = (purpose.clone(), machine.id.clone());
         let body = match check {
             Check::Checking(folder) => view()
                 .flex_row()
@@ -482,8 +553,10 @@ fn verdict_view(
                             None,
                             Some("Use Anyway".into()),
                             move || {
-                                ws.dialog.set(None);
-                                machines::choose_copy(ws, &id, &repo, folder.clone());
+                                if let (Purpose::Copy(repo), Some(ws)) = (&purpose, host.ws) {
+                                    host.dialog.set(None);
+                                    machines::choose_copy(ws, &id, repo, folder.clone());
+                                }
                             },
                         )
                         .test_id("copy-use-anyway"),
@@ -529,6 +602,50 @@ fn verdict_view(
                     ),
                 };
                 view().child(text(words).text_sm().text_color(c("yellow")))
+            }
+            Check::Holds(inside) if inside.is_empty() => view().child(
+                text("There's no git repository in this folder.")
+                    .text_sm()
+                    .text_color(c("yellow")),
+            ),
+            Check::Holds(inside) => {
+                let more = inside.len().saturating_sub(HELD);
+                view()
+                    .gap_1p5()
+                    .child(
+                        text("This folder is no repository, but these are in it:")
+                            .text_sm()
+                            .text_color(c("foreground")),
+                    )
+                    .child(view().flex_row().flex_wrap().gap_1p5().children(
+                        inside.into_iter().take(HELD).map(|repo| {
+                            let id = id.clone();
+                            btn(
+                                Tone::Secondary,
+                                Size::Tiny,
+                                Some(Icon::FolderGit2),
+                                Some(
+                                    format!("Add {}", short_path(Some(&machine), &repo.path))
+                                        .into(),
+                                ),
+                                move || {
+                                    host.dialog.set(None);
+                                    super::remote_repos::open_chosen(
+                                        host.shell,
+                                        id.clone(),
+                                        repo.clone(),
+                                    );
+                                },
+                            )
+                            .test_id("copy-use-found")
+                            .into_element()
+                        }),
+                    ))
+                    .child((more > 0).then(|| {
+                        text(format!("And {more} more: go into a folder to see them."))
+                            .text_xs()
+                            .text_color(c("muted-foreground"))
+                    }))
             }
             Check::Found(Verdict::Same(_)) => return None,
         };

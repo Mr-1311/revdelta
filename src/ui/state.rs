@@ -31,6 +31,7 @@ use crate::git::branch::ResetMode;
 use crate::git::log::{Commit, CommitFile, FileCommit};
 use crate::git::status::ChangeKind;
 use crate::media::{self, MediaKind};
+use crate::project::RemoteProject;
 use crate::search::{self, Options, Results};
 use crate::tree::{FileTree, read_text};
 use crate::watcher::{Changes, ProjectWatcher};
@@ -372,6 +373,19 @@ pub enum Dialog {
         id: String,
         repo: PathBuf,
     },
+    /// Chooses a repository's folder on machine `id`, to add as a project.
+    BrowseMachine {
+        id: String,
+    },
+}
+
+/// The selected repository, whichever machine's copy shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    /// What its copies are kept by: its folder here, or the project's
+    /// address when it is only on another machine.
+    pub path: PathBuf,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,7 +466,10 @@ pub struct Ws {
     refreshing: Stored<Refreshing>,
     /// This tab is the one that shows.
     pub on_screen: Signal<bool>,
+    /// The project: its folder here, or its address when it is only on
+    /// another machine ([`Ws::home`]).
     pub project: Signal<Option<PathBuf>>,
+    home: Stored<Option<RemoteProject>>,
     pub repos: Signal<Vec<Repo>>,
     /// Which machine the workspace is currently viewing: `None` = This Machine,
     /// `Some(id)` = browsing that remote machine's copy of the active repo.
@@ -590,8 +607,22 @@ pub struct Ws {
 }
 
 impl Ws {
-    /// The state of a tab showing `project`, which it starts reading.
+    /// The state of a tab showing `project`, which it starts reading: one
+    /// that is only on another machine once the tab shows, so that opening
+    /// the app asks no machine for tabs nobody looks at.
     pub fn new(shell: Shell, project: PathBuf) -> Self {
+        let home = RemoteProject::parse(&project);
+        let first_terminal = match &home {
+            Some(home) => super::terminal_view::Opened {
+                key: super::terminal_view::SessionKey::on(&home.machine),
+                dir: shell.read_store(|store| {
+                    store
+                        .chosen_copy(&home.machine, &project)
+                        .map(str::to_string)
+                }),
+            },
+            None => super::terminal_view::Opened::here(),
+        };
         let (terminal_open, terminal_height) =
             shell.read_store(|store| (store.terminal_open, store.terminal_height));
         let ws = Self {
@@ -608,6 +639,7 @@ impl Ws {
             refreshing: stored(Refreshing::default()),
             on_screen: signal(false),
             project: signal(None),
+            home: stored(home.clone()),
             repos: signal(Vec::new()),
             active_machine: signal(None),
             remote_copy: signal(HashMap::new()),
@@ -664,7 +696,7 @@ impl Ws {
             fetch_all_count: signal((0, 0)),
             last_fetch: signal(HashMap::new()),
             terminal_cwd: signal(None),
-            terminal: super::terminal_view::TerminalState::new(),
+            terminal: super::terminal_view::TerminalState::new(first_terminal),
             search: SearchState {
                 query: signal(String::new()),
                 options: signal(Options::default()),
@@ -699,7 +731,10 @@ impl Ws {
         if let Some(span) = span.as_deref().and_then(crate::git::stats::Span::from_key) {
             ws.stats.span.set(span);
         }
-        ws.open_project(project);
+        match home {
+            Some(home) => ws.open_remote_project(project, home),
+            None => ws.open_project(project),
+        }
         super::machines::follow(ws);
         ws
     }
@@ -726,6 +761,28 @@ impl Ws {
         self.loading.set(true);
         self.refresh();
         self.schedule_search(false);
+    }
+
+    /// Opens the project at `address`, which is only on another machine:
+    /// every pane shows that machine's copy, read once the tab shows.
+    fn open_remote_project(self, address: PathBuf, home: RemoteProject) {
+        self.project.set(Some(address));
+        self.active_machine.set(Some(home.machine));
+        self.remote_loading.set(true);
+        if self.terminal_open.get_untracked() {
+            self.terminal_cwd.set(self.terminal_start());
+        }
+        let read = stored(false);
+        effect(move || {
+            if self.on_screen.get() && !read.replace(true) {
+                untracked(|| self.refresh_remote(false));
+            }
+        });
+    }
+
+    /// Where the project is, when it is only on another machine.
+    pub fn home(self) -> Option<RemoteProject> {
+        self.home.with(|home| home.clone())
     }
 
     /// Refreshes whenever files under `project` change: the repositories
@@ -822,7 +879,7 @@ impl Ws {
                     let machine = machine.clone();
                     let copy = path.clone();
                     let name = self
-                        .local_active_untracked()
+                        .anchor_untracked()
                         .map(|r| r.name)
                         .unwrap_or_else(|| display_name(Path::new(&copy)));
                     self.task(async move {
@@ -848,7 +905,8 @@ impl Ws {
     }
 
     fn request_local_refresh(self, scope: Option<RefreshScope>) {
-        if self.project.with_untracked(Option::is_none) {
+        // A project that is only on another machine has nothing here to read.
+        if self.project.with_untracked(Option::is_none) || self.home().is_some() {
             return;
         }
         let local_view = !self.is_remote_untracked();
@@ -994,11 +1052,17 @@ impl Ws {
             if !newer.is_empty() {
                 self.last_fetch.update(|last| last.extend(newer));
             }
-            if self.loading.get_untracked() {
+            let first = self.loading.get_untracked();
+            if first {
                 self.loading.set(false);
             }
             self.refreshes.update(|n| *n += 1);
             self.reconcile_active();
+            // Another machine picked before there was a repository to show
+            // its copy of.
+            if first && self.is_remote_untracked() && !self.remote_loading.get_untracked() {
+                self.refresh_remote(false);
+            }
             if !self.is_remote_untracked() {
                 self.reconcile_shown();
                 self.reconcile_picks();
@@ -1163,16 +1227,37 @@ impl Ws {
         untracked(|| self.local_active())
     }
 
+    /// The selected repository, whichever machine's copy shows (tracked):
+    /// what its copies on every machine are kept by. The one here, or the
+    /// project itself when it is only on another machine.
+    pub fn anchor(self) -> Option<Anchor> {
+        if self.home().is_some() {
+            let path = self.project.get()?;
+            return Some(Anchor {
+                name: display_name(&path),
+                path,
+            });
+        }
+        self.local_active().map(|repo| Anchor {
+            path: repo.path,
+            name: repo.name,
+        })
+    }
+
+    pub fn anchor_untracked(self) -> Option<Anchor> {
+        untracked(|| self.anchor())
+    }
+
     /// The active repository (tracked): This Machine's copy when local, or the
     /// selected remote machine's loaded copy when viewing a remote machine.
     pub fn active(self) -> Option<Repo> {
-        let local = self.local_active()?;
         let Some(machine_id) = self.active_machine.get() else {
-            return Some(local);
+            return self.local_active();
         };
+        let anchor = self.anchor()?;
         let copy = self
             .remote_copy
-            .with(|map| map.get(&(machine_id.clone(), local.path.clone())).cloned())?;
+            .with(|map| map.get(&(machine_id.clone(), anchor.path.clone())).cloned())?;
         self.remote_repos
             .with(|map| map.get(&(machine_id, copy)).cloned())
     }
@@ -1253,11 +1338,13 @@ impl Ws {
 
     /// Switches the workspace to `machine_id` (`None` = This Machine,
     /// `Some(id)` = remote machine), optionally picking a specific `copy` path.
-    /// Settles unsaved edits first.
+    /// Settles unsaved edits first. A project that is only on another machine
+    /// goes back to that one instead of This Machine.
     pub fn set_active_machine(self, machine_id: Option<String>, copy: Option<String>) {
+        let machine_id = machine_id.or_else(|| self.home().map(|home| home.machine));
         self.task(async move {
             let current_machine = self.active_machine.get_untracked();
-            let local_path = self.local_active_untracked().map(|r| r.path);
+            let local_path = self.anchor_untracked().map(|r| r.path);
             let current_copy = match (&current_machine, &local_path) {
                 (Some(id), Some(lp)) => self
                     .remote_copy
@@ -1413,12 +1500,15 @@ impl Ws {
             return;
         };
         let Some(machine) = super::machines::machine_of(self.shell, &machine_id) else {
-            self.set_active_machine(None, None);
+            if self.home().is_none_or(|home| home.machine != machine_id) {
+                self.set_active_machine(None, None);
+            }
             return;
         };
-        let Some(local_repo) = self.local_active_untracked() else {
+        let Some(local_repo) = self.anchor_untracked() else {
             return;
         };
+        let wanted = super::machines::Wanted::of(self.shell, &local_repo.path);
         let generation = self.remote_gen.with(|g| {
             *g += 1;
             *g
@@ -1454,7 +1544,6 @@ impl Ws {
             self.remote_loading.set(true);
         }
 
-        let local_path = local_repo.path.clone();
         let repo_name = local_repo.name.clone();
         let m_name = machine.name.clone();
         let m_id = machine_id.clone();
@@ -1485,7 +1574,7 @@ impl Ws {
                     }
                 }
                 let located = match super::machines::locate(
-                    &local_path,
+                    &wanted,
                     &m,
                     cached_copies,
                     chosen,
@@ -1521,6 +1610,34 @@ impl Ws {
                 Ok(_) => true,
                 Err(err) => err.kind != crate::machine::ErrorKind::Offline,
             };
+            // A project that is not here is told by its remotes there: one
+            // added since counts from now on.
+            let urls: Option<Vec<String>> = match &result {
+                Ok(Some(repo)) if self.home().is_some_and(|home| home.machine == m_id) => Some(
+                    repo.remotes
+                        .iter()
+                        .filter_map(|remote| crate::machine::remote::normalize_url(&remote.url))
+                        .collect(),
+                ),
+                _ => None,
+            };
+            if let Some(urls) = urls
+                && self.shell.read_store(|store| {
+                    store.projects.contains(&local_repo.path)
+                        && store
+                            .remote_identity
+                            .get(&local_repo.path)
+                            .is_none_or(|identity| urls.iter().any(|u| !identity.urls.contains(u)))
+                })
+            {
+                self.shell.update_store(|store| {
+                    let identity = store
+                        .remote_identity
+                        .entry(local_repo.path.clone())
+                        .or_default();
+                    identity.urls = urls;
+                });
+            }
             if learned.is_some() || answered || searched_copies.is_some() {
                 self.shell.update_store(|store| {
                     if let Some(probe) = &learned
@@ -1536,33 +1653,7 @@ impl Ws {
                     }
                 });
             }
-            let reach = match &result {
-                Err(err) if err.kind == crate::machine::ErrorKind::Offline => {
-                    super::machines::Reach::Offline
-                }
-                Err(err)
-                    if matches!(
-                        err.kind,
-                        crate::machine::ErrorKind::Auth
-                            | crate::machine::ErrorKind::HostKey
-                            | crate::machine::ErrorKind::GitMissing
-                    ) =>
-                {
-                    super::machines::Reach::Failed(err.clone())
-                }
-                _ => super::machines::Reach::Online,
-            };
-            self.shell.machine_offline_at.with(|all| match &reach {
-                super::machines::Reach::Offline => {
-                    all.insert(m_id.clone(), now);
-                }
-                _ => {
-                    all.remove(&m_id);
-                }
-            });
-            self.shell.machine_reach.update(|all| {
-                all.insert(m_id.clone(), reach);
-            });
+            super::machines::note_reach(self.shell, &m_id, result.as_ref().err());
 
             self.remote_loading.set(false);
             match result {
@@ -1989,9 +2080,13 @@ impl Ws {
         self.open(Shown::File(path));
     }
 
-    /// Where a new terminal's shell starts: the selected local repository's
-    /// folder, else the project's.
+    /// Where a new terminal's program starts here: the selected local
+    /// repository's folder, else the project's; the home folder for a
+    /// project that is only on another machine, whose terminals are ssh.
     fn terminal_start(self) -> Option<PathBuf> {
+        if self.home().is_some() {
+            return Some(dirs::home_dir().unwrap_or_else(std::env::temp_dir));
+        }
         self.local_active_untracked()
             .map(|repo| repo.path)
             .or_else(|| self.project.get_untracked())

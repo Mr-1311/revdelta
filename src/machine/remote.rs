@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use super::command::{self, ps_args, unix_script, windows_script};
 use super::quote::ps_quote;
 use super::ssh;
@@ -181,6 +183,8 @@ pub struct RemoteRepo {
     pub urls: Vec<String>,
     /// Its first commits (more than one when histories were joined).
     pub roots: Vec<String>,
+    /// It is a linked worktree of another repository.
+    pub linked: bool,
 }
 
 /// Looks through the folders of a machine's Unix shell for repositories,
@@ -195,6 +199,7 @@ mac=; [ "$(uname -s </dev/null)" = Darwin ] && mac=1
 rep() {
   D=$1
   printf 'R\t%s\n' "$D"
+  [ -f "$D/.git" ] && grep -q /worktrees/ "$D/.git" && printf 'W\t1\n'
   g config --get-regexp '^remote\..*\.url$' </dev/null 2>/dev/null | while read -r k u; do printf 'U\t%s\n' "$u"; done
   g rev-list --max-parents=0 HEAD </dev/null 2>/dev/null | while read -r c; do printf 'C\t%s\n' "$c"; done
 }
@@ -241,7 +246,7 @@ if(-not $roots){{$roots=@($h)+@([IO.DriveInfo]::GetDrives()|?{{$_.DriveType -eq 
 $skip=@('node_modules','target','vendor','dist','build')
 $top=@('AppData','Music','Pictures','Videos')
 $sys=@('Windows','Program Files','Program Files (x86)','Users','PerfLogs')
-function Found([string]$d){{W "R`t$d`n";foreach($l in ((C {urls} $d) -split "`n")){{$k,$u=$l.Trim().Split(' ',2);if($u){{W "U`t$u`n"}}}};foreach($l in ((C {roots} $d) -split "`n")){{if($l.Trim()){{W "C`t$($l.Trim())`n"}}}}}}
+function Found([string]$d){{W "R`t$d`n";$g=Join-Path $d '.git';if((Test-Path -Li $g -PathType Leaf) -and (gc -Li $g) -match '/worktrees/'){{W "W`t1`n"}};foreach($l in ((C {urls} $d) -split "`n")){{$k,$u=$l.Trim().Split(' ',2);if($u){{W "U`t$u`n"}}}};foreach($l in ((C {roots} $d) -split "`n")){{if($l.Trim()){{W "C`t$($l.Trim())`n"}}}}}}
 function F([string]$d,[int]$n){{if(Test-Path -Li (Join-Path $d '.git') -ea 0){{Found $d;return}};if($n -ge 3){{return}};foreach($c in @(gci -Li $d -Directory -ea 0)){{if($c.Name -match '^[.$]' -or $skip -contains $c.Name -or $c.Attributes -band 1024 -or ($n -eq 0 -and $t -contains $c.Name) -or $c.FullName.TrimEnd('\') -eq $h){{continue}};F $c.FullName ($n+1)}}}}
 foreach($r in $roots){{if($r -eq '~'){{$r=$h}}elseif($r -match '^~[/\\]'){{$r=Join-Path $h $r.Substring(2)}}
 $t=if($r.TrimEnd('\','/') -eq $h){{$top}}elseif($r -match '^[A-Za-z]:[\\/]?$'){{$sys}}else{{@()}}
@@ -366,6 +371,7 @@ fn parse_found(text: &str) -> Found {
             ("U", Some(repo)) if !repo.urls.iter().any(|url| url == value) => {
                 repo.urls.push(value.to_string())
             }
+            ("W", Some(repo)) => repo.linked = true,
             ("C", Some(repo)) => repo.roots.push(value.to_string()),
             ("S", _) if !searched.iter().any(|known| known == value) => {
                 searched.push(value.to_string())
@@ -378,10 +384,37 @@ fn parse_found(text: &str) -> Found {
 
 /// What tells a repository's copies apart from other repositories: its
 /// remotes' URLs, as [`normalize_url`] writes them, and its first commits.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Identity {
     pub urls: Vec<String>,
     pub roots: Vec<String>,
+}
+
+impl Identity {
+    /// The identity of a repository found on a machine.
+    pub fn of(repo: &RemoteRepo) -> Self {
+        Self {
+            urls: repo
+                .urls
+                .iter()
+                .filter_map(|url| normalize_url(url))
+                .collect(),
+            roots: repo.roots.clone(),
+        }
+    }
+
+    /// Whether `other` is a copy of this very project: a remote in common,
+    /// or, when one of them has no remote, a first commit. Stricter than
+    /// [`matching`], which looks for the best there is: two forks, or two
+    /// projects begun from one template, are projects of their own.
+    pub fn same_project(&self, other: &Identity) -> bool {
+        if self.urls.is_empty() || other.urls.is_empty() {
+            self.roots.iter().any(|root| other.roots.contains(root))
+        } else {
+            self.urls.iter().any(|url| other.urls.contains(url))
+        }
+    }
 }
 
 /// The identity of the repository at `repo`, here.

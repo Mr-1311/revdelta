@@ -563,11 +563,35 @@ fn cut_short(geometry: &TextGeometry, content: &str) -> bool {
 
 /// A quiet, centered placeholder: an icon, a line and an optional detail.
 pub fn empty_state(which: Icon, title: impl Into<SharedString>, detail: Option<String>) -> View {
+    // Between two spacers, not `justify_center`: in a pane too short for it,
+    // that puts its top over what is above the pane.
     view()
         .flex_1()
         .min_h(px(0.0))
-        .justify_center()
+        .overflow_hidden()
+        .child(spacer())
         .child(empty_block(which, title, detail))
+        .child(spacer())
+}
+
+/// `block` in the middle of the space left, a little lifted. Where it does
+/// not fit it starts at the top and scrolls, rather than run over what is
+/// around it.
+pub fn centered(block: View) -> AnyElement {
+    scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(
+            view()
+                .min_h(relative(1.0))
+                .items_center()
+                .child(spacer())
+                .child(block.flex_none())
+                .child(spacer())
+                // The lift: given up first where there is no room for it.
+                .child(view().basis(px(64.0)).min_h(px(0.0)).flex_shrink(1.0)),
+        )
+        .into_element()
 }
 
 /// The icon, line and detail of `empty_state`, without filling the space.

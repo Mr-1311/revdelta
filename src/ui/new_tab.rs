@@ -11,8 +11,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, Size, Toggled as _, Tone, btn, c, chip, count_pill, dropdown, empty_block, field, icon,
-    icon_button, item, line, spacer, tip, tip_live, tok,
+    Entry, Size, Toggled as _, Tone, btn, c, centered, chip, count_pill, dropdown, empty_block,
+    field, icon, icon_button, item, line, spacer, tip, tip_live, tok,
 };
 use super::machines::{self, commits_words, machine_of, os_icon, reach_of, status_dot};
 use super::remote_repos::{self, Listing, Offer};
@@ -613,15 +613,13 @@ fn problem(shell: Shell, machine: &Machine, err: MachineError) -> AnyElement {
 
 /// [`placeholder`] with something to press under it.
 fn advice(which: Icon, title: String, detail: Option<String>, buttons: View) -> AnyElement {
-    view()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .test_id("source-advice")
-        .child(empty_block(which, title, detail))
-        .child(buttons)
-        .child(view().h(px(64.0)))
-        .into_element()
+    centered(
+        view()
+            .items_center()
+            .test_id("source-advice")
+            .child(empty_block(which, title, detail))
+            .child(buttons),
+    )
 }
 
 /// A repository found on `machine`. One that is a copy of a project added
@@ -683,13 +681,7 @@ fn column(
 }
 
 fn placeholder(which: Icon, title: impl Into<SharedString>, detail: Option<String>) -> AnyElement {
-    view()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .child(empty_block(which, title, detail))
-        .child(view().h(px(64.0)))
-        .into_element()
+    centered(empty_block(which, title, detail))
 }
 
 fn list(shell: Shell, rows: Vec<PathBuf>, known: bool) -> AnyElement {

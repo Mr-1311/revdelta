@@ -18,8 +18,8 @@ use nsh_core::prelude::*;
 
 use super::icons::Icon;
 use super::kit::{
-    Entry, Size, Tone, btn, c, empty_block, empty_state, icon, item, line as one_line, row_icon,
-    tip,
+    Entry, Size, Tone, btn, c, centered, empty_block, empty_state, icon, item, line as one_line,
+    row_icon, tip,
 };
 use super::state::{Tab, Ws};
 use super::stats_charts::{
@@ -1008,17 +1008,6 @@ pub fn page(ws: Ws) -> AnyElement {
                 Some(summary) => charts(ws, summary),
             }
         }))
-        .into_element()
-}
-
-fn centered(block: View) -> AnyElement {
-    view()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .child(block)
-        // The same lift as the other empty pages.
-        .child(view().h(px(64.0)))
         .into_element()
 }
 

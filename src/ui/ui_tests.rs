@@ -1849,6 +1849,28 @@ fn unsaved_edits_ask_before_their_tab_closes() {
 }
 
 #[test]
+fn an_empty_pane_too_short_for_its_words_keeps_them_inside() {
+    let (_dir, root) = project();
+    let mut ui = open(&root);
+    let title = "text:Select a change to review it";
+    ui.app.wait_for(title).unwrap();
+    let top = |ui: &Ui, what: &str| ui.app.screen().layout(what).unwrap().unwrap().bounds;
+    let roomy = top(&ui, title).origin.y.0;
+
+    ui.ws(|ws| ws.toggle_terminal());
+    ui.app.set_viewport(size(px(1000.0), px(480.0))).unwrap();
+    ui.app.idle(Duration::from_millis(200)).ok();
+    let bar = top(&ui, "id:tab-changes").origin.y.0;
+    let short = top(&ui, title).origin.y.0;
+    assert!(short < roomy, "the pane got no shorter: {short}");
+    assert!(short > bar, "the words run over the top bar: {short}");
+    // The panel beside it, with the least room a window leaves.
+    ui.app.set_viewport(size(px(1000.0), px(300.0))).unwrap();
+    ui.app.idle(Duration::from_millis(200)).ok();
+    assert!(top(&ui, title).origin.y.0 > bar);
+}
+
+#[test]
 fn a_tab_closed_just_after_an_edit_leaves_no_blame_to_read() {
     let (_a, a) = project();
     let (_b, b) = project();

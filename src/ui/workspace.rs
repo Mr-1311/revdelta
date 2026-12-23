@@ -16,7 +16,7 @@ use nsh_core::prelude::*;
 use super::dialogs::Host;
 use super::icons::Icon;
 use super::kit::{
-    Clip, Entry, Size, Toggled as _, Tone, btn, c, chip, divider, dropdown, empty_block,
+    Clip, Entry, Size, Toggled as _, Tone, btn, c, centered, chip, divider, dropdown, empty_block,
     empty_state, filter_dropdown, icon, icon_button, mono, row_icon, spacer, tip, tip_live, tok,
     toolbar, toolbar_end, toolbar_start,
 };
@@ -678,7 +678,7 @@ fn content(ws: Ws) -> AnyElement {
     let shown = ws.shown.get();
     let error = ws.diff_error.get();
     match (&shown, error) {
-        (None, _) => placeholder(ws).into_element(),
+        (None, _) => placeholder(ws),
         (Some(_), Some(error)) => empty_state(
             Icon::TriangleAlert,
             "Can't show this file",
@@ -1643,7 +1643,7 @@ fn file_bar(ws: Ws) -> Option<AnyElement> {
 }
 
 /// What the main pane shows before anything is picked.
-fn placeholder(ws: Ws) -> View {
+fn placeholder(ws: Ws) -> AnyElement {
     let keys = |command: Command| command.key_label().unwrap_or_default();
     let shortcut = |keys: String, what: &'static str| {
         view()
@@ -1696,10 +1696,8 @@ fn placeholder(ws: Ws) -> View {
         Tab::Search => Icon::TextSearch,
         _ => Icon::GitCompare,
     };
-    view()
-        .flex_1()
+    let block = view()
         .items_center()
-        .justify_center()
         .gap_5()
         .child(empty_block(which, title, Some(detail.into())))
         .child(
@@ -1726,8 +1724,8 @@ fn placeholder(ws: Ws) -> View {
                 ))
                 .child(shortcut(keys(Command::Commit), "Commit"))
                 .child(shortcut(keys(Command::ToggleTerminal), "Terminal")),
-        )
-        .child(view().h(px(64.0)))
+        );
+    centered(block)
 }
 
 /// Tests run code on the engine's thread with the window's state, as the

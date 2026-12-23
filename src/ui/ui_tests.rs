@@ -1849,6 +1849,32 @@ fn unsaved_edits_ask_before_their_tab_closes() {
 }
 
 #[test]
+fn a_tab_closed_just_after_an_edit_leaves_no_blame_to_read() {
+    let (_a, a) = project();
+    let (_b, b) = project();
+    let mut ui = open(&a);
+    ui.open_tab(&b);
+    let file = b.join("a.txt");
+    ui.ws(move |ws| ws.open(Shown::File(file)));
+    ui.until("the file is blamed", |ws| {
+        ws.blame.blamed.with_untracked(Option::is_some)
+    });
+    ui.ws(|ws| ws.editor_changed(&"edited\n".into()));
+
+    ui.app
+        .on_dialog(|_| DialogAnswer::Press("Close Tab".into()));
+    ui.key("mod+w");
+    let deadline = Instant::now() + PATIENCE;
+    while ui.tabs().len() != 1 {
+        assert!(Instant::now() < deadline, "the tab never closed");
+    }
+    // Longer than an edit rests before its blame is read again; a read
+    // in the closed tab panics, which fails the test.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(ui.tabs(), [Some(a)]);
+}
+
+#[test]
 fn the_new_tab_page_opens_found_and_added_repositories() {
     let home = tempfile::tempdir().unwrap();
     let home = home.keep().canonicalize().unwrap();

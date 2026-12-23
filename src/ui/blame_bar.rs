@@ -167,7 +167,9 @@ impl BlameState {
             *n += 1;
             *n
         });
-        set_timeout(SETTLE, move || {
+        // A task of the tab: closed meanwhile, there is nothing to read.
+        ws.task(async move {
+            timer(SETTLE).await;
             if self.edits.with(|n| *n) != edit {
                 return;
             }

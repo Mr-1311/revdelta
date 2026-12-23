@@ -312,7 +312,8 @@ fn query_changed(ws: Ws) {
             if find.query.with_untracked(String::is_empty) {
                 return;
             }
-            set_timeout(Duration::from_millis(1), move || {
+            ws.task(async move {
+                timer(Duration::from_millis(1)).await;
                 if find.generation.with(|g| *g) != generation {
                     return;
                 }
